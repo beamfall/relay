@@ -149,6 +149,10 @@ func TestRelayCoreRealBinaryE2E(t *testing.T) {
 	leakNeedles := []string{token, payloadSentinel, "/api/media/direct/"}
 	assertRelayLogClean(t, relayLog, leakNeedles)
 
+	t.Run("ambient_remote_over_relay", func(t *testing.T) {
+		assertAmbientRemoteOverRelay(t, ctx, client, publicHost)
+	})
+
 	// The legs below need core to mint a fresh single-use v2 token per dial and
 	// rotate it before expiry (CORE-RELAY-HMAC-SELFMINT-1).
 	t.Run("hold_past_one_token_ttl", func(t *testing.T) {
