@@ -13,7 +13,7 @@ import (
 )
 
 // CertificateReloader serves one last-known-good TLS certificate while safely
-// replacing it after an explicit signal or certificate/key mtime change.
+// replacing it after an explicit signal or a change to the certificate or key.
 type CertificateReloader struct {
 	certFile string
 	keyFile  string
@@ -21,13 +21,8 @@ type CertificateReloader struct {
 
 	certificate atomic.Pointer[tls.Certificate]
 	mu          sync.Mutex
-	certState   certificateFileState
-	keyState    certificateFileState
-}
-
-type certificateFileState struct {
-	modTime time.Time
-	size    int64
+	certState   os.FileInfo
+	keyState    os.FileInfo
 }
 
 // NewCertificateReloader loads the initial certificate before any listener can
@@ -65,9 +60,9 @@ func (r *CertificateReloader) Reload(reason string) error {
 	return err
 }
 
-// ReloadIfChanged replaces the active pair only after either file's mtime or
-// size changes. A failed parse deliberately leaves the remembered metadata
-// unchanged so the next poll retries the replacement.
+// ReloadIfChanged replaces the active pair after a file identity, mtime or size
+// changes. A failed parse leaves the remembered state unchanged so the next
+// poll retries the replacement.
 func (r *CertificateReloader) ReloadIfChanged(reason string) (bool, error) {
 	return r.reload(reason, true)
 }
@@ -105,7 +100,7 @@ func (r *CertificateReloader) reload(reason string, onlyIfChanged bool) (bool, e
 			r.logReloadFailure(reason, err)
 			return false, err
 		}
-		if certState == r.certState && keyState == r.keyState {
+		if sameCertificateFile(certState, r.certState) && sameCertificateFile(keyState, r.keyState) {
 			return false, nil
 		}
 	}
@@ -126,38 +121,41 @@ func (r *CertificateReloader) logReloadFailure(reason string, err error) {
 	r.logger.Warn("carrier TLS certificate reload failed; keeping last good certificate", "reason", reason, "err", err)
 }
 
-func loadCertificatePair(certFile, keyFile string) (*tls.Certificate, certificateFileState, certificateFileState, time.Time, error) {
+func loadCertificatePair(certFile, keyFile string) (*tls.Certificate, os.FileInfo, os.FileInfo, time.Time, error) {
 	certBefore, keyBefore, err := statCertificatePair(certFile, keyFile)
 	if err != nil {
-		return nil, certificateFileState{}, certificateFileState{}, time.Time{}, err
+		return nil, nil, nil, time.Time{}, err
 	}
 	certificate, err := tls.LoadX509KeyPair(certFile, keyFile)
 	if err != nil {
-		return nil, certificateFileState{}, certificateFileState{}, time.Time{}, fmt.Errorf("load TLS key pair: %w", err)
+		return nil, nil, nil, time.Time{}, fmt.Errorf("load TLS key pair: %w", err)
 	}
 	certAfter, keyAfter, err := statCertificatePair(certFile, keyFile)
 	if err != nil {
-		return nil, certificateFileState{}, certificateFileState{}, time.Time{}, err
+		return nil, nil, nil, time.Time{}, err
 	}
-	if certBefore != certAfter || keyBefore != keyAfter {
-		return nil, certificateFileState{}, certificateFileState{}, time.Time{}, fmt.Errorf("certificate files changed while loading")
+	if !sameCertificateFile(certBefore, certAfter) || !sameCertificateFile(keyBefore, keyAfter) {
+		return nil, nil, nil, time.Time{}, fmt.Errorf("certificate files changed while loading")
 	}
 	leaf, err := x509.ParseCertificate(certificate.Certificate[0])
 	if err != nil {
-		return nil, certificateFileState{}, certificateFileState{}, time.Time{}, fmt.Errorf("parse leaf certificate: %w", err)
+		return nil, nil, nil, time.Time{}, fmt.Errorf("parse leaf certificate: %w", err)
 	}
 	return &certificate, certAfter, keyAfter, leaf.NotAfter, nil
 }
 
-func statCertificatePair(certFile, keyFile string) (certificateFileState, certificateFileState, error) {
+func statCertificatePair(certFile, keyFile string) (os.FileInfo, os.FileInfo, error) {
 	certInfo, err := os.Stat(certFile)
 	if err != nil {
-		return certificateFileState{}, certificateFileState{}, fmt.Errorf("stat TLS certificate: %w", err)
+		return nil, nil, fmt.Errorf("stat TLS certificate: %w", err)
 	}
 	keyInfo, err := os.Stat(keyFile)
 	if err != nil {
-		return certificateFileState{}, certificateFileState{}, fmt.Errorf("stat TLS key: %w", err)
+		return nil, nil, fmt.Errorf("stat TLS key: %w", err)
 	}
-	return certificateFileState{modTime: certInfo.ModTime(), size: certInfo.Size()},
-		certificateFileState{modTime: keyInfo.ModTime(), size: keyInfo.Size()}, nil
+	return certInfo, keyInfo, nil
+}
+
+func sameCertificateFile(a, b os.FileInfo) bool {
+	return os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
 }

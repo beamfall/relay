@@ -8,7 +8,11 @@ WORKDIR /src
 
 COPY go.mod go.sum ./
 COPY relaytoken ./relaytoken
-RUN go mod download && go mod verify
+RUN --mount=type=secret,id=build_proxy_ca \
+    if [ -f /run/secrets/build_proxy_ca ]; then \
+        export SSL_CERT_FILE=/run/secrets/build_proxy_ca; \
+    fi; \
+    go mod download && go mod verify
 
 COPY cmd ./cmd
 COPY internal ./internal

@@ -58,6 +58,8 @@ func (h *autoHarness) start(t *testing.T) {
 		h.client.Close()
 	})
 	h.waitReady(t)
+	// The fake carrier records its yamux session after sending the Ack.
+	h.carrier.waitAcceptedCount(t, 1)
 }
 
 func (h *autoHarness) waitReady(t *testing.T) {

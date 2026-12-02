@@ -82,6 +82,28 @@ func TestControlStreamLatencyBudget(t *testing.T) {
 	}
 }
 
+// The offered media can fill TCP and yamux buffers faster than the shaped
+// carrier can deliver it. Only bytes received at either endpoint have crossed
+// the carrier and should contribute to its throughput.
+func TestMediaThroughputCountsDeliveredBytes(t *testing.T) {
+	link := Link{Delay: 5 * time.Millisecond, BitsPerSecond: 1e6, Queue: 10 * time.Millisecond}
+	result, err := RunLatency(context.Background(), LatencyOptions{
+		Transport:    tunnel.TransportTCP,
+		Link:         link,
+		Duration:     500 * time.Millisecond,
+		MediaStreams: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("delivered media rate %.2f Mbit/s", result.MediaMbps)
+	// The link carries at most 2 Mbit/s total, including TLS and carrier
+	// overhead. Allow 0.5 Mbit/s for timing around the sampling boundaries.
+	if result.MediaMbps <= 0 || result.MediaMbps > 2.5 {
+		t.Fatalf("delivered media rate %.2f Mbit/s is outside (0, 2.5] for two 1 Mbit/s directions", result.MediaMbps)
+	}
+}
+
 // TestExternalLinkDialsTheCarrierDirectly covers the mode the netem script
 // uses: no emulated link, so an idle control stream is not delayed.
 func TestExternalLinkDialsTheCarrierDirectly(t *testing.T) {

@@ -116,7 +116,10 @@ func TestGateAndReleaseExerciseHermeticBuild(t *testing.T) {
 		"clean_go off go build ./...",
 		"clean_go off go vet ./...",
 		"clean_go off go test ./...",
-		"DOCKER_CONFIG=\"$$docker_config\" DOCKER_HOST=\"$$docker_host\" $$buildx build --pull \\\n\t\t--output \"type=docker,dest=$$release_tar,rewrite-timestamp=true\"",
+		"set --; \\\n\tif [ -n \"$${BEAMFALL_RELEASE_PROXY_CA:-}\" ]; then",
+		"--secret \"id=build_proxy_ca,src=$$BEAMFALL_RELEASE_PROXY_CA\"",
+		"--build-arg HTTP_PROXY --build-arg HTTPS_PROXY --build-arg NO_PROXY;",
+		"DOCKER_CONFIG=\"$$docker_config\" DOCKER_HOST=\"$$docker_host\" $$buildx build \"$$@\" --pull \\\n\t\t--output \"type=docker,dest=$$release_tar,rewrite-timestamp=true\"",
 		"--tag beamfall-relay:gate .",
 	} {
 		if !strings.Contains(makefile, required) {
@@ -130,20 +133,32 @@ func TestGateAndReleaseExerciseHermeticBuild(t *testing.T) {
 	}
 
 	dockerfile := readRepoFile(t, "Dockerfile")
+	download := "RUN --mount=type=secret,id=build_proxy_ca \\\n" +
+		"    if [ -f /run/secrets/build_proxy_ca ]; then \\\n" +
+		"        export SSL_CERT_FILE=/run/secrets/build_proxy_ca; \\\n" +
+		"    fi; \\\n" +
+		"    go mod download && go mod verify"
+	offline := "RUN GOPROXY=off GOVCS='*:off' GOENV=off"
 	for _, required := range []string{
 		"ARG GO_VERSION=1.27.4",
 		"FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-bookworm@sha256:4fa7c968ba93f1635670522dbb01a2c78150443e1385746924566079f36570ea AS build",
 		"ENV GOTOOLCHAIN=local",
 		"COPY relaytoken ./relaytoken",
-		"RUN go mod download && go mod verify",
-		"RUN GOPROXY=off GOVCS='*:off' GOENV=off",
+		download,
+		offline,
 	} {
 		requireContainsOnce(t, dockerfile, required)
 	}
-	if copyIndex, downloadIndex := strings.Index(dockerfile, "COPY relaytoken ./relaytoken"), strings.Index(dockerfile, "RUN go mod download"); copyIndex < 0 || copyIndex > downloadIndex {
-		t.Fatal("Dockerfile must copy the in-tree relaytoken module before downloading dependencies")
+	copyIndex := strings.Index(dockerfile, "COPY relaytoken ./relaytoken")
+	downloadIndex := strings.Index(dockerfile, download)
+	if copyIndex < 0 || copyIndex >= downloadIndex || downloadIndex >= strings.Index(dockerfile, offline) {
+		t.Fatal("Dockerfile must copy relaytoken, download and verify dependencies, then build offline")
 	}
-	for _, forbidden := range []string{"beamfall-cloud", "beamfall-relay/"} {
+	if strings.Count(dockerfile, "build_proxy_ca") != strings.Count(download, "build_proxy_ca") ||
+		strings.Count(dockerfile, "SSL_CERT_FILE") != 1 {
+		t.Fatal("Dockerfile must scope the optional CA to dependency verification")
+	}
+	for _, forbidden := range []string{"beamfall-cloud", "beamfall-relay/", "GOSUMDB=off", "GOINSECURE"} {
 		if strings.Contains(dockerfile, forbidden) {
 			t.Errorf("Dockerfile retains workspace-context path %q", forbidden)
 		}

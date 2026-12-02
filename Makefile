@@ -53,7 +53,13 @@ release-image:
 	trap 'rm -rf "$$docker_config"; rm -f "$$release_tar"' EXIT INT TERM; \
 	if command -v docker-buildx >/dev/null 2>&1; then buildx=docker-buildx; else buildx='docker buildx'; fi; \
 	SOURCE_DATE_EPOCH=$$(git show -s --format=%ct HEAD); \
-	DOCKER_CONFIG="$$docker_config" DOCKER_HOST="$$docker_host" $$buildx build --pull \
+	set --; \
+	if [ -n "$${BEAMFALL_RELEASE_PROXY_CA:-}" ]; then \
+		test -r "$$BEAMFALL_RELEASE_PROXY_CA"; \
+		set -- --secret "id=build_proxy_ca,src=$$BEAMFALL_RELEASE_PROXY_CA" \
+			--build-arg HTTP_PROXY --build-arg HTTPS_PROXY --build-arg NO_PROXY; \
+	fi; \
+	DOCKER_CONFIG="$$docker_config" DOCKER_HOST="$$docker_host" $$buildx build "$$@" --pull \
 		--output "type=docker,dest=$$release_tar,rewrite-timestamp=true" \
 		--build-arg "SOURCE_DATE_EPOCH=$$SOURCE_DATE_EPOCH" \
 		--platform "$$docker_platform" --tag beamfall-relay:gate .
