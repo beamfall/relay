@@ -243,7 +243,10 @@ func TestFairUseOutboxFailsClosedOnInvalidStateAndProvenance(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			path := testFairUseOutboxPath(t)
-			if err := os.WriteFile(path, []byte(tc.state), tc.mode); err != nil {
+			if err := os.WriteFile(path, []byte(tc.state), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(path, tc.mode); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := newFileFairUseOutbox(path); err == nil {

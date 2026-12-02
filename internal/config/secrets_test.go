@@ -53,8 +53,11 @@ func TestSecretFromEnvOrFileWhitespaceEnvFallsThroughToFile(t *testing.T) {
 
 func TestSecretFromEnvOrFileRequires0600File(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "secret")
-	if err := os.WriteFile(path, []byte("from-file\n"), 0o644); err != nil {
+	if err := os.WriteFile(path, []byte("from-file\n"), 0o600); err != nil {
 		t.Fatalf("write secret: %v", err)
+	}
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatalf("chmod world-readable secret: %v", err)
 	}
 	if _, err := SecretFromEnvOrFile("", path); err == nil {
 		t.Fatal("expected world-readable secret file to fail")
