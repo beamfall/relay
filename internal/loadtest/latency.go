@@ -78,8 +78,9 @@ type LatencyResult struct {
 	// CarrierTransport is the transport this repository's tunnel client
 	// connected over. It is empty for an outside carrier.
 	CarrierTransport string
-	MediaBytes       int64
-	MediaMbps        float64
+	// MediaBytes and MediaMbps count media received at both endpoints.
+	MediaBytes int64
+	MediaMbps  float64
 }
 
 // ControlP99Budget is the latency budget for the control stream: its
@@ -179,7 +180,8 @@ func RunLatency(ctx context.Context, opts LatencyOptions) (LatencyResult, error)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	home, roots, err := startEchoHome(ctx)
+	var mediaBytes atomic.Int64
+	home, roots, err := startEchoHome(ctx, &mediaBytes)
 	if err != nil {
 		return LatencyResult{}, fmt.Errorf("start home server: %w", err)
 	}
@@ -269,7 +271,6 @@ func RunLatency(ctx context.Context, opts LatencyOptions) (LatencyResult, error)
 	}
 	defer func() { _ = control.Close() }()
 
-	var mediaBytes atomic.Int64
 	var media sync.WaitGroup
 	for range opts.MediaStreams {
 		conn, err := dial(streamKindMedia)
@@ -277,7 +278,7 @@ func RunLatency(ctx context.Context, opts LatencyOptions) (LatencyResult, error)
 			return LatencyResult{}, fmt.Errorf("open media stream: %w", err)
 		}
 		media.Add(2)
-		go func() { defer media.Done(); _ = pump(conn, &mediaBytes) }()
+		go func() { defer media.Done(); _ = pump(conn) }()
 		go func() { defer media.Done(); _ = drain(conn, &mediaBytes) }()
 		go func() {
 			<-ctx.Done()
@@ -285,13 +286,14 @@ func RunLatency(ctx context.Context, opts LatencyOptions) (LatencyResult, error)
 		}()
 	}
 	mediaStart := time.Now()
+	initialMediaBytes := mediaBytes.Load()
 
 	latencies, unanswered, err := measureControl(ctx, control, opts)
 	if err != nil {
 		return LatencyResult{}, err
 	}
+	total := mediaBytes.Load() - initialMediaBytes
 	mediaElapsed := time.Since(mediaStart)
-	total := mediaBytes.Load()
 	cancel()
 	media.Wait()
 
@@ -410,12 +412,10 @@ func Percentile(sorted []time.Duration, p float64) time.Duration {
 }
 
 // pump writes media until the connection fails.
-func pump(conn net.Conn, total *atomic.Int64) error {
+func pump(conn net.Conn) error {
 	chunk := make([]byte, mediaChunk)
 	for {
-		n, err := conn.Write(chunk)
-		total.Add(int64(n))
-		if err != nil {
+		if _, err := conn.Write(chunk); err != nil {
 			return err
 		}
 	}
@@ -436,7 +436,7 @@ func drain(conn net.Conn, total *atomic.Int64) error {
 // startEchoHome is the fake home server. The first byte of each stream picks
 // its role: echo for the control stream, or a media stream that sends and
 // discards as fast as it can.
-func startEchoHome(ctx context.Context) (net.Listener, *x509.CertPool, error) {
+func startEchoHome(ctx context.Context, mediaBytes *atomic.Int64) (net.Listener, *x509.CertPool, error) {
 	cert, err := selfSignedCert(latencyHost)
 	if err != nil {
 		return nil, nil, err
@@ -474,13 +474,12 @@ func startEchoHome(ctx context.Context) (net.Listener, *x509.CertPool, error) {
 				if _, err := io.ReadFull(conn, kind); err != nil {
 					return
 				}
-				var discard atomic.Int64
 				switch kind[0] {
 				case streamKindEcho:
 					_, _ = io.Copy(conn, conn)
 				case streamKindMedia:
-					go func() { _ = pump(conn, &discard) }()
-					_ = drain(conn, &discard)
+					go func() { _ = pump(conn) }()
+					_ = drain(conn, mediaBytes)
 				}
 			}()
 		}

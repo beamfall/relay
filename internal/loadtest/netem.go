@@ -182,8 +182,8 @@ func proxyTCPConn(ctx context.Context, down net.Conn, upstream string, link Link
 	defer cancel()
 	var wg sync.WaitGroup
 	wg.Add(2)
-	go func() { defer wg.Done(); defer cancel(); shapeTCP(ctx, up, down, newShaper(link, 0)) }()
-	go func() { defer wg.Done(); defer cancel(); shapeTCP(ctx, down, up, newShaper(link, 1)) }()
+	go func() { defer wg.Done(); defer cancel(); shapeTCP(ctx, cancel, up, down, newShaper(link, 0)) }()
+	go func() { defer wg.Done(); defer cancel(); shapeTCP(ctx, cancel, down, up, newShaper(link, 1)) }()
 	<-ctx.Done()
 	// Unblock both directions' reads and writes.
 	_ = down.Close()
@@ -194,23 +194,34 @@ func proxyTCPConn(ctx context.Context, down net.Conn, upstream string, link Link
 // shapeTCP copies src to dst one segment at a time through s. It stops reading
 // while the queue is full, so the sender sees back-pressure as it would from a
 // real bottleneck.
-func shapeTCP(ctx context.Context, dst, src net.Conn, s *shaper) {
+func shapeTCP(ctx context.Context, cancel context.CancelFunc, dst, src net.Conn, s *shaper) {
 	queue := make(chan scheduled, 1024)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		deliver(ctx, queue, func(b []byte) error { _, err := dst.Write(b); return err })
+		deliver(ctx, queue, func(b []byte) error {
+			_, err := dst.Write(b)
+			if err != nil {
+				// Retire both directions even if neither reader has more input.
+				cancel()
+			}
+			return err
+		})
 	}()
 	defer func() {
 		close(queue)
 		<-done
 	}()
+	timer := time.NewTimer(0)
+	defer timer.Stop()
+	<-timer.C
 	for {
 		if over := s.backlog(time.Now()) - s.link.Queue; over > 0 {
+			timer.Reset(over)
 			select {
 			case <-ctx.Done():
 				return
-			case <-time.After(over):
+			case <-timer.C:
 			}
 		}
 		buf := make([]byte, tcpSegmentBytes)

@@ -43,6 +43,46 @@ func TestCertReloadMtimeChangeServesNewCertificate(t *testing.T) {
 	}
 }
 
+func TestCertReloadDetectsAtomicReplacementWithPreservedMetadata(t *testing.T) {
+	certFile, keyFile := certReloadWritePair(t, 31)
+	nextCert, nextKey := certFile+".new", keyFile+".new"
+	mtime := time.Unix(1_700_000_000, 0)
+	certReloadReplacePair(t, nextCert, nextKey, 32, mtime)
+	const size = 2048
+	for _, path := range []string{certFile, keyFile, nextCert, nextKey} {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(data) > size {
+			t.Fatalf("certificate fixture %s exceeded %d bytes", path, size)
+		}
+		if err := os.WriteFile(path, append(data, bytes.Repeat([]byte{'\n'}, size-len(data))...), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, mtime, mtime); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	reloader, err := NewCertificateReloader(certFile, keyFile, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(nextCert, certFile); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(nextKey, keyFile); err != nil {
+		t.Fatal(err)
+	}
+	if reloaded, err := reloader.ReloadIfChanged("mtime poll"); err != nil || !reloaded {
+		t.Fatalf("atomic replacement reloaded = %t, err = %v", reloaded, err)
+	}
+	if got := certReloadHandshakeSerial(t, reloader.GetCertificate); got != 32 {
+		t.Fatalf("handshake serial = %d, want 32", got)
+	}
+}
+
 func TestCertReloadSIGHUPServesNewCertificate(t *testing.T) {
 	certFile, keyFile := certReloadWritePair(t, 11)
 	reloader, err := NewCertificateReloader(certFile, keyFile, slog.New(slog.NewTextHandler(io.Discard, nil)))
