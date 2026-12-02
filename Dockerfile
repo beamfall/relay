@@ -2,7 +2,7 @@
 
 ARG GO_VERSION=1.27.4
 
-FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-bookworm@sha256:4fa7c968ba93f1635670522dbb01a2c78150443e1385746924566079f36570ea AS build
+FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34 AS build
 ENV GOTOOLCHAIN=local
 WORKDIR /src
 
@@ -28,7 +28,7 @@ RUN GOPROXY=off GOVCS='*:off' GOENV=off \
 	go build -trimpath -ldflags="-s -w" -o /out/relay-healthcheck ./cmd/relay-healthcheck && \
 	install -d -m 0700 /out/relayd-state
 
-FROM gcr.io/distroless/static-debian12:nonroot@sha256:d093aa3e30dbadd3efe1310db061a14da60299baff8450a17fe0ccc514a16639
+FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
 
 COPY --from=build /out/relayd /usr/local/bin/relayd
 COPY --from=build /out/tunnel-client /usr/local/bin/tunnel-client
