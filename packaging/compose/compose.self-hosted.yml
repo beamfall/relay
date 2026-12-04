@@ -30,7 +30,6 @@ services:
       - "${RELAYD_CARRIER_BIND:-127.0.0.1}:${RELAYD_CARRIER_PORT:-9443}:9443"
       # The QUIC carrier, which tunnel clients try first, is the same port over UDP.
       - "${RELAYD_CARRIER_BIND:-127.0.0.1}:${RELAYD_CARRIER_PORT:-9443}:9443/udp"
-      - "127.0.0.1:${RELAYD_ADMIN_PORT:-9080}:9080"
     environment:
       RELAYD_PUBLIC_ADDR: ":8443"
       RELAYD_CARRIER_ADDR: ":9443"
@@ -49,6 +48,7 @@ services:
       RELAYD_FAIR_USE_HARD_LIMIT_BYTES: "${RELAYD_FAIR_USE_HARD_LIMIT_BYTES:-0}"
       RELAYD_FAIR_USE_THROTTLED_MAX_CONNS: "${RELAYD_FAIR_USE_THROTTLED_MAX_CONNS:-4}"
       RELAYD_FAIR_USE_STORE: "${RELAYD_FAIR_USE_STORE:-memory}"
+      RELAYD_FAIR_USE_REDIS_URL: "${RELAYD_FAIR_USE_REDIS_URL:-}"
     # Same sizing rule and starting values as MemoryMax/LimitNOFILE in
     # packaging/systemd/beamfall-relayd.service: mem_limit must be at least
     # RELAYD_STREAM_MEMORY_BUDGET_BYTES (default 320 MiB) plus 128 MiB of headroom. The budget
