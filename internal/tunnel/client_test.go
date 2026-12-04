@@ -230,9 +230,11 @@ func (c *fakeCarrier) handle(conn net.Conn) {
 		return
 	}
 	if err := protocol.WriteFrame(conn, protocol.Frame{Type: protocol.FrameAck, Ack: &protocol.Ack{
-		Version:   c.ackVersion,
-		CarrierID: "fake",
-		Hostnames: frame.Hello.Hostnames,
+		Version:              c.ackVersion,
+		CarrierID:            "fake",
+		Hostnames:            frame.Hello.Hostnames,
+		Surface:              frame.Hello.Surface,
+		CacheProtocolVersion: frame.Hello.CacheProtocolVersion,
 	}}); err != nil {
 		conn.Close() //nolint:errcheck // test carrier cleanup after rejected handshake.
 		return
@@ -587,6 +589,56 @@ func TestClientAcceptsAckVersionMismatch(t *testing.T) {
 	defer client.Close()
 	if err := client.WaitReady(ctx); err != nil {
 		t.Fatalf("client not ready after ack version mismatch: %v", err)
+	}
+}
+
+func TestClientValidatesAcceptedAckHostsAndSurface(t *testing.T) {
+	const (
+		requested  = "home.relay.test"
+		unexpected = "unrequested.relay.test"
+	)
+	pass := passthroughHello()
+	cacheMode := (&Client{}).cacheHello(testCacheVerificationKey(0))
+	for _, tc := range []struct {
+		name    string
+		hello   helloOptions
+		ack     protocol.Ack
+		wantErr bool
+	}{
+		{name: "ordinary normalized subset", hello: pass, ack: protocol.Ack{Hostnames: []string{" HOME.RELAY.TEST. "}}},
+		{name: "explicit passthrough", hello: pass, ack: protocol.Ack{Hostnames: []string{requested}, Surface: protocol.SurfacePassthrough}},
+		{name: "empty hostname list", hello: pass, wantErr: true},
+		{name: "blank hostname", hello: pass, ack: protocol.Ack{Hostnames: []string{" . "}}, wantErr: true},
+		{name: "unrequested hostname", hello: pass, ack: protocol.Ack{Hostnames: []string{requested, unexpected}}, wantErr: true},
+		{name: "confirmed cache", hello: cacheMode, ack: protocol.Ack{
+			Version: protocol.Version + 1, Hostnames: []string{requested}, Surface: protocol.SurfaceCache,
+			CacheProtocolVersion: protocol.CacheProtocolVersion,
+		}},
+		{name: "cache without hostnames", hello: cacheMode, ack: protocol.Ack{
+			Surface: protocol.SurfaceCache, CacheProtocolVersion: protocol.CacheProtocolVersion,
+		}, wantErr: true},
+		{name: "passthrough Ack on cache carrier", hello: cacheMode, ack: protocol.Ack{Hostnames: []string{requested}}, wantErr: true},
+		{name: "unsupported cache version", hello: cacheMode, ack: protocol.Ack{
+			Hostnames: []string{requested}, Surface: protocol.SurfaceCache, CacheProtocolVersion: protocol.CacheProtocolVersion + 1,
+		}, wantErr: true},
+		{name: "cache Ack on passthrough carrier", hello: pass, ack: protocol.Ack{
+			Hostnames: []string{requested}, Surface: protocol.SurfaceCache, CacheProtocolVersion: protocol.CacheProtocolVersion,
+		}, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := newLifecycleClient(t, time.Second)
+			client.cfg.Hostnames = []string{requested, "second.relay.test", ""}
+			carrier := replyingQUICCarrier(t, protocol.Frame{Type: protocol.FrameAck, Ack: &tc.ack})
+			t.Cleanup(func() { _ = carrier.Close() })
+			err := client.handshake(t.Context(), carrier.stream, []byte("test-token"), tc.hello)
+			if tc.wantErr {
+				if !errors.Is(err, errCarrierRejected) || strings.Contains(err.Error(), unexpected) {
+					t.Fatalf("handshake error = %v, want an opaque registration refusal", err)
+				}
+			} else if err != nil {
+				t.Fatalf("handshake rejected a compatible Ack: %v", err)
+			}
+		})
 	}
 }
 
