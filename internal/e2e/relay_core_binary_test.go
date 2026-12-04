@@ -267,8 +267,8 @@ func assertDirectByteThroughRelay(t *testing.T, ctx context.Context, client *htt
 	if got, want := resp.Header.Get("Content-Range"), "bytes 0-0/1"; got != want {
 		t.Fatalf("Content-Range = %q, want %q", got, want)
 	}
-	if got := resp.Header.Get("Content-Type"); !strings.HasPrefix(got, "application/octet-stream") {
-		t.Fatalf("Content-Type = %q, want application/octet-stream", got)
+	if got := resp.Header.Get("Content-Type"); got != "video/mp4" {
+		t.Fatalf("Content-Type = %q, want video/mp4 for the cataloged MP4 fixture", got)
 	}
 	if !bytes.Equal(body, []byte{0x00}) {
 		t.Fatalf("body = %x, want byte-exact conformance media-alpha payload 00", body)
