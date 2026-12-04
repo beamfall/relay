@@ -139,8 +139,8 @@ transport to it explicitly:
 
 - **Compose:** `packaging/compose/compose.self-hosted.yml` sets `logging.driver: json-file` with
   `max-size: "10m"` / `max-file: "3"` so container logs rotate and get pruned instead of growing
-  unbounded. Tune `max-size`/`max-file` to your traffic volume, but keep the effective retention
-  within the published window.
+  unbounded. These settings cap disk usage. Low-volume logs can outlive 24 hours, so use a
+  logging driver and sink with age-based expiry to enforce the published window.
 - **systemd/journald:** the unit does not bound journald retention by default. Add a per-unit
   drop-in at `/etc/systemd/journald@beamfall-relayd.conf.d/retention.conf`:
 

@@ -27,15 +27,17 @@ request, or payload identifiers. Confirmed and expired records are durably remov
 oversized, symlinked, non-private, locked, or unwritable state fails startup/admission closed.
 Fair-use log lines use process-local tunnel pseudonyms rather than raw server or client identifiers.
 
-Metrics are aggregate-only and label-free. Operational logs are transient operator logs; they are
-not a durable viewing ledger and must stay within the published retention window for the deployment.
+Metrics are aggregate-only. The bounded dial outcome and forwarding direction labels carry no
+viewer, tunnel, or media identifiers. Operators keep transient logs within the published retention
+window for the deployment.
 
 ## Hosted Relay Custody
 
 Beamfall Cloud owns the account-to-carrier mapping and checks hosted-relay entitlement before
 minting a short-lived tunnel token. The relay receives only the opaque carrier id, hostnames, token
 timing, nonce, and issuer/audience metadata; hosted token claims do not carry a Beamfall account id.
-Relay-side fair-use/quota counters stay process-local and are not reported back to account systems.
+Relay-side fair-use and quota counters stay within the relay layer. Redis mode shares aggregate
+counters among relay instances without reporting them to account systems.
 
 ## Byte-Blindness
 

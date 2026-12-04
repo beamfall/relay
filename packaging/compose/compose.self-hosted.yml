@@ -8,10 +8,8 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
-    # Bounds container-log retention to the published operational-log retention window
-    # (24h; see docs/relay-threat-model.md "Retention Bounds" and docs/operator-self-hosted-relay.md).
-    # Without this, Docker's default json-file driver keeps logs unbounded, contradicting the
-    # threat-model claim. Adjust only if you also update the published retention window.
+    # Size limits prevent unbounded local growth. Enforce the published 24-hour
+    # window with an age-based logging policy (see docs/operator-self-hosted-relay.md).
     logging:
       driver: json-file
       options:
