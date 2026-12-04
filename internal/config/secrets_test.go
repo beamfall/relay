@@ -1,8 +1,10 @@
 package config
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -13,6 +15,22 @@ func TestSecretFromEnvOrFilePrefersEnv(t *testing.T) {
 	}
 	if string(got) != "from-env" {
 		t.Fatalf("secret = %q", got)
+	}
+}
+
+func TestSecretFromEnvOrFileRejectsOversizedFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "secret")
+	if err := os.WriteFile(path, bytes.Repeat([]byte{'x'}, 64*1024+1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SecretFromEnvOrFile("", path); err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("oversized secret error = %v, want size rejection", err)
+	}
+}
+
+func TestSecretFromEnvOrFileRejectsNonRegularFile(t *testing.T) {
+	if _, err := SecretFromEnvOrFile("", t.TempDir()); err == nil || !strings.Contains(err.Error(), "regular file") {
+		t.Fatalf("directory secret error = %v, want file type rejection", err)
 	}
 }
 

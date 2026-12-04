@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
 	"runtime/debug"
 	"sync"
 	"sync/atomic"
@@ -140,7 +141,7 @@ type Config struct {
 	// default (8).
 	MaxPendingCarrierConnsPerSource int
 	// CarrierHandshakeTimeout bounds how long the server waits for the first
-	// carrier frame before reaping the connection. <=0 uses a default.
+	// carrier frame and its token verification. <=0 uses a default.
 	CarrierHandshakeTimeout time.Duration
 	// listenCarrier replaces net.Listen for the TCP carrier listener. It is an
 	// in-package test seam (nil in production) that lets tests present distinct
@@ -717,7 +718,7 @@ func (s *Server) acceptCarriers(ctx context.Context) {
 				_ = conn.Close()
 				return
 			}
-			s.handleCarrierConn(ctx, conn, endPending)
+			s.handleCarrierConn(ctx, pendingCtx, conn, endPending)
 		}()
 	}
 }
@@ -834,7 +835,9 @@ func (s *Server) recoverConnPanic(listener string, closeConn func()) {
 
 func (s *Server) reportConnPanic(listener string, r any) {
 	s.metrics.connPanics.Add(1)
-	s.logger.Error("connection handler panicked; connection closed", "listener", listener, "panic", fmt.Sprint(r), "stack", string(debug.Stack()))
+	// An extension can panic with input or credential data. Keep the type and
+	// call stack for diagnostics without recording the recovered value.
+	s.logger.Error("connection handler panicked; connection closed", "listener", listener, "panic_type", fmt.Sprintf("%T", r), "stack", string(debug.Stack()))
 }
 
 // reserveCarrierSlot takes an authenticated-carrier slot, held for the
@@ -852,7 +855,7 @@ func (s *Server) reserveCarrierSlot(rw protocol.FrameReadWriter) (func(), bool) 
 	}
 }
 
-func (s *Server) handleCarrierConn(ctx context.Context, conn net.Conn, endPending func()) {
+func (s *Server) handleCarrierConn(ctx, pendingCtx context.Context, conn net.Conn, endPending func()) {
 	defer conn.Close() //nolint:errcheck // carrier connection cleanup.
 	raw := conn
 	if secured, ok := conn.(*tls.Conn); ok {
@@ -861,13 +864,14 @@ func (s *Server) handleCarrierConn(ctx context.Context, conn net.Conn, endPendin
 	}
 	stopClosing := context.AfterFunc(ctx, func() { _ = raw.Close() })
 	defer stopClosing()
-	// Bound the handshake (both reads and writes): a carrier that connects and
-	// sends nothing—or advertises a zero TCP window during TLS handshake, error
-	// frames, or FrameAck—must not hold a goroutine or slot indefinitely.
-	if s.carrierHandshakeT > 0 {
-		_ = conn.SetDeadline(time.Now().Add(s.carrierHandshakeT))
-	}
-	verified, ok := s.carrierHandshake(ctx, conn, conn.RemoteAddr())
+	// The socket deadline bounds frame I/O. The context also bounds replay
+	// verification, including when this pending admission is evicted.
+	hsCtx, cancelHandshake := context.WithTimeout(pendingCtx, s.carrierHandshakeT)
+	defer cancelHandshake()
+	deadline, _ := hsCtx.Deadline()
+	_ = conn.SetDeadline(deadline)
+	verified, ok := s.carrierHandshake(hsCtx, conn, conn.RemoteAddr())
+	cancelHandshake()
 	if !ok {
 		endPending()
 		return
@@ -932,7 +936,7 @@ func (s *Server) acceptQUICCarriers(ctx context.Context) {
 				_ = conn.CloseWithError(0, "")
 				return
 			}
-			s.handleQUICCarrierConn(ctx, conn, endPending)
+			s.handleQUICCarrierConn(ctx, pendingCtx, conn, endPending)
 		}()
 	}
 }
@@ -1033,35 +1037,27 @@ func listenQUICCarrier(addr string, tlsConfig *tls.Config) (quicListener, error)
 	return &quicCarrierListener{Listener: listener, transport: transport, socket: socket}, nil
 }
 
-func (s *Server) handleQUICCarrierConn(ctx context.Context, conn *quic.Conn, endPending func()) {
+func (s *Server) handleQUICCarrierConn(ctx, pendingCtx context.Context, conn *quic.Conn, endPending func()) {
 	defer conn.CloseWithError(0, "") //nolint:errcheck // carrier connection cleanup.
 	// The handshake Hello/Ack exchange happens on the first stream the client
 	// opens (a QUIC connection has no connection-level byte stream of its own).
-	hsCtx := ctx
-	if s.carrierHandshakeT > 0 {
-		var cancel context.CancelFunc
-		hsCtx, cancel = context.WithTimeout(ctx, s.carrierHandshakeT)
-		defer cancel()
-	}
+	hsCtx, cancelHandshake := context.WithTimeout(pendingCtx, s.carrierHandshakeT)
+	defer cancelHandshake()
 	hsStream, err := conn.AcceptStream(hsCtx)
 	if err != nil {
 		s.metrics.handshakeFailures.Add(1)
 		s.handshakeThrottle.recordFailure(conn.RemoteAddr())
-		if s.redactConnLogs {
-			s.logger.Warn("quic carrier handshake stream failed", "err", err)
-		} else {
-			s.logger.Warn("quic carrier handshake stream failed", "remote", conn.RemoteAddr(), "err", err)
-		}
+		s.logHandshakeReadFailure("quic carrier handshake stream failed", conn.RemoteAddr(), err)
 		return
 	}
 	// Bound the Hello/Ack frame exchange (both reads and writes): AcceptStream
 	// only bounds how long we wait for the stream to open, so a peer that opens
 	// the stream and then sends a partial frame or stalls on Ack could otherwise
 	// hold the carrier slot indefinitely.
-	if s.carrierHandshakeT > 0 {
-		_ = hsStream.SetDeadline(time.Now().Add(s.carrierHandshakeT))
-	}
-	verified, ok := s.carrierHandshake(ctx, hsStream, conn.RemoteAddr())
+	deadline, _ := hsCtx.Deadline()
+	_ = hsStream.SetDeadline(deadline)
+	verified, ok := s.carrierHandshake(hsCtx, hsStream, conn.RemoteAddr())
+	cancelHandshake()
 	if !ok {
 		// Still counted as pending (the caller ends it), so refused sources
 		// cannot pile up lingering connections.
@@ -1100,11 +1096,7 @@ func (s *Server) carrierHandshake(ctx context.Context, rw protocol.FrameReadWrit
 		setHandshakeOutcome(span, dialOutcomeError)
 		s.metrics.recordDial(dialOutcomeError)
 		s.metrics.handshakeFailures.Add(1)
-		if s.redactConnLogs {
-			s.logger.Warn("carrier handshake failed", "err", err)
-		} else {
-			s.logger.Warn("carrier handshake failed", "remote", remote, "err", err)
-		}
+		s.logHandshakeReadFailure("carrier handshake failed", remote, err)
 		return VerifiedCarrier{}, false
 	}
 	if frame.Type != protocol.FrameHello || frame.Hello == nil || frame.Hello.Version != protocol.Version {
@@ -1152,6 +1144,13 @@ func (s *Server) carrierHandshake(ctx context.Context, rw protocol.FrameReadWrit
 	// carrier slot (SECREV-RELAY-8). Here we only record the outcome of this
 	// attempt to feed that throttle.
 	verified, err := s.verifyCarrierToken(ctx, frame.Hello.Token, frame.Hello.Hostnames, surface, frame.Hello.CacheVerificationKey)
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err == nil && !verified.ExpiresAt.IsZero() && !time.Now().Before(verified.ExpiresAt) {
+		// Durable nonce admission may have completed after token expiry.
+		err = ErrUnauthorized
+	}
 	if err != nil {
 		outcome := carrierDialOutcome(err)
 		setHandshakeOutcome(span, outcome)
@@ -1181,6 +1180,33 @@ func (s *Server) carrierHandshake(ctx context.Context, rw protocol.FrameReadWrit
 		verified.CacheVerificationKey = append([]byte(nil), frame.Hello.CacheVerificationKey...)
 	}
 	return verified, true
+}
+
+// A transport error can contain the peer's endpoint or text supplied by the
+// peer. Log only a bounded category, even in metadata mode.
+func (s *Server) logHandshakeReadFailure(message string, remote net.Addr, err error) {
+	code := "read_error"
+	switch {
+	case errors.Is(err, context.Canceled):
+		code = "context_canceled"
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, os.ErrDeadlineExceeded):
+		code = "deadline_exceeded"
+	case errors.Is(err, protocol.ErrFrameTooLarge):
+		code = "frame_too_large"
+	case errors.Is(err, sni.ErrTooLarge), errors.Is(err, sni.ErrTooManyRecords):
+		code = "client_hello_over_limit"
+	case errors.Is(err, sni.ErrNoSNI):
+		code = "sni_missing"
+	case errors.Is(err, sni.ErrNotTLS), errors.Is(err, sni.ErrUnsupportedTLS), errors.Is(err, sni.ErrShortHello):
+		code = "malformed_client_hello"
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		code = "incomplete_frame"
+	}
+	if s.redactConnLogs {
+		s.logger.Warn(message, "code", code)
+	} else {
+		s.logger.Warn(message, "remote", remote, "code", code)
+	}
 }
 
 func (s *Server) verifyCarrierToken(ctx context.Context, token []byte, hostnames []string, surface string, cacheVerificationKey []byte) (VerifiedCarrier, error) {
@@ -1612,11 +1638,7 @@ func (s *Server) handlePublicConn(ctx context.Context, conn net.Conn) {
 	result, err := sni.PeekClientHello(conn, 64*1024, s.publicPeekT)
 	if err != nil {
 		if s.publicRejectLog.shouldLog("peek_failed") {
-			if s.redactConnLogs {
-				s.logger.Warn("public rejected", "err", err)
-			} else {
-				s.logger.Warn("public rejected", "remote", conn.RemoteAddr(), "err", err)
-			}
+			s.logHandshakeReadFailure("public rejected", conn.RemoteAddr(), err)
 		}
 		return
 	}
@@ -1691,9 +1713,9 @@ func (s *Server) handlePublicConn(ctx context.Context, conn net.Conn) {
 		}
 		if s.publicRejectLog.shouldLog("open_carrier_stream_failed") {
 			if s.redactConnLogs {
-				s.logger.Warn("public rejected", "reason", err)
+				s.logger.Warn("public rejected", "reason", "open_carrier_stream_failed")
 			} else {
-				s.logger.Warn("public rejected", "remote", conn.RemoteAddr(), "host", result.ServerName, "carrier", carrier.id, "reason", err)
+				s.logger.Warn("public rejected", "remote", conn.RemoteAddr(), "host", result.ServerName, "carrier", carrier.id, "reason", "open_carrier_stream_failed")
 			}
 		}
 		return

@@ -131,8 +131,8 @@ func TestAutoTransportFallsBackWhenQUICGetsNoAnswer(t *testing.T) {
 	roundTrip(t, h.carrier.latestSession(t), "over-tcp-after-silence")
 }
 
-// rejectingQUICCarrier answers the Hello with a relay error frame.
-func rejectingQUICCarrier(t *testing.T, detail string) *lifecycleQUICCarrier {
+// replyingQUICCarrier sends a canned frame after reading the Hello.
+func replyingQUICCarrier(t *testing.T, reply protocol.Frame) *lifecycleQUICCarrier {
 	t.Helper()
 	clientSide, peer := net.Pipe()
 	t.Cleanup(func() { _ = peer.Close() })
@@ -140,14 +140,14 @@ func rejectingQUICCarrier(t *testing.T, detail string) *lifecycleQUICCarrier {
 		if _, err := protocol.ReadFrame(peer); err != nil {
 			return
 		}
-		_ = protocol.WriteFrame(peer, protocol.Frame{Type: protocol.FrameError, Error: detail})
+		_ = protocol.WriteFrame(peer, reply)
 	}()
 	return &lifecycleQUICCarrier{stream: clientSide}
 }
 
 func TestAutoTransportDoesNotFallBackWhenRelayRefusesOverQUIC(t *testing.T) {
 	h := newAutoHarness(t)
-	carrier := rejectingQUICCarrier(t, "unauthorized")
+	carrier := replyingQUICCarrier(t, protocol.Frame{Type: protocol.FrameError, Error: "unauthorized"})
 	h.client.dialQUICCarrier = func(context.Context, string) (quicCarrier, error) { return carrier, nil }
 
 	_, err := h.client.serveOnce(context.Background())
@@ -164,6 +164,58 @@ func TestAutoTransportDoesNotFallBackWhenRelayRefusesOverQUIC(t *testing.T) {
 		t.Fatal("a relay refusal must not hold QUIC off")
 	}
 	assertNoLiveCarrier(t, h.client)
+}
+
+func TestAutoTransportDropsUnrecognizedRelayRefusalText(t *testing.T) {
+	h := newAutoHarness(t)
+	carrier := replyingQUICCarrier(t, protocol.Frame{Type: protocol.FrameError, Error: "PEER-DETAIL-CANARY"})
+	h.client.dialQUICCarrier = func(context.Context, string) (quicCarrier, error) { return carrier, nil }
+	if _, err := h.client.serveOnce(t.Context()); err != errCarrierRejected {
+		t.Fatalf("serveOnce error = %v, want the bounded refusal", err)
+	}
+	if got := h.carrier.acceptedCount(); got != 0 {
+		t.Fatalf("TLS/TCP carriers after a refusal = %d, want 0", got)
+	}
+}
+
+func TestAutoTransportDoesNotFallBackWhenNoHostnameWasAccepted(t *testing.T) {
+	h := newAutoHarness(t)
+	carrier := replyingQUICCarrier(t, protocol.Frame{Type: protocol.FrameAck, Ack: &protocol.Ack{
+		Version: protocol.Version, CarrierID: "fake",
+	}})
+	h.client.dialQUICCarrier = func(context.Context, string) (quicCarrier, error) { return carrier, nil }
+	attempt, ctx, err := h.client.beginCarrierAttempt(t.Context(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.client.abortCarrierAttempt(attempt, false)
+	refresh := tokenRefreshFunc(h.client.cfg.TokenProvider)
+	token, err := refresh(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := h.client.establishCarrier(ctx, attempt, token, refresh, passthroughHello(), false); !errors.Is(err, errCarrierRejected) {
+		t.Fatalf("establishCarrier error = %v, want a rejected registration", err)
+	}
+	if got := h.tokens.Load(); got != 1 {
+		t.Fatalf("tokens obtained = %d, want 1 (no fallback after an empty Ack)", got)
+	}
+	if got := h.carrier.acceptedCount(); got != 0 {
+		t.Fatalf("TLS/TCP carriers after an empty Ack = %d, want 0", got)
+	}
+}
+
+func TestCarrierLogErrorDropsPeerQUICCloseReasons(t *testing.T) {
+	const detail = "PEER-DETAIL-CANARY"
+	for _, peer := range []error{
+		&quic.ApplicationError{Remote: true, ErrorCode: 42, ErrorMessage: detail},
+		&quic.TransportError{Remote: true, ErrorCode: 42, FrameType: 7, ErrorMessage: detail},
+	} {
+		safe := carrierLogError(fmt.Errorf("read carrier: %w", peer))
+		if !errors.Is(safe, peer) || strings.Contains(safe.Error(), detail) {
+			t.Fatalf("carrier log error = %v, want the same close code without peer text", safe)
+		}
+	}
 }
 
 // closedByRelayStream is a handshake stream on a QUIC connection the relay

@@ -382,7 +382,7 @@ func (c *Client) run(ctx context.Context, serve func(context.Context) (bool, err
 			backoff = c.backoffMin
 		}
 		if err != nil {
-			c.logger.Info("tunnel carrier session ended, reconnecting", "err", err)
+			c.logger.Info("tunnel carrier session ended, reconnecting", "err", carrierLogError(err))
 		} else {
 			c.logger.Info("tunnel carrier session ended, reconnecting")
 		}
@@ -497,7 +497,7 @@ func (c *Client) runRotating(ctx context.Context) {
 				backoff = c.backoffMin
 			}
 			if result.err != nil {
-				c.logger.Info("tunnel carrier session ended, reconnecting", "err", result.err)
+				c.logger.Info("tunnel carrier session ended, reconnecting", "err", carrierLogError(result.err))
 			} else {
 				c.logger.Info("tunnel carrier session ended, reconnecting")
 			}
@@ -798,7 +798,7 @@ func (c *Client) handleStream(ctx context.Context, stream net.Conn, streams *ses
 			return
 		case err := <-done:
 			if err != nil {
-				c.logger.Debug("tunnel stream copy ended abruptly", "err", err, "streams", streams.count())
+				c.logger.Debug("tunnel stream copy ended abruptly", "err", carrierLogError(err), "streams", streams.count())
 				if i == 0 {
 					deadline := time.Now().Add(abruptStreamAbortDeadline)
 					_ = stream.SetDeadline(deadline)

@@ -3,12 +3,15 @@ package relay
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/quic-go/quic-go"
 
 	"github.com/beamfall/relay/internal/protocol"
 )
@@ -263,6 +266,99 @@ func TestHandshakeTimeoutFeedsThrottle(t *testing.T) {
 	loopback := &net.TCPAddr{IP: net.ParseIP("127.0.0.1")}
 	waitFor(t, func() bool { return s.handshakeThrottle.FailureCount(loopback) == 1 },
 		"a malformed hello to count against the source")
+}
+
+type blockingCarrierVerifier struct {
+	started chan struct{}
+	stopped chan error
+}
+
+func (v blockingCarrierVerifier) VerifyTunnelToken(ctx context.Context, _ []byte, _ []string) (VerifiedCarrier, error) {
+	close(v.started)
+	<-ctx.Done()
+	v.stopped <- ctx.Err()
+	return VerifiedCarrier{}, ctx.Err()
+}
+
+func TestCarrierVerificationStopsWhenAdmissionEnds(t *testing.T) {
+	for _, transport := range []string{"tcp", "quic"} {
+		for _, tc := range []struct {
+			name    string
+			timeout time.Duration
+			want    error
+		}{
+			{"deadline", time.Second, context.DeadlineExceeded},
+			{"eviction", 30 * time.Second, context.Canceled},
+		} {
+			t.Run(transport+"/"+tc.name, func(t *testing.T) {
+				verifier := blockingCarrierVerifier{started: make(chan struct{}), stopped: make(chan error, 1)}
+				s, _ := startPreAuthTestRelayWithVerifier(t, t.Context(), Config{
+					QUICAddr:                "127.0.0.1:0",
+					CarrierHandshakeTimeout: tc.timeout,
+					MaxPendingCarrierConns:  1,
+				}, verifier)
+				ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+				defer cancel()
+				writeVerificationHello(t, ctx, s, transport)
+				select {
+				case <-verifier.started:
+				case <-ctx.Done():
+					t.Fatal("carrier did not reach token verification")
+				}
+				if tc.want == context.Canceled {
+					// Either transport can evict an older admission because they
+					// share the same pending budget.
+					dialer := net.Dialer{}
+					replacement, err := dialer.DialContext(ctx, "tcp", s.CarrierAddr())
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { _ = replacement.Close() })
+				}
+				select {
+				case got := <-verifier.stopped:
+					if !errors.Is(got, tc.want) {
+						t.Fatalf("verification stopped with %v, want %v", got, tc.want)
+					}
+				case <-ctx.Done():
+					t.Fatal("verification outlived the pending carrier admission")
+				}
+			})
+		}
+	}
+}
+
+func writeVerificationHello(t *testing.T, ctx context.Context, s *Server, transport string) {
+	t.Helper()
+	tlsConfig := &tls.Config{
+		InsecureSkipVerify: true, //nolint:gosec // The test uses an ephemeral self-signed cert.
+		MinVersion:         tls.VersionTLS13,
+		NextProtos:         []string{"beamfall-relay-carrier/1"},
+	}
+	var writer io.Writer
+	if transport == "quic" {
+		conn, err := quic.DialAddr(ctx, s.QUICAddr(), tlsConfig, protocol.QUICConfig())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = conn.CloseWithError(0, "") })
+		stream, err := conn.OpenStreamSync(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writer = stream
+	} else {
+		dialer := tls.Dialer{Config: tlsConfig}
+		conn, err := dialer.DialContext(ctx, "tcp", s.CarrierAddr())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		writer = conn
+	}
+	if _, err := io.Copy(writer, helloFrame(t, []byte("test-token"), []string{"home.relay.test"})); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func waitFor(t *testing.T, cond func() bool, what string) {

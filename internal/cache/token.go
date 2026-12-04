@@ -20,6 +20,9 @@ const (
 	MaxTokenTTL        = 24 * time.Hour
 	DefaultTokenTTL    = 6 * time.Hour
 	tokenDistinctBytes = 16
+	// A v1 token contains a 256-byte segment-set ID at most, an expiry, and
+	// one unpadded SHA-256 MAC. Bound work before splitting untrusted input.
+	maxAccessTokenBytes = 512
 )
 
 var ErrUnauthorized = errors.New("unauthorized cache access token")
@@ -53,7 +56,10 @@ func (v HMACTokenVerifier) VerifyCacheAccessToken(ctx context.Context, token str
 		return VerifiedAccess{}, ctx.Err()
 	default:
 	}
-	parts := strings.Split(token, "|")
+	if len(token) > maxAccessTokenBytes {
+		return VerifiedAccess{}, ErrUnauthorized
+	}
+	parts := strings.SplitN(token, "|", 5)
 	if len(parts) != 4 || parts[0] != TokenVersion {
 		return VerifiedAccess{}, ErrUnauthorized
 	}
@@ -66,41 +72,35 @@ func (v HMACTokenVerifier) VerifyCacheAccessToken(ctx context.Context, token str
 		return VerifiedAccess{}, ErrUnauthorized
 	}
 	expiresAt := time.Unix(expUnix, 0)
-	now := time.Now
+	now := time.Now()
 	if v.Now != nil {
-		now = v.Now
+		now = v.Now()
 	}
-	if !expiresAt.After(now()) || expiresAt.Sub(now()) > MaxTokenTTL {
+	if !expiresAt.After(now) || expiresAt.Sub(now) > MaxTokenTTL {
 		return VerifiedAccess{}, ErrUnauthorized
 	}
 	got, err := base64.RawURLEncoding.DecodeString(parts[3])
 	if err != nil {
 		return VerifiedAccess{}, ErrUnauthorized
 	}
-	ok := false
-	for _, key := range v.keys() {
-		want := signToken(key, parts[0], segmentSetID, parts[2])
-		if subtle.ConstantTimeCompare(got, want) == 1 {
-			ok = true
-		}
+	compare := func(key []byte) int {
+		return subtle.ConstantTimeCompare(got, signToken(key, parts[0], segmentSetID, parts[2]))
 	}
-	if !ok {
+	if v.Keys != nil {
+		if !v.Keys.matches(now, expiresAt, compare) {
+			return VerifiedAccess{}, ErrUnauthorized
+		}
+	} else if len(v.Key) < MinTokenKeyBytes || compare(v.Key) != 1 {
 		return VerifiedAccess{}, ErrUnauthorized
 	}
 	return VerifiedAccess{SegmentSetID: segmentSetID, ExpiresAt: expiresAt}, nil
 }
 
-func (v HMACTokenVerifier) keys() [][]byte {
-	if v.Keys != nil {
-		return v.Keys.Snapshot()
-	}
-	return [][]byte{v.Key}
-}
-
 type VerificationKeys struct {
-	mu       sync.RWMutex
-	current  []byte
-	previous []byte
+	mu            sync.RWMutex
+	current       []byte
+	previous      []byte
+	previousUntil time.Time
 }
 
 func NewVerificationKeys(current []byte) (*VerificationKeys, error) {
@@ -116,9 +116,27 @@ func (k *VerificationKeys) Rotate(current []byte) error {
 	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
+	if hmac.Equal(k.current, current) {
+		return nil
+	}
 	k.previous = append(k.previous[:0], k.current...)
+	k.previousUntil = time.Now().Add(MaxTokenTTL)
 	k.current = append(k.current[:0], current...)
 	return nil
+}
+
+func (k *VerificationKeys) matches(now, expiresAt time.Time, compare func([]byte) int) bool {
+	k.mu.RLock()
+	defer k.mu.RUnlock()
+	if len(k.current) < MinTokenKeyBytes {
+		return false
+	}
+	match := compare(k.current)
+	// Every token signed before the rotation expires within this overlap.
+	if len(k.previous) >= MinTokenKeyBytes && now.Before(k.previousUntil) && !expiresAt.After(k.previousUntil) {
+		match |= compare(k.previous)
+	}
+	return match == 1
 }
 
 func (k *VerificationKeys) Snapshot() [][]byte {

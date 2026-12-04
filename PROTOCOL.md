@@ -130,8 +130,8 @@ Cache-surface hello:
   from the passthrough carrier version so cache messages can evolve without changing byte-blind
   passthrough.
 - **`cache_verification_key`**: per-carrier-session HMAC verification key for CacheAccessTokens.
-  The relay accepts tokens signed by the current key and the immediately previous key after a
-  reconnect, so rotation overlaps until the new connection is confirmed.
+  After rotation, the relay accepts the immediately previous key for at most the maximum token TTL
+  (24 hours). A token verified with that key also has to expire by the end of that overlap.
 
 The relay calls its `TokenVerifier` seam with the opaque token bytes and requested
 hostnames. On success it returns:
@@ -250,6 +250,8 @@ carrier stream back to the home server. The relay sends a pull request for the s
 set and segment name; N concurrent client waiters for the same pair share that one pull. This is
 additive to cache protocol version 1: clients still use the same CacheAccessToken and the same
 `/cache/v1/segments/{segment}` URL.
+Segment responses use `Cache-Control: private, no-store` because the bearer token, including its
+segment-set scope and expiration, must be checked on every request.
 
 ```json
 {
@@ -418,7 +420,7 @@ at `now_unix` and an empty nonce store; when `replay_of` is set, first present t
 
 ## Public Routing
 
-The relay reads only enough bytes to parse one TLS ClientHello record and extract SNI. It
+The relay reads only enough TLS records to parse one ClientHello and extract SNI. It
 does not terminate TLS, hold public certificates, validate Stream Tokens, inspect HTTP, or
 modify payload bytes. The bytes read for SNI are replayed into the yamux stream before the
 remaining client connection bytes, so the home server receives a pristine ClientHello.
@@ -426,7 +428,7 @@ remaining client connection bytes, so the home server receives a pristine Client
 Connections are closed without an application response when:
 
 - no ClientHello arrives before the SNI read deadline,
-- the ClientHello has no SNI,
+- the ClientHello has malformed extension framing or no SNI,
 - the ClientHello exceeds the configured bound,
 - no carrier is registered for the exact hostname,
 - the carrier's concurrent-stream cap is exhausted (default: `MaxStreamsPerCarrier`, configurable

@@ -124,6 +124,9 @@ func TestServerServesSegmentsAndAggregateOnlyMetrics(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d, want 200", resp.StatusCode)
 	}
+	if got := resp.Header.Get("Cache-Control"); got != "private, no-store" {
+		t.Fatalf("cached segment Cache-Control = %q, want private, no-store", got)
+	}
 
 	metricsResp, err := http.Get("http://" + server.AdminAddr() + "/metrics")
 	if err != nil {
@@ -145,6 +148,88 @@ func TestServerServesSegmentsAndAggregateOnlyMetrics(t *testing.T) {
 		if strings.Contains(logs.String(), forbidden) {
 			t.Fatalf("cache-serve log leaked cache privacy value %q:\n%s", forbidden, logs.String())
 		}
+	}
+}
+
+type countingCacheVerifier struct {
+	TokenVerifier
+	calls atomic.Int64
+}
+
+func (v *countingCacheVerifier) VerifyCacheAccessToken(ctx context.Context, token string) (VerifiedAccess, error) {
+	v.calls.Add(1)
+	return v.TokenVerifier.VerifyCacheAccessToken(ctx, token)
+}
+
+func TestServerBoundsCacheAndAdminRequestHeaders(t *testing.T) {
+	now := testCacheNow()
+	store, err := NewStore(t.TempDir(), testKey, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	const set, segment = "header-test", "0001.m4s"
+	if err := store.Put(set, segment, Entry{Bytes: []byte("ciphertext"), ExpiresAt: now.Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	token, err := MintToken(testKey, set, now.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier := &countingCacheVerifier{TokenVerifier: HMACTokenVerifier{Key: testKey, Now: func() time.Time { return now }}}
+	server, err := Start(t.Context(), Config{
+		Addr:      "127.0.0.1:0",
+		AdminAddr: "127.0.0.1:0",
+		TLSConfig: &tls.Config{
+			Certificates: []tls.Certificate{testCertificate(t)},
+			MinVersion:   tls.VersionTLS13,
+		},
+		TokenVerifier: verifier,
+		Store:         store,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = server.Close() })
+	client := &http.Client{
+		Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}, //nolint:gosec // Local test certificate.
+		Timeout:   3 * time.Second,
+	}
+	t.Cleanup(client.CloseIdleConnections)
+	for _, endpoint := range []struct {
+		name string
+		url  string
+	}{
+		{"cache", "https://" + server.Addr() + "/cache/v1/segments/" + segment},
+		{"admin", "http://" + server.AdminAddr() + "/metrics"},
+	} {
+		t.Run(endpoint.name, func(t *testing.T) {
+			for _, tc := range []struct {
+				size int
+				want int
+			}{
+				{8 << 10, http.StatusOK},
+				{32 << 10, http.StatusRequestHeaderFieldsTooLarge},
+			} {
+				req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, endpoint.url, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Header.Set("Authorization", "Bearer "+token)
+				req.Header.Set("X-Test-Padding", strings.Repeat("x", tc.size))
+				resp, err := client.Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_ = resp.Body.Close()
+				if resp.StatusCode != tc.want {
+					t.Errorf("status for %d header bytes = %d, want %d", tc.size, resp.StatusCode, tc.want)
+				}
+			}
+		})
+	}
+	if got := verifier.calls.Load(); got != 1 {
+		t.Errorf("cache verifier called %d times, want only the valid request", got)
 	}
 }
 
@@ -357,7 +442,7 @@ func TestServerPullThroughCoalescesWaiters(t *testing.T) {
 	close(release)
 	for range viewers {
 		resp := <-responses
-		if resp.status != http.StatusOK || string(resp.body) != "ciphertext" {
+		if resp.status != http.StatusOK || string(resp.body) != "ciphertext" || resp.cacheControl != "private, no-store" {
 			t.Fatalf("response = %#v, want one pulled segment", resp)
 		}
 	}
@@ -715,8 +800,9 @@ func getCacheSegment(t *testing.T, server *Server, token, segment string) int {
 }
 
 type cacheResponse struct {
-	status int
-	body   []byte
+	status       int
+	body         []byte
+	cacheControl string
 }
 
 func getCacheSegmentResponse(t *testing.T, server *Server, token, segment string) cacheResponse {
@@ -736,7 +822,7 @@ func getCacheSegmentResponse(t *testing.T, server *Server, token, segment string
 	if err != nil {
 		t.Fatalf("read segment: %v", err)
 	}
-	return cacheResponse{status: resp.StatusCode, body: body}
+	return cacheResponse{status: resp.StatusCode, body: body, cacheControl: resp.Header.Get("Cache-Control")}
 }
 
 func TestServerEnforcesConnectionCap(t *testing.T) {

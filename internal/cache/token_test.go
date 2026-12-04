@@ -81,3 +81,45 @@ func TestHMACTokenVerifierAcceptsCurrentAndPreviousKeysAcrossRotation(t *testing
 		t.Fatalf("verify new token after rotation: %v", err)
 	}
 }
+
+func TestHMACTokenVerifierBoundsRetiredKeyOverlap(t *testing.T) {
+	rotatedAt := time.Now().UTC().Truncate(time.Second)
+	current := []byte("abcdefghijklmnopqrstuvwxyz0123456789")
+	keys, err := NewVerificationKeys(testKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := keys.Rotate(current); err != nil {
+		t.Fatal(err)
+	}
+	now := rotatedAt.Add(time.Hour)
+	verifier := HMACTokenVerifier{Keys: keys, Now: func() time.Time { return now }}
+	for _, tc := range []struct {
+		name string
+		key  []byte
+		end  time.Time
+		want error
+	}{
+		{"previous within overlap", testKey, rotatedAt.Add(DefaultTokenTTL), nil},
+		{"previous extends past overlap", testKey, rotatedAt.Add(MaxTokenTTL + time.Minute), ErrUnauthorized},
+		{"current extends past overlap", current, rotatedAt.Add(MaxTokenTTL + time.Minute), nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			token, err := MintToken(tc.key, "segset", tc.end)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := verifier.VerifyCacheAccessToken(t.Context(), token); err != tc.want {
+				t.Fatalf("verify err = %v, want %v", err, tc.want)
+			}
+		})
+	}
+	now = rotatedAt.Add(MaxTokenTTL + time.Hour)
+	token, err := MintToken(testKey, "segset", now.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := verifier.VerifyCacheAccessToken(t.Context(), token); err != ErrUnauthorized {
+		t.Fatalf("verify after rotation overlap err = %v, want unauthorized", err)
+	}
+}

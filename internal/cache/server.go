@@ -25,6 +25,11 @@ import (
 // HTTPS listener.
 const DefaultMaxConns = 1024
 
+// The cache and its admin endpoints need only a short bearer credential and
+// ordinary request metadata. Keep header buffers bounded independently of the
+// concurrent connection limit.
+const maxRequestHeaderBytes = 16 << 10
+
 type Config struct {
 	Addr              string
 	AdminAddr         string
@@ -130,6 +135,7 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 	s.httpServer = &http.Server{
 		Addr:              cfg.Addr,
 		Handler:           mux,
+		MaxHeaderBytes:    maxRequestHeaderBytes,
 		ReadHeaderTimeout: 5 * time.Second,
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       60 * time.Second,
@@ -163,6 +169,7 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 		s.adminServer = &http.Server{
 			Addr:              cfg.AdminAddr,
 			Handler:           adminMux,
+			MaxHeaderBytes:    maxRequestHeaderBytes,
 			ReadHeaderTimeout: 5 * time.Second,
 			WriteTimeout:      10 * time.Second,
 			IdleTimeout:       60 * time.Second,
@@ -226,6 +233,9 @@ func (s *Server) Close() error {
 }
 
 func (s *Server) handleSegment(w http.ResponseWriter, r *http.Request) {
+	// The URL contains only a segment name. Its set and lifetime are bound to
+	// the bearer token, so even a client's private cache must not reuse it.
+	w.Header().Set("Cache-Control", "private, no-store")
 	if r.Method != http.MethodGet {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
@@ -270,14 +280,12 @@ func (s *Server) serveEntry(w http.ResponseWriter, entry Entry) {
 	s.metrics.bytesServed.Add(int64(len(entry.Bytes)))
 	w.Header().Set("Content-Type", entry.ContentType)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Cache-Control", "private, max-age=60")
 	_, _ = w.Write(entry.Bytes)
 }
 
 func (s *Server) serveStream(w http.ResponseWriter, entry StreamEntry) {
 	w.Header().Set("Content-Type", entry.ContentType)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Cache-Control", "private, max-age=60")
 	w.Header().Set("Content-Length", strconv.FormatInt(entry.Size, 10))
 	bufPtr := cacheCopyBufPool.Get().(*[]byte)
 	written, _ := io.CopyBuffer(w, entry.Body, *bufPtr)

@@ -170,7 +170,7 @@ func parseClientHello(handshake []byte) (string, error) {
 	pos += compressionLen
 	extensionsLen := int(binary.BigEndian.Uint16(body[pos : pos+2]))
 	pos += 2
-	if pos+extensionsLen > len(body) {
+	if pos+extensionsLen != len(body) {
 		return "", ErrShortHello
 	}
 	extensions := body[pos : pos+extensionsLen]
@@ -179,7 +179,10 @@ func parseClientHello(handshake []byte) (string, error) {
 		foundSNI bool
 		sniName  string
 	)
-	for len(extensions) >= 4 {
+	for len(extensions) > 0 {
+		if len(extensions) < 4 {
+			return "", ErrShortHello
+		}
 		extType := binary.BigEndian.Uint16(extensions[0:2])
 		extLen := int(binary.BigEndian.Uint16(extensions[2:4]))
 		extensions = extensions[4:]
@@ -213,7 +216,7 @@ func parseServerNameExtension(ext []byte) (string, error) {
 		return "", ErrShortHello
 	}
 	listLen := int(binary.BigEndian.Uint16(ext[0:2]))
-	if listLen+2 > len(ext) {
+	if listLen+2 != len(ext) {
 		return "", ErrShortHello
 	}
 	names := ext[2 : 2+listLen]
@@ -221,7 +224,10 @@ func parseServerNameExtension(ext []byte) (string, error) {
 		foundHost bool
 		hostName  string
 	)
-	for len(names) >= 3 {
+	for len(names) > 0 {
+		if len(names) < 3 {
+			return "", ErrShortHello
+		}
 		nameType := names[0]
 		nameLen := int(binary.BigEndian.Uint16(names[1:3]))
 		names = names[3:]

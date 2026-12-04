@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"time"
 
@@ -226,7 +227,7 @@ func (c *Client) establishCarrier(ctx context.Context, attempt *carrierAttempt, 
 		if ctx.Err() != nil || relayAnsweredOverQUIC(err) {
 			return nil, nil, "", err
 		}
-		c.logger.Warn("quic carrier unavailable, trying TLS/TCP", "relay", c.cfg.RelayAddr, "err", err)
+		c.logger.Warn("quic carrier unavailable, trying TLS/TCP", "relay", c.cfg.RelayAddr, "err", carrierLogError(err))
 		fellBack = true
 		if refresh != nil {
 			if token, err = refresh(ctx); err != nil {
@@ -254,6 +255,20 @@ func relayAnsweredOverQUIC(err error) bool {
 	}
 	var closed *quic.ApplicationError
 	return errors.As(err, &closed) && closed.Remote
+}
+
+// A peer can set the QUIC close reason. Preserve its numeric code for
+// diagnostics without logging arbitrary text.
+func carrierLogError(err error) error {
+	var application *quic.ApplicationError
+	if errors.As(err, &application) && application.Remote {
+		return &quic.ApplicationError{Remote: true, ErrorCode: application.ErrorCode}
+	}
+	var transport *quic.TransportError
+	if errors.As(err, &transport) && transport.Remote {
+		return &quic.TransportError{Remote: true, ErrorCode: transport.ErrorCode, FrameType: transport.FrameType}
+	}
+	return err
 }
 
 // probeQUIC is one QUIC attempt bounded by the automatic transport's budget.
@@ -468,7 +483,7 @@ func (c *Client) dialQUIC(ctx context.Context, attempt *carrierAttempt, token []
 		return nil, nil, fmt.Errorf("write carrier hello: %w", firstContextError(helloContextErr, ctx.Err()))
 	}
 	ackCtx, cancel := context.WithTimeout(ctx, c.cfg.CarrierAckTimeout)
-	err = c.readCarrierAck(ackCtx, hsStream)
+	err = c.readCarrierAck(ackCtx, hsStream, hello)
 	ackContextErr := ackCtx.Err()
 	cancel()
 	if err != nil {
@@ -606,7 +621,7 @@ func (c *Client) handshake(ctx context.Context, rw protocol.FrameReadWriter, tok
 		return fmt.Errorf("write carrier hello: %w", firstContextError(helloContextErr, ctx.Err()))
 	}
 	ackCtx, cancel := context.WithTimeout(ctx, c.cfg.CarrierAckTimeout)
-	err = c.readCarrierAck(ackCtx, rw)
+	err = c.readCarrierAck(ackCtx, rw, opts)
 	ackContextErr := ackCtx.Err()
 	cancel()
 	if err != nil {
@@ -625,11 +640,11 @@ func (c *Client) writeCarrierHello(ctx context.Context, rw protocol.FrameReadWri
 	return c.writeHello(ctx, rw, token, opts)
 }
 
-func (c *Client) readCarrierAck(ctx context.Context, rw protocol.FrameReadWriter) error {
+func (c *Client) readCarrierAck(ctx context.Context, rw protocol.FrameReadWriter, opts helloOptions) error {
 	if c.readAckCarrier != nil {
 		return c.readAckCarrier(ctx, rw)
 	}
-	return c.readAck(ctx, rw)
+	return c.readAck(ctx, rw, opts)
 }
 
 func (c *Client) writeHello(ctx context.Context, rw protocol.FrameReadWriter, token []byte, opts helloOptions) error {
@@ -645,18 +660,52 @@ func (c *Client) writeHello(ctx context.Context, rw protocol.FrameReadWriter, to
 	return nil
 }
 
-func (c *Client) readAck(ctx context.Context, rw protocol.FrameReadWriter) error {
+func (c *Client) readAck(ctx context.Context, rw protocol.FrameReadWriter, opts helloOptions) error {
 	frame, err := readFrameWithDeadline(ctx, rw, c.cfg.CarrierAckTimeout)
 	if err != nil {
 		return fmt.Errorf("read carrier ack: %w", err)
 	}
 	if frame.Type != protocol.FrameAck || frame.Ack == nil {
-		if frame.Type == protocol.FrameError && frame.Error != "" {
-			return fmt.Errorf("%w: %s", errCarrierRejected, frame.Error)
+		if frame.Type == protocol.FrameError {
+			switch frame.Error {
+			case "unauthorized", "invalid hello", "over capacity":
+				return fmt.Errorf("%w: %s", errCarrierRejected, frame.Error)
+			default:
+				return errCarrierRejected
+			}
 		}
 		return fmt.Errorf("%w: malformed Ack", errCarrierRejected)
 	}
+	// Ack.Version is informational. Cache registration separately confirms the
+	// dedicated surface and the cache protocol version offered in the Hello.
+	ack := frame.Ack
+	if opts.surface == protocol.SurfaceCache {
+		if ack.Surface != protocol.SurfaceCache || ack.CacheProtocolVersion != opts.cacheProtocolVersion {
+			return fmt.Errorf("%w: Ack did not confirm the requested cache protocol", errCarrierRejected)
+		}
+	} else if (ack.Surface != "" && ack.Surface != protocol.SurfacePassthrough) || ack.CacheProtocolVersion != 0 {
+		return fmt.Errorf("%w: Ack did not confirm the passthrough surface", errCarrierRejected)
+	}
+	if len(ack.Hostnames) == 0 {
+		return fmt.Errorf("%w: no requested hostname was accepted", errCarrierRejected)
+	}
+	requested := make(map[string]struct{}, len(c.cfg.Hostnames))
+	for _, host := range c.cfg.Hostnames {
+		if normalized := normalizeAckHostname(host); normalized != "" {
+			requested[normalized] = struct{}{}
+		}
+	}
+	for _, host := range ack.Hostnames {
+		if _, ok := requested[normalizeAckHostname(host)]; !ok {
+			return fmt.Errorf("%w: Ack named an unrequested hostname", errCarrierRejected)
+		}
+	}
 	return nil
+}
+
+// Hostname normalization matches Relay registration and token verification.
+func normalizeAckHostname(host string) string {
+	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
 }
 
 type deadlineReadWriter interface {
