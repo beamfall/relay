@@ -166,6 +166,31 @@ func TestAutoTransportDoesNotFallBackWhenRelayRefusesOverQUIC(t *testing.T) {
 	assertNoLiveCarrier(t, h.client)
 }
 
+func TestAutoTransportDropsUnrecognizedRelayRefusalText(t *testing.T) {
+	h := newAutoHarness(t)
+	carrier := rejectingQUICCarrier(t, "PEER-DETAIL-CANARY")
+	h.client.dialQUICCarrier = func(context.Context, string) (quicCarrier, error) { return carrier, nil }
+	if _, err := h.client.serveOnce(t.Context()); err != errCarrierRejected {
+		t.Fatalf("serveOnce error = %v, want the bounded refusal", err)
+	}
+	if got := h.carrier.acceptedCount(); got != 0 {
+		t.Fatalf("TLS/TCP carriers after a refusal = %d, want 0", got)
+	}
+}
+
+func TestCarrierLogErrorDropsPeerQUICCloseReasons(t *testing.T) {
+	const detail = "PEER-DETAIL-CANARY"
+	for _, peer := range []error{
+		&quic.ApplicationError{Remote: true, ErrorCode: 42, ErrorMessage: detail},
+		&quic.TransportError{Remote: true, ErrorCode: 42, FrameType: 7, ErrorMessage: detail},
+	} {
+		safe := carrierLogError(fmt.Errorf("read carrier: %w", peer))
+		if !errors.Is(safe, peer) || strings.Contains(safe.Error(), detail) {
+			t.Fatalf("carrier log error = %v, want the same close code without peer text", safe)
+		}
+	}
+}
+
 // closedByRelayStream is a handshake stream on a QUIC connection the relay
 // closed before the client read an answer: quic-go drops unread stream data on
 // a connection close, and an admission refusal closes with no frame at all.

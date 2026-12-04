@@ -12,21 +12,20 @@ to a live carrier purely by SNI hostname against its in-memory carrier registry 
 relay). Nothing about a spliced stream is persisted. That makes the byte path trivially replicable:
 any instance that holds a carrier's live session can serve that carrier's public traffic.
 
-The instance-local state that is **not** shared today, and therefore bounds horizontal scaling:
+These state boundaries determine what a future multi-instance deployment must configure:
 
 1. **Carrier registry** — which carriers are connected, and which hostnames each claims. A carrier
    dials exactly one relay instance and its session lives on that instance only. A public
    connection can only be served by the instance holding that carrier's session.
-2. **Fair-use accounting** — per-tunnel rolling byte counters live in one process's memory and
-   reset on restart (`docs/operator-self-hosted-relay.md`, "Single-instance ceiling"). Fanning one
-   carrier across instances behind a load balancer multiplies the effective limit by the instance
-   count, so it must not be done until accounting is shared.
-3. **Replay-protection nonce cache** — `HostedTokenVerifier`'s accepted-nonce set is per-process and
-   does not survive restart (`internal/relay/hosted_token.go`). Its safety rests on the short token
-   TTL (currently ~5 min, ADR-0018 §5): the replay window a restart or a second instance opens is
-   bounded to that TTL. Multiple instances each keep an independent nonce cache, so a stolen token
-   could be replayed once per instance within its TTL until the cache is shared or made persistent
-   (already flagged in that file as RV-RELAY-007).
+2. **Fair-use accounting** — the default memory backend keeps per-tunnel rolling byte counters
+   per process and resets them on restart. Sharing those counters requires the Redis backend,
+   with the same accounting configuration across instances.
+3. **Replay protection** — the hosted verifier requires a durable nonce authority. Its
+   process-local cache supplies metrics only. Self-hosted HMAC v2 uses a persistent replay-state
+   file, which survives restart. Relays accepting the same token must share one nonce authority
+   across instances. A file-backed authority requires shared storage with working advisory locks
+   and atomic rename. Separate local files are independent, even when every replica uses the same
+   path inside its own filesystem.
 
 ## Token expiry and session lifetime (RELAY-REVOKE-1)
 
@@ -63,10 +62,9 @@ Two layers, taken in order of blast radius:
     carriers must be able to dial any instance and have public traffic follow. Higher blast radius;
     defer until sticky ingress is proven insufficient.
 
-- **Shared fair-use accounting and nonce store** must land *before* one carrier is ever fanned across
-  instances. Until then, keep one carrier pinned to one instance (sticky ingress does this for free).
-  A durable, TTL-indexed shared store (per the notes in `hosted_token.go` and
-  `docs/operator-self-hosted-relay.md`) covers both the nonce cache and fair-use counters.
+- **Shared fair-use accounting and nonce authority** must be configured and verified before one
+  carrier is fanned across instances. Use the Redis fair-use backend and a common durable replay
+  authority. Keep one carrier pinned to one instance when either state backend is local.
 
 ## Failover approach (scoped, not built)
 
@@ -90,7 +88,7 @@ Two layers, taken in order of blast radius:
 
 ## Open items (tracked elsewhere)
 
-- Durable shared fair-use accounting for multi-instance (ADR-0025; tracked as a follow-up idea).
-- Shared/persistent nonce store for the hosted verifier (RV-RELAY-007; `internal/relay/hosted_token.go`).
-- These are prerequisites for fanning a single carrier across instances; single-carrier-per-instance
-  (sticky ingress) needs neither and is the recommended launch posture.
+- Verify shared accounting and replay admission on the intended production storage before
+  enabling multi-instance routing or failover (ADR-0025, RV-RELAY-007).
+- Keep the nonce authority durable even with one Relay instance. Sticky ingress avoids the need
+  for shared accounting when a carrier stays on one instance.

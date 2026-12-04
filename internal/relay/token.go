@@ -48,6 +48,8 @@ func ValidateTokenStrength(token []byte) error {
 	return nil
 }
 
+// TokenVerifier authenticates a pending carrier. Verification, including replay
+// admission, must stop when ctx is canceled by the deadline or pending eviction.
 type TokenVerifier interface {
 	VerifyTunnelToken(ctx context.Context, token []byte, requestedHostnames []string) (VerifiedCarrier, error)
 }

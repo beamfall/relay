@@ -5,11 +5,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/iotest"
+	"time"
 
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
@@ -152,6 +156,56 @@ func TestCarrierAuthorizationFailureLogsUseBoundedCodes(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+func TestRedactedCarrierReadFailureDoesNotLogTransportDetails(t *testing.T) {
+	const detail = "TRANSPORT-DETAIL-CANARY"
+	remote := &net.TCPAddr{IP: net.IPv4(198, 51, 100, 19), Port: 9443}
+	transportErr := &net.OpError{
+		Op: "read", Net: "tcp", Addr: remote,
+		Err: fmt.Errorf("%w: %s", context.DeadlineExceeded, detail),
+	}
+	var logs bytes.Buffer
+	s, _ := newHandshakeServer(t, tokenMap{})
+	s.logger = slog.New(slog.NewTextHandler(&logs, nil))
+	rw := struct {
+		io.Reader
+		io.Writer
+	}{iotest.ErrReader(transportErr), io.Discard}
+	if _, ok := s.carrierHandshake(t.Context(), rw, remote); ok {
+		t.Fatal("handshake accepted a failed read")
+	}
+	got := logs.String()
+	if !strings.Contains(got, "code=deadline_exceeded") || strings.Contains(got, detail) || strings.Contains(got, remote.String()) {
+		t.Fatalf("read error log did not preserve redaction and the bounded code: %s", got)
+	}
+}
+
+func TestCarrierRejectsTokenExpiredAtVerificationCompletion(t *testing.T) {
+	const host = "home.relay.test"
+	s, _ := newHandshakeServer(t, tokenMap{"test-token": {
+		ID: "carrier-1", Hostnames: []string{host}, ExpiresAt: time.Now().Add(-time.Second),
+	}})
+	rw := &rwPair{r: helloFrame(t, []byte("test-token"), []string{host}), w: &bytes.Buffer{}}
+	if _, ok := s.carrierHandshake(t.Context(), rw, nil); ok {
+		t.Fatal("handshake accepted verification completed after token expiry")
+	}
+	reply, err := protocol.ReadFrame(rw.w)
+	if err != nil || reply.Type != protocol.FrameError || reply.Error != "unauthorized" {
+		t.Fatalf("reply = %+v, %v; want a generic authorization error", reply, err)
+	}
+}
+
+func TestConnectionPanicDoesNotLogValue(t *testing.T) {
+	const detail = "PANIC-VALUE-CANARY"
+	var logs bytes.Buffer
+	s, _ := newHandshakeServer(t, tokenMap{})
+	s.logger = slog.New(slog.NewTextHandler(&logs, nil))
+	s.reportConnPanic("carrier", detail)
+	got := logs.String()
+	if !strings.Contains(got, "panic_type=string") || strings.Contains(got, detail) {
+		t.Fatalf("panic log did not preserve the type and redact the value: %s", got)
 	}
 }
 

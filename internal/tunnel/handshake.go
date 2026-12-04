@@ -226,7 +226,7 @@ func (c *Client) establishCarrier(ctx context.Context, attempt *carrierAttempt, 
 		if ctx.Err() != nil || relayAnsweredOverQUIC(err) {
 			return nil, nil, "", err
 		}
-		c.logger.Warn("quic carrier unavailable, trying TLS/TCP", "relay", c.cfg.RelayAddr, "err", err)
+		c.logger.Warn("quic carrier unavailable, trying TLS/TCP", "relay", c.cfg.RelayAddr, "err", carrierLogError(err))
 		fellBack = true
 		if refresh != nil {
 			if token, err = refresh(ctx); err != nil {
@@ -254,6 +254,20 @@ func relayAnsweredOverQUIC(err error) bool {
 	}
 	var closed *quic.ApplicationError
 	return errors.As(err, &closed) && closed.Remote
+}
+
+// A peer can set the QUIC close reason. Preserve its numeric code for
+// diagnostics without logging arbitrary text.
+func carrierLogError(err error) error {
+	var application *quic.ApplicationError
+	if errors.As(err, &application) && application.Remote {
+		return &quic.ApplicationError{Remote: true, ErrorCode: application.ErrorCode}
+	}
+	var transport *quic.TransportError
+	if errors.As(err, &transport) && transport.Remote {
+		return &quic.TransportError{Remote: true, ErrorCode: transport.ErrorCode, FrameType: transport.FrameType}
+	}
+	return err
 }
 
 // probeQUIC is one QUIC attempt bounded by the automatic transport's budget.
@@ -651,8 +665,13 @@ func (c *Client) readAck(ctx context.Context, rw protocol.FrameReadWriter) error
 		return fmt.Errorf("read carrier ack: %w", err)
 	}
 	if frame.Type != protocol.FrameAck || frame.Ack == nil {
-		if frame.Type == protocol.FrameError && frame.Error != "" {
-			return fmt.Errorf("%w: %s", errCarrierRejected, frame.Error)
+		if frame.Type == protocol.FrameError {
+			switch frame.Error {
+			case "unauthorized", "invalid hello", "over capacity":
+				return fmt.Errorf("%w: %s", errCarrierRejected, frame.Error)
+			default:
+				return errCarrierRejected
+			}
 		}
 		return fmt.Errorf("%w: malformed Ack", errCarrierRejected)
 	}
