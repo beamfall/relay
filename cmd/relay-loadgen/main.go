@@ -112,7 +112,11 @@ func main() {
 			CarrierID: "loadgen",
 			Hostnames: []string{*host},
 		},
-		StreamCap: *streams + 8,
+		// Every generated stream uses the same loopback source and carrier.
+		StreamCap:                 *streams + 8,
+		MaxPublicConns:            *streams + 8,
+		MaxPublicConnsPerIP:       *streams + 8,
+		MaxStreamsPerIPPerCarrier: *streams + 8,
 		FairUse: relay.FairUseConfig{
 			Enabled:           *fairUse,
 			WindowDays:        30,
@@ -161,7 +165,8 @@ func main() {
 	perStreamBps := (*mbps * 1000 * 1000 / 8) / float64(*streams)
 
 	start := time.Now()
-	runCtx, cancelRun := context.WithDeadline(ctx, start.Add(*duration))
+	deadline := start.Add(*duration)
+	runCtx, cancelRun := context.WithDeadline(ctx, deadline)
 	defer cancelRun()
 	var wg sync.WaitGroup
 	for i := 0; i < *streams; i++ {
@@ -169,7 +174,7 @@ func main() {
 		go func(i int) {
 			defer wg.Done()
 			latency, n, err := runStream(runCtx, node.PublicAddr(), *host, roots, perStreamBps)
-			if err != nil && runCtx.Err() == nil {
+			if err != nil && runCtx.Err() == nil && time.Now().Before(deadline) {
 				log.Printf("stream %d failed: %v", i, err)
 				return
 			}

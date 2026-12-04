@@ -204,8 +204,12 @@ func RunLatency(ctx context.Context, opts LatencyOptions) (LatencyResult, error)
 			MinVersion:   tls.VersionTLS13,
 		},
 		TokenVerifier: verifier,
-		StreamCap:     opts.MediaStreams + 8,
-		Logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
+		// The media streams and the control probe share one loopback source.
+		StreamCap:                 opts.MediaStreams + 8,
+		MaxPublicConns:            opts.MediaStreams + 8,
+		MaxPublicConnsPerIP:       opts.MediaStreams + 8,
+		MaxStreamsPerIPPerCarrier: opts.MediaStreams + 8,
+		Logger:                    slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	if err != nil {
 		return LatencyResult{}, fmt.Errorf("start relay: %w", err)
