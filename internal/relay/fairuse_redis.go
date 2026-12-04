@@ -124,6 +124,8 @@ func newRedisFairUseStore(ctx context.Context, rawURL string, windowHours int64)
 	if err != nil {
 		return nil, fmt.Errorf("parse fair-use redis URL: %w", err)
 	}
+	// Lease refreshes must respect the local fence even during socket I/O.
+	options.ContextTimeoutEnabled = true
 	store := &redisFairUseStore{client: redis.NewClient(options), prefix: "beamfall:fairuse:", windowHours: windowHours}
 	if err := store.Ping(ctx); err != nil {
 		_ = store.client.Close()
@@ -259,7 +261,7 @@ type fairUseReservation struct {
 	usage      *tunnelUsage
 	id         string
 	streamCap  int
-	confirmed  time.Time
+	confirmed  time.Time // local start of the last confirmed Redis request
 	done       chan struct{}
 	once       sync.Once
 	startOnce  sync.Once
@@ -297,6 +299,7 @@ func (u *tunnelUsage) reserve(streamCap int) (*fairUseReservation, error) {
 	}
 	ctx, cancel := context.WithTimeout(u.parent.ctx, 2*time.Second)
 	defer cancel()
+	requestStarted := time.Now()
 	allowed, total, _, err := u.parent.store.Reserve(ctx, u.id, leaseID, streamCap, u.parent.hardLimitBytes, u.parent.throttledMaxConns, u.parent.leaseTTL)
 	if err != nil {
 		return nil, errors.New("fair-use shared store unavailable")
@@ -307,7 +310,7 @@ func (u *tunnelUsage) reserve(streamCap int) (*fairUseReservation, error) {
 		}
 		return nil, errors.New("stream cap reached")
 	}
-	r := &fairUseReservation{usage: u, id: leaseID, streamCap: streamCap, confirmed: time.Now(), done: make(chan struct{})}
+	r := &fairUseReservation{usage: u, id: leaseID, streamCap: streamCap, confirmed: requestStarted, done: make(chan struct{})}
 	u.parent.mu.Lock()
 	if u.parent.closed {
 		u.parent.mu.Unlock()
@@ -347,12 +350,13 @@ func (r *fairUseReservation) heartbeat() {
 	ticker := time.NewTicker(r.usage.parent.heartbeatInterval)
 	defer ticker.Stop()
 	for {
-		deadline := time.Until(r.confirmed.Add(r.usage.parent.leaseTTL - r.usage.parent.fenceMargin))
-		if deadline <= 0 {
+		fenceAt := r.confirmed.Add(r.usage.parent.leaseTTL - r.usage.parent.fenceMargin)
+		untilFence := time.Until(fenceAt)
+		if untilFence <= 0 {
 			r.fence()
 			return
 		}
-		timer := time.NewTimer(deadline)
+		timer := time.NewTimer(untilFence)
 		select {
 		case <-r.done:
 			timer.Stop()
@@ -365,16 +369,32 @@ func (r *fairUseReservation) heartbeat() {
 			return
 		case <-ticker.C:
 			timer.Stop()
-			ctx, cancel := context.WithTimeout(r.workerCtx, 2*time.Second)
+			requestStarted := time.Now()
+			requestDeadline := requestStarted.Add(2 * time.Second)
+			if fenceAt.Before(requestDeadline) {
+				requestDeadline = fenceAt
+			}
+			ctx, cancel := context.WithDeadline(r.workerCtx, requestDeadline)
 			_, found, err := r.usage.parent.store.Refresh(ctx, r.usage.id, r.id, r.usage.parent.leaseTTL)
 			cancel()
+			if r.workerCtx.Err() != nil {
+				return
+			}
+			// A late reply cannot restore the confidence we lost at the fence,
+			// and a definitive miss means Redis can already admit a replacement.
+			mustFence := !time.Now().Before(fenceAt) || (err == nil && !found)
+			confirmed := err == nil && found && !mustFence
 			r.usage.parent.reservationsMu.Lock()
 			if !r.released.Load() {
-				r.usage.parent.reservations[r] = err == nil && found
+				r.usage.parent.reservations[r] = confirmed
 			}
 			r.usage.parent.reservationsMu.Unlock()
-			if err == nil && found {
-				r.confirmed = time.Now()
+			if mustFence {
+				r.fence()
+				return
+			}
+			if confirmed {
+				r.confirmed = requestStarted
 			}
 		}
 	}

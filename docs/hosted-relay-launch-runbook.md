@@ -141,9 +141,10 @@ prove a new stream fits under that cap. The policy is:
 - **New stream opens fail closed.** An open the relay cannot reserve in Redis is refused
   (`fair-use shared store unavailable`) and `/readyz` returns 503.
 - **Live streams fail open for a bounded time.** A stream that already holds a lease keeps
-  copying bytes. The relay closes it (the fence) only once its last confirmed lease refresh is
-  older than lease TTL minus fence margin, which is before Redis could expire the lease and let
-  another relay admit a replacement over the fleet cap.
+  copying bytes. Relay fences it at lease TTL minus the fence margin, measured from the start
+  of the last confirmed lease request. A refresh must finish before that fence. A definitive
+  missing-lease response closes the stream immediately because Redis can already admit a
+  replacement.
 - **Byte copying never waits on Redis.** Copied bytes are counted in RAM; each full 1 MiB batch
   is committed by the tunnel's background flush worker, not the copy goroutine. When that worker
   is itself waiting out a Redis timeout, the copy path moves a batch to the local durable outbox
@@ -165,7 +166,7 @@ this relay. The duration counts from the start of the outage.
 
 | Outage duration | Live streams | New stream opens | `/readyz` | Byte accounting |
 |---|---|---|---|---|
-| First seconds | Continue | Refused once any Redis call has failed; each refusal takes up to the Redis client read timeout (3s by default) | 503 after the first failed Redis call (a lease refresh fails within 5s plus the read timeout) | Counted in RAM; full 1 MiB batches go to the local outbox |
+| First seconds | Continue | Refused once any Redis call has failed; each admission Redis call has a 2s deadline | 503 after the first failed Redis call (by the next 5s refresh plus its 2s deadline) | Counted in RAM; full 1 MiB batches go to the local outbox |
 | Up to 70s | **All continue; none are cut.** Tested with a 30s pause (evidence below) | Refused | 503 | One outbox record per MiB copied; partial batches stay in RAM while Redis is unhealthy |
 | 70s to 80s | Depends on refresh phase: each stream was last confirmed 0–5s before the outage and is closed 80s after that confirmation | Refused | 503 | As above |
 | Over 80s | Every stream on every relay has been closed by the fence | Refused | 503 | Accepted bytes stay in the outbox until Redis returns |
