@@ -418,6 +418,70 @@ func TestFairUseOutboxExpiredRecordClearsWithoutRedisAdd(t *testing.T) {
 	}
 }
 
+func TestFairUseOutboxCancelledReplayLeavesExpiredRecordForNextAttempt(t *testing.T) {
+	outbox := openTestFairUseOutbox(t, testFairUseOutboxPath(t))
+	record := testFairUseOutboxRecord("expired", 22, 7)
+	if err := outbox.enqueue(record); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	store := &countingFairUseStore{}
+	now := time.Unix(record.ExpiresAt, 0)
+	if err := outbox.replay(ctx, store, now); !errors.Is(err, context.Canceled) || outbox.count() != 1 {
+		t.Fatalf("cancelled replay = %v, records = %d; want context cancellation with the record retained", err, outbox.count())
+	}
+	if err := outbox.replay(context.Background(), store, now); err != nil || outbox.count() != 0 {
+		t.Fatalf("retried replay = %v, records = %d; want no records", err, outbox.count())
+	}
+}
+
+func TestFairUseOutboxPendingBytesSurvivesRestartAndRemoval(t *testing.T) {
+	path := testFairUseOutboxPath(t)
+	outbox := openTestFairUseOutbox(t, path)
+	first := testFairUseOutboxRecord("first", 7, 1)
+	second := testFairUseOutboxRecord("second", 11, 2)
+	for _, record := range []fairUseOutboxRecord{first, second, first} {
+		if err := outbox.enqueue(record); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := outbox.pendingBytes(); got != 18 {
+		t.Fatalf("pending bytes before restart = %d, want 18", got)
+	}
+	state, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restartPath := testFairUseOutboxPath(t)
+	if err := os.WriteFile(restartPath, state, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	restarted := openTestFairUseOutbox(t, restartPath)
+	restarted.maxBytes = 12
+	if got := restarted.pendingBytes(); got != 18 {
+		t.Fatalf("pending bytes after restart = %d, want 18", got)
+	}
+	if err := restarted.remove(first.BatchID); err != nil {
+		t.Fatal(err)
+	}
+	if err := restarted.remove(first.BatchID); err != nil {
+		t.Fatal(err)
+	}
+	if got := restarted.pendingBytes(); got != 11 {
+		t.Fatalf("pending bytes after removal = %d, want 11", got)
+	}
+	if err := restarted.enqueue(testFairUseOutboxRecord("too-large", 2, 3)); !errors.Is(err, errFairUseOutboxByteLimit) {
+		t.Fatalf("enqueue above byte capacity = %v, want byte-limit refusal", err)
+	}
+	if err := restarted.enqueue(testFairUseOutboxRecord("fits", 1, 4)); err != nil {
+		t.Fatal(err)
+	}
+	if got := restarted.pendingBytes(); got != 12 {
+		t.Fatalf("pending bytes at capacity = %d, want 12", got)
+	}
+}
+
 func TestFairUseOutboxStartupFailurePrecedesListenerBind(t *testing.T) {
 	backend := miniredis.RunT(t)
 	path := testFairUseOutboxPath(t)
