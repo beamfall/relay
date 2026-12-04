@@ -1047,7 +1047,7 @@ func (s *Server) handleQUICCarrierConn(ctx, pendingCtx context.Context, conn *qu
 	if err != nil {
 		s.metrics.handshakeFailures.Add(1)
 		s.handshakeThrottle.recordFailure(conn.RemoteAddr())
-		s.logCarrierHandshakeReadFailure("quic carrier handshake stream failed", conn.RemoteAddr(), err)
+		s.logHandshakeReadFailure("quic carrier handshake stream failed", conn.RemoteAddr(), err)
 		return
 	}
 	// Bound the Hello/Ack frame exchange (both reads and writes): AcceptStream
@@ -1096,7 +1096,7 @@ func (s *Server) carrierHandshake(ctx context.Context, rw protocol.FrameReadWrit
 		setHandshakeOutcome(span, dialOutcomeError)
 		s.metrics.recordDial(dialOutcomeError)
 		s.metrics.handshakeFailures.Add(1)
-		s.logCarrierHandshakeReadFailure("carrier handshake failed", remote, err)
+		s.logHandshakeReadFailure("carrier handshake failed", remote, err)
 		return VerifiedCarrier{}, false
 	}
 	if frame.Type != protocol.FrameHello || frame.Hello == nil || frame.Hello.Version != protocol.Version {
@@ -1184,7 +1184,7 @@ func (s *Server) carrierHandshake(ctx context.Context, rw protocol.FrameReadWrit
 
 // A transport error can contain the peer's endpoint or text supplied by the
 // peer. Log only a bounded category, even in metadata mode.
-func (s *Server) logCarrierHandshakeReadFailure(message string, remote net.Addr, err error) {
+func (s *Server) logHandshakeReadFailure(message string, remote net.Addr, err error) {
 	code := "read_error"
 	switch {
 	case errors.Is(err, context.Canceled):
@@ -1193,6 +1193,12 @@ func (s *Server) logCarrierHandshakeReadFailure(message string, remote net.Addr,
 		code = "deadline_exceeded"
 	case errors.Is(err, protocol.ErrFrameTooLarge):
 		code = "frame_too_large"
+	case errors.Is(err, sni.ErrTooLarge), errors.Is(err, sni.ErrTooManyRecords):
+		code = "client_hello_over_limit"
+	case errors.Is(err, sni.ErrNoSNI):
+		code = "sni_missing"
+	case errors.Is(err, sni.ErrNotTLS), errors.Is(err, sni.ErrUnsupportedTLS), errors.Is(err, sni.ErrShortHello):
+		code = "malformed_client_hello"
 	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
 		code = "incomplete_frame"
 	}
@@ -1632,11 +1638,7 @@ func (s *Server) handlePublicConn(ctx context.Context, conn net.Conn) {
 	result, err := sni.PeekClientHello(conn, 64*1024, s.publicPeekT)
 	if err != nil {
 		if s.publicRejectLog.shouldLog("peek_failed") {
-			if s.redactConnLogs {
-				s.logger.Warn("public rejected", "err", err)
-			} else {
-				s.logger.Warn("public rejected", "remote", conn.RemoteAddr(), "err", err)
-			}
+			s.logHandshakeReadFailure("public rejected", conn.RemoteAddr(), err)
 		}
 		return
 	}
@@ -1711,9 +1713,9 @@ func (s *Server) handlePublicConn(ctx context.Context, conn net.Conn) {
 		}
 		if s.publicRejectLog.shouldLog("open_carrier_stream_failed") {
 			if s.redactConnLogs {
-				s.logger.Warn("public rejected", "reason", err)
+				s.logger.Warn("public rejected", "reason", "open_carrier_stream_failed")
 			} else {
-				s.logger.Warn("public rejected", "remote", conn.RemoteAddr(), "host", result.ServerName, "carrier", carrier.id, "reason", err)
+				s.logger.Warn("public rejected", "remote", conn.RemoteAddr(), "host", result.ServerName, "carrier", carrier.id, "reason", "open_carrier_stream_failed")
 			}
 		}
 		return

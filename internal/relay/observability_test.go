@@ -182,6 +182,33 @@ func TestRedactedCarrierReadFailureDoesNotLogTransportDetails(t *testing.T) {
 	}
 }
 
+type failedPublicReadConn struct {
+	net.Conn
+	err error
+}
+
+func (c failedPublicReadConn) Read([]byte) (int, error) { return 0, c.err }
+
+func TestRedactedPublicPeekFailureDoesNotLogTransportDetails(t *testing.T) {
+	const detail = "PUBLIC-READ-DETAIL-CANARY"
+	remote := &net.TCPAddr{IP: net.IPv4(198, 51, 100, 23), Port: 41234}
+	transportErr := &net.OpError{
+		Op: "read", Net: "tcp", Addr: remote,
+		Err: fmt.Errorf("%w: %s", context.DeadlineExceeded, detail),
+	}
+	var logs bytes.Buffer
+	s, _ := newHandshakeServer(t, tokenMap{})
+	s.logger = slog.New(slog.NewTextHandler(&logs, nil))
+	s.publicRejectLog = newPublicRejectSampler(time.Second, time.Now)
+	conn, peer := net.Pipe()
+	t.Cleanup(func() { _ = peer.Close() })
+	s.handlePublicConn(t.Context(), failedPublicReadConn{Conn: conn, err: transportErr})
+	got := logs.String()
+	if !strings.Contains(got, "code=deadline_exceeded") || strings.Contains(got, detail) || strings.Contains(got, remote.String()) {
+		t.Fatalf("public read log did not preserve redaction and the bounded code: %s", got)
+	}
+}
+
 func TestCarrierRejectsTokenExpiredAtVerificationCompletion(t *testing.T) {
 	const host = "home.relay.test"
 	s, _ := newHandshakeServer(t, tokenMap{"test-token": {
