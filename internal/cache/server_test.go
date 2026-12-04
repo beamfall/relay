@@ -14,6 +14,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -22,12 +23,53 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
 
 func testCacheNow() time.Time {
 	return time.Now().UTC().Add(time.Hour).Truncate(time.Second)
+}
+
+func TestStartAdminBindFailureReleasesCacheListener(t *testing.T) {
+	admin, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = admin.Close() })
+	cache, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := cache.Addr().String()
+	if err := cache.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewStore(t.TempDir(), testKey, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	server, err := Start(t.Context(), Config{
+		Addr:          addr,
+		AdminAddr:     admin.Addr().String(),
+		TLSConfig:     &tls.Config{MinVersion: tls.VersionTLS13},
+		TokenVerifier: HMACTokenVerifier{Key: testKey},
+		Store:         store,
+	})
+	if server != nil {
+		_ = server.Close()
+	}
+	if !errors.Is(err, syscall.EADDRINUSE) {
+		t.Fatalf("start error = %v, want occupied admin port", err)
+	}
+	rebound, err := net.Listen("tcp", addr)
+	if err != nil {
+		t.Fatalf("reuse cache port after failed start: %v", err)
+	}
+	t.Cleanup(func() { _ = rebound.Close() })
 }
 
 func TestServerServesSegmentsAndAggregateOnlyMetrics(t *testing.T) {

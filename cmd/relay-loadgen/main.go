@@ -85,7 +85,7 @@ func main() {
 		log.Fatalf("transport must be %q or %q, got %q", tunnel.TransportTCP, tunnel.TransportQUIC, *transport)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), *duration)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	home, roots, err := startHome(*host)
@@ -112,7 +112,11 @@ func main() {
 			CarrierID: "loadgen",
 			Hostnames: []string{*host},
 		},
-		StreamCap: *streams + 8,
+		// Every generated stream uses the same loopback source and carrier.
+		StreamCap:                 *streams + 8,
+		MaxPublicConns:            *streams + 8,
+		MaxPublicConnsPerIP:       *streams + 8,
+		MaxStreamsPerIPPerCarrier: *streams + 8,
 		FairUse: relay.FairUseConfig{
 			Enabled:           *fairUse,
 			WindowDays:        30,
@@ -147,7 +151,12 @@ func main() {
 	}
 	defer client.Close()
 
-	time.Sleep(100 * time.Millisecond)
+	readyCtx, cancelReady := context.WithTimeout(ctx, 5*time.Second)
+	err = client.WaitReady(readyCtx)
+	cancelReady()
+	if err != nil {
+		log.Fatalf("wait for tunnel carrier: %v", err)
+	}
 
 	var bytesRelayed atomic.Int64
 	var streamsOpened atomic.Int64
@@ -156,13 +165,16 @@ func main() {
 	perStreamBps := (*mbps * 1000 * 1000 / 8) / float64(*streams)
 
 	start := time.Now()
+	deadline := start.Add(*duration)
+	runCtx, cancelRun := context.WithDeadline(ctx, deadline)
+	defer cancelRun()
 	var wg sync.WaitGroup
 	for i := 0; i < *streams; i++ {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			latency, n, err := runStream(ctx, node.PublicAddr(), *host, roots, perStreamBps)
-			if err != nil && ctx.Err() == nil {
+			latency, n, err := runStream(runCtx, node.PublicAddr(), *host, roots, perStreamBps)
+			if err != nil && runCtx.Err() == nil && time.Now().Before(deadline) {
 				log.Printf("stream %d failed: %v", i, err)
 				return
 			}
@@ -176,6 +188,16 @@ func main() {
 	}
 	wg.Wait()
 	elapsed := time.Since(start)
+	if streamsOpened.Load() == 0 {
+		log.Fatal("soak did not open any streams")
+	}
+	connectedLatencies := latencies[:0]
+	for _, latency := range latencies {
+		if latency > 0 {
+			connectedLatencies = append(connectedLatencies, latency)
+		}
+	}
+	latencies = connectedLatencies
 	sort.Slice(latencies, func(i, j int) bool { return latencies[i] < latencies[j] })
 
 	fmt.Printf("transport=%s\n", *transport)
@@ -270,11 +292,15 @@ func floatPercentile(sorted []float64, p float64) float64 {
 
 func runStream(ctx context.Context, addr, host string, roots *x509.CertPool, bytesPerSecond float64) (time.Duration, int64, error) {
 	start := time.Now()
-	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 5 * time.Second}, "tcp", addr, &tls.Config{
-		ServerName: host,
-		RootCAs:    roots,
-		MinVersion: tls.VersionTLS13,
-	})
+	dialer := &tls.Dialer{
+		NetDialer: &net.Dialer{Timeout: 5 * time.Second},
+		Config: &tls.Config{
+			ServerName: host,
+			RootCAs:    roots,
+			MinVersion: tls.VersionTLS13,
+		},
+	}
+	conn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -292,7 +318,11 @@ func runStream(ctx context.Context, addr, host string, roots *x509.CertPool, byt
 
 	var written int64
 	for ctx.Err() == nil {
-		if err := conn.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		writeDeadline := time.Now().Add(5 * time.Second)
+		if deadline, ok := ctx.Deadline(); ok && deadline.Before(writeDeadline) {
+			writeDeadline = deadline
+		}
+		if err := conn.SetWriteDeadline(writeDeadline); err != nil {
 			return latency, written, err
 		}
 		n, err := conn.Write(payload)

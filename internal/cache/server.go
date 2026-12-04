@@ -68,8 +68,10 @@ type Server struct {
 	pulls         pullFlights
 	wg            sync.WaitGroup
 	closeOnce     sync.Once
+	closeErr      error
 	lifecycleMu   sync.Mutex
 	closing       bool
+	stopContext   func() bool
 }
 
 func Start(ctx context.Context, cfg Config) (*Server, error) {
@@ -104,6 +106,12 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("listen cache: %w", err)
 	}
+	started := false
+	defer func() {
+		if !started {
+			_ = ln.Close()
+		}
+	}()
 	s := &Server{
 		verifier:      cfg.TokenVerifier,
 		store:         cfg.Store,
@@ -130,7 +138,6 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 	if cfg.AdminAddr != "" {
 		warning, err := config.AdminExposureCheck(cfg.AdminAddr, cfg.AdminAllowPublic)
 		if err != nil {
-			_ = s.Close()
 			return nil, fmt.Errorf("cache admin listener: %w", err)
 		}
 		if warning != "" {
@@ -138,7 +145,6 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 		}
 		loopbackOnly := config.AdminAddrIsLoopback(cfg.AdminAddr)
 		if !loopbackOnly && cfg.AdminMetricsToken == "" {
-			_ = s.Close()
 			return nil, fmt.Errorf("cache admin listener %q is not loopback-only; /metrics requires an operator credential", cfg.AdminAddr)
 		}
 		adminMux := http.NewServeMux()
@@ -151,7 +157,6 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 		}
 		adminListener, err := net.Listen("tcp", cfg.AdminAddr)
 		if err != nil {
-			_ = s.Close()
 			return nil, fmt.Errorf("listen cache admin: %w", err)
 		}
 		s.adminListener = adminListener
@@ -178,10 +183,12 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 			s.logger.Error("cache server stopped", "err", err)
 		}
 	}()
-	go func() {
-		<-ctx.Done()
+	s.lifecycleMu.Lock()
+	s.stopContext = context.AfterFunc(ctx, func() {
 		_ = s.Close()
-	}()
+	})
+	s.lifecycleMu.Unlock()
+	started = true
 	return s, nil
 }
 
@@ -197,21 +204,25 @@ func (s *Server) AdminAddr() string {
 }
 
 func (s *Server) Close() error {
-	var err error
 	s.closeOnce.Do(func() {
 		s.lifecycleMu.Lock()
 		s.closing = true
+		stopContext := s.stopContext
+		s.stopContext = nil
 		s.lifecycleMu.Unlock()
+		if stopContext != nil {
+			stopContext()
+		}
 		if s.httpServer != nil {
-			err = errors.Join(err, s.httpServer.Close())
+			s.closeErr = errors.Join(s.closeErr, s.httpServer.Close())
 		}
 		if s.adminServer != nil {
-			err = errors.Join(err, s.adminServer.Close())
+			s.closeErr = errors.Join(s.closeErr, s.adminServer.Close())
 		}
 		s.pulls.close()
 		s.wg.Wait()
 	})
-	return err
+	return s.closeErr
 }
 
 func (s *Server) handleSegment(w http.ResponseWriter, r *http.Request) {

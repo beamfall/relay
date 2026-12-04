@@ -401,13 +401,13 @@ func (s *Store) Put(segmentSetID, segment string, entry Entry) error {
 		return err
 	}
 	defer s.endOperation()
-	contentType, expiresAt, metaBody, err := s.preparePut(segmentSetID, segment, entry.ContentType, entry.ExpiresAt, int64(len(entry.Bytes)), fileDigest(entry.Bytes))
+	blobSHA := fileDigest(entry.Bytes)
+	size := int64(len(entry.Bytes))
+	metaBody, err := s.preparePut(segmentSetID, segment, entry.ContentType, entry.ExpiresAt, size, blobSHA)
 	if err != nil {
 		return err
 	}
-	_ = contentType
-	_ = expiresAt
-	return s.putPrepared(segmentSetID, segment, int64(len(entry.Bytes)), bytes.NewReader(entry.Bytes), fileDigest(entry.Bytes), metaBody)
+	return s.putPrepared(segmentSetID, segment, size, bytes.NewReader(entry.Bytes), blobSHA, metaBody)
 }
 
 func (s *Store) PutStream(segmentSetID, segment, contentType string, expiresAt time.Time, size int64, body io.Reader) error {
@@ -415,7 +415,7 @@ func (s *Store) PutStream(segmentSetID, segment, contentType string, expiresAt t
 		return err
 	}
 	defer s.endOperation()
-	if _, _, _, err := s.preparePut(segmentSetID, segment, contentType, expiresAt, size, strings.Repeat("0", 64)); err != nil {
+	if _, err := s.preparePut(segmentSetID, segment, contentType, expiresAt, size, strings.Repeat("0", 64)); err != nil {
 		return err
 	}
 	// Spool network-backed streams before acquiring any store lock so a
@@ -424,34 +424,30 @@ func (s *Store) PutStream(segmentSetID, segment, contentType string, expiresAt t
 	if err != nil {
 		return err
 	}
-	defer func() {
-		name := spoolFile.Name()
-		_ = spoolFile.Close()
-		_ = os.Remove(name)
-	}()
-	_, _, metaBody, err := s.preparePut(segmentSetID, segment, contentType, expiresAt, size, blobSHA)
+	defer spoolFile.Close() //nolint:errcheck // read-only spool cleanup.
+	metaBody, err := s.preparePut(segmentSetID, segment, contentType, expiresAt, size, blobSHA)
 	if err != nil {
 		return err
 	}
 	return s.putPrepared(segmentSetID, segment, size, spoolFile, blobSHA, metaBody)
 }
 
-func (s *Store) preparePut(segmentSetID, segment, contentType string, expiresAt time.Time, size int64, blobSHA string) (string, time.Time, []byte, error) {
+func (s *Store) preparePut(segmentSetID, segment, contentType string, expiresAt time.Time, size int64, blobSHA string) ([]byte, error) {
 	if err := validateSegmentSetID(segmentSetID); err != nil {
-		return "", time.Time{}, nil, err
+		return nil, err
 	}
 	if err := validateSegmentName(segment); err != nil {
-		return "", time.Time{}, nil, err
+		return nil, err
 	}
 	now := time.Now
 	if s.now != nil {
 		now = s.now
 	}
 	if !expiresAt.After(now()) {
-		return "", time.Time{}, nil, errors.New("cache entry expiry must be in the future")
+		return nil, errors.New("cache entry expiry must be in the future")
 	}
 	if size < 0 || size > s.maxBlobBytes() {
-		return "", time.Time{}, nil, ErrQuotaExceeded
+		return nil, ErrQuotaExceeded
 	}
 	if contentType == "" {
 		contentType = "application/octet-stream"
@@ -461,12 +457,12 @@ func (s *Store) preparePut(segmentSetID, segment, contentType string, expiresAt 
 		BlobSHA256: blobSHA,
 	})
 	if err != nil {
-		return "", time.Time{}, nil, fmt.Errorf("marshal cache metadata: %w", err)
+		return nil, fmt.Errorf("marshal cache metadata: %w", err)
 	}
 	if int64(len(metaBody)) > maxStructuredNodeBytes {
-		return "", time.Time{}, nil, errors.New("cache metadata exceeds size limit")
+		return nil, errors.New("cache metadata exceeds size limit")
 	}
-	return contentType, expiresAt, metaBody, nil
+	return metaBody, nil
 }
 
 func (s *Store) putPrepared(segmentSetID, segment string, size int64, body io.Reader, blobSHA string, metaBody []byte) error {
@@ -903,11 +899,11 @@ func (s *Store) removePairPaths(blobPath, metaPath string) (int64, error) {
 	if err := validateDirectory(parent); err != nil {
 		return 0, err
 	}
-	blob, err := s.statAndHashNode(blobPath, s.TenantCapBytes)
+	blob, err := s.inspectRemovalNode(blobPath, s.TenantCapBytes)
 	if err != nil {
 		return 0, err
 	}
-	meta, err := s.readNode(metaPath, maxStructuredNodeBytes)
+	meta, err := s.inspectRemovalNode(metaPath, maxStructuredNodeBytes)
 	if err != nil {
 		return 0, err
 	}

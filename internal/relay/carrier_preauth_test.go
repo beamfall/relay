@@ -95,6 +95,51 @@ func startPreAuthTestRelayWithVerifier(t *testing.T, ctx context.Context, cfg Co
 	return s, remap
 }
 
+func TestRelayCloseInterruptsPendingTCPReads(t *testing.T) {
+	for _, listener := range []string{"public", "carrier"} {
+		t.Run(listener, func(t *testing.T) {
+			s, _ := startPreAuthTestRelay(t, t.Context(), Config{
+				PublicPeekTimeout:       30 * time.Second,
+				CarrierHandshakeTimeout: 30 * time.Second,
+			})
+			addr, slots := s.PublicAddr(), s.publicSlots
+			if listener == "carrier" {
+				addr, slots = s.CarrierAddr(), s.carrierAdmissions
+			}
+			conn, err := net.DialTimeout("tcp", addr, time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = conn.Close() })
+			waitFor(t, func() bool { return len(slots) == 1 }, "relay to admit the pending connection")
+			if listener == "carrier" {
+				// Establish TLS so the carrier goroutine has begun processing
+				// the socket and is waiting for its first protocol frame.
+				tlsConn := tls.Client(conn, &tls.Config{
+					MinVersion:         tls.VersionTLS13,
+					InsecureSkipVerify: true, //nolint:gosec // local ephemeral certificate.
+				})
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				if err := tlsConn.HandshakeContext(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			s.Close()
+			done := make(chan struct{})
+			go func() {
+				s.Wait()
+				close(done)
+			}()
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				t.Fatal("relay shutdown waited for the pending read deadline")
+			}
+		})
+	}
+}
+
 // dialIdleAttackers opens n raw TCP connections that never send a byte, each
 // reported to the relay as coming from attackerSource, and waits until the
 // relay's accept loop has taken all of them.

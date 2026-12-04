@@ -175,6 +175,22 @@ func waitClosed(t *testing.T, session protocol.Session, within time.Duration, wh
 	}
 }
 
+// The carrier-lifecycle contract closes a superseded session after its last
+// stream, even when the shared-secret verifier gives it no expiry deadline.
+func TestSupersededCarrierWithoutExpiryClosesAfterDrain(t *testing.T) {
+	s := testServer()
+	old, cur := supersededPair(t, s)
+	go s.awaitCarrierEnd(t.Context(), old.session, VerifiedCarrier{ID: old.id}, old)
+	if old.session.IsClosed() {
+		t.Fatal("superseded carrier closed before its stream ended")
+	}
+	old.release()
+	waitClosed(t, old.session, 2*time.Second, "superseded carrier with no expiry stayed open after its last stream")
+	if cur.session.IsClosed() {
+		t.Fatal("draining the old carrier closed the replacement")
+	}
+}
+
 // CORE-1382: a superseded carrier keeps its streams past its own token expiry
 // while a live same-identity carrier holds its host, and falls back to
 // ExpiredSessionDrain once that successor is gone.

@@ -194,6 +194,84 @@ func newTestID() string {
 	return id
 }
 
+type deadlineFairUseStore struct {
+	countingFairUseStore
+	refreshDeadline chan time.Time
+	missingLease    bool
+}
+
+func (s *deadlineFairUseStore) Refresh(ctx context.Context, _ string, _ string, _ time.Duration) (time.Time, bool, error) {
+	if s.missingLease {
+		return time.Now(), false, nil
+	}
+	deadline, _ := ctx.Deadline()
+	s.refreshDeadline <- deadline
+	<-ctx.Done()
+	return time.Time{}, false, ctx.Err()
+}
+
+func TestRedisFairUseHonorsContextDuringSocketIO(t *testing.T) {
+	backend, pause := pauseableMiniredis(t)
+	store := newTestRedisFairUseStore(t, backend, 24)
+	pause.pause()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { result <- store.Ping(ctx) }()
+	select {
+	case err := <-result:
+		if err == nil {
+			t.Fatal("paused Redis unexpectedly replied")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Redis socket I/O outlived the request deadline")
+	}
+}
+
+func TestFairUseRefreshCannotWaitPastLeaseFence(t *testing.T) {
+	store := &deadlineFairUseStore{refreshDeadline: make(chan time.Time, 1)}
+	store.healthy.Store(true)
+	limiter := newFairUseLimiter(FairUseConfig{Enabled: true}, nil)
+	t.Cleanup(limiter.close)
+	limiter.store = store
+	limiter.heartbeatInterval = time.Millisecond
+	limiter.leaseTTL = 500 * time.Millisecond
+	limiter.fenceMargin = 250 * time.Millisecond
+	reservation, err := limiter.tunnel("refresh-deadline").reserve(3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fenceAt := reservation.confirmed.Add(limiter.leaseTTL - limiter.fenceMargin)
+	fenced := make(chan struct{})
+	reservation.start(func() { close(fenced) })
+	select {
+	case deadline := <-store.refreshDeadline:
+		if deadline.IsZero() || deadline.After(fenceAt) {
+			t.Fatalf("refresh deadline = %v, must be at or before fence %v", deadline, fenceAt)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("lease refresh did not run")
+	}
+	waitTestSignal(t, fenced, "refresh failure did not fence the stream")
+}
+
+func TestFairUseFencesWhenRedisReportsLeaseMissing(t *testing.T) {
+	store := &deadlineFairUseStore{missingLease: true}
+	store.healthy.Store(true)
+	limiter := newFairUseLimiter(FairUseConfig{Enabled: true}, nil)
+	t.Cleanup(limiter.close)
+	limiter.store = store
+	limiter.heartbeatInterval = time.Millisecond
+	reservation, err := limiter.tunnel("missing-lease").reserve(3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fenced := make(chan struct{})
+	reservation.start(func() { close(fenced) })
+	waitTestSignal(t, fenced, "stream remained open after Redis reported its lease missing")
+}
+
 func TestQuietStreamIsFencedBeforeUnconfirmedLeaseExpiry(t *testing.T) {
 	backend := miniredis.RunT(t)
 	store := newTestRedisFairUseStore(t, backend, 24)

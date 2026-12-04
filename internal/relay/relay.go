@@ -224,6 +224,8 @@ type Server struct {
 	clientWriteStallT      time.Duration         // closes a stream whose public client accepts no bytes this long
 	publicPeekT            time.Duration         // TLS ClientHello peek deadline (SNI-blind routing)
 	carrierHandshakeT      time.Duration
+	streamMu               sync.Mutex
+	streamDraining         bool
 	streamWG               sync.WaitGroup // tracks in-flight relayed public streams (for drain)
 	shutdownGrace          time.Duration
 	expiredSessionDrain    time.Duration
@@ -488,12 +490,9 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 		}()
 	}
 
-	// Derive an internal context so Close/Shutdown can unblock accept-loop
-	// backoff sleeps (handshakeThrottle.backoffBefore) immediately instead of
-	// leaving them to park out up to handshakeBackoffMax after the listeners
-	// are closed. This only shortens sleeps; it doesn't change shutdown
-	// ordering (listeners/registry are still torn down in forceClose).
-	internalCtx, cancel := context.WithCancel(ctx)
+	// Parent cancellation starts graceful shutdown. Keep carrier sessions and
+	// their streams live until forceClose ends the drain and cancels this context.
+	internalCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	s.cancelInternal = cancel
 
 	// Configuration is complete before the loops are launched, but readiness
@@ -508,9 +507,14 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 		s.wg.Add(1)
 		go s.acceptQUICCarriers(internalCtx)
 	}
+	s.wg.Add(1)
 	go func() {
-		<-ctx.Done()
-		s.Shutdown(s.shutdownGrace)
+		defer s.wg.Done()
+		select {
+		case <-ctx.Done():
+			s.Shutdown(s.shutdownGrace)
+		case <-internalCtx.Done():
+		}
 	}()
 	return s, nil
 }
@@ -551,6 +555,9 @@ func (s *Server) Shutdown(grace time.Duration) {
 		if s.readiness != nil {
 			s.readiness.stop()
 		}
+		s.streamMu.Lock()
+		s.streamDraining = true
+		s.streamMu.Unlock()
 		// Stop accepting new public connections first. The accept loop returns
 		// on the listener error; in-flight handlers keep running.
 		_ = s.publicListener.Close()
@@ -847,6 +854,13 @@ func (s *Server) reserveCarrierSlot(rw protocol.FrameReadWriter) (func(), bool) 
 
 func (s *Server) handleCarrierConn(ctx context.Context, conn net.Conn, endPending func()) {
 	defer conn.Close() //nolint:errcheck // carrier connection cleanup.
+	raw := conn
+	if secured, ok := conn.(*tls.Conn); ok {
+		// Force-close must also unblock a write that could stall TLS close_notify.
+		raw = secured.NetConn()
+	}
+	stopClosing := context.AfterFunc(ctx, func() { _ = raw.Close() })
+	defer stopClosing()
 	// Bound the handshake (both reads and writes): a carrier that connects and
 	// sends nothing—or advertises a zero TCP window during TLS handshake, error
 	// frames, or FrameAck—must not hold a goroutine or slot indefinitely.
@@ -1263,10 +1277,10 @@ func (s *Server) serveCarrierSession(ctx context.Context, rw protocol.FrameReadW
 	if s.fairUse != nil {
 		// Resolve the per-carrier usage entry once at connect time. The byte hot path
 		// (recordBytes, per 32 KiB) then accounts directly against this cached pointer
-		// instead of taking the limiter's global lock and scanning every tunnel on each
-		// chunk. The carrier id is fixed for the connection's lifetime, and an actively
-		// relaying carrier is never idle long enough to be evicted from the limiter map.
-		carrier.usage = s.fairUse.tunnel(verified.ID)
+		// instead of scanning the limiter map on each chunk. Keep the entry attached
+		// even if this carrier stays idle for an entire accounting window.
+		carrier.usage = s.fairUse.attachCarrier(verified.ID)
+		defer carrier.usage.detachCarrier()
 	}
 	accepted, refused := s.registry.register(carrier, verified.Hostnames)
 	if len(refused) > 0 {
@@ -1489,20 +1503,16 @@ func (r *cacheCarrierRegistry) get(carrierID string) protocol.Session {
 // (RELAY-REVOKE-1). The verifier's deferred Close() then unregisters the carrier.
 //
 // verified.ExpiresAt is the token's own self-contained, already-verified expiry
-// claim (ADR-0018 §5 short-TTL tunnel token), not a fetched revocation list or a
-// playback-time phone-home; the teardown reads no external state. A zero
-// ExpiresAt (e.g. the StaticTokenVerifier's shared-secret carriers) means no
-// token-driven deadline, preserving the long-lived-session behavior.
+// claim (ADR-0018 §5 short-TTL tunnel token). A zero ExpiresAt (e.g. the
+// StaticTokenVerifier's shared-secret carriers) leaves the token timer disabled.
+// Either kind of carrier can still close after a replacement drains it.
 func (s *Server) awaitCarrierEnd(ctx context.Context, session protocol.Session, verified VerifiedCarrier, carrier *carrier) {
-	if verified.ExpiresAt.IsZero() {
-		select {
-		case <-session.CloseChan():
-		case <-ctx.Done():
-		}
-		return
+	var expiry <-chan time.Time
+	if !verified.ExpiresAt.IsZero() {
+		timer := time.NewTimer(time.Until(verified.ExpiresAt))
+		defer timer.Stop()
+		expiry = timer.C
 	}
-	timer := time.NewTimer(time.Until(verified.ExpiresAt))
-	defer timer.Stop()
 	var drained <-chan struct{}
 	if carrier != nil {
 		drained = carrier.drained
@@ -1513,7 +1523,7 @@ func (s *Server) awaitCarrierEnd(ctx context.Context, session protocol.Session, 
 	case <-drained:
 		_ = session.Close()
 		<-session.CloseChan()
-	case <-timer.C:
+	case <-expiry:
 		if carrier != nil && carrier.isDraining() && s.holdSupersededCarrier(ctx, session, carrier, verified.ExpiresAt) {
 			return
 		}
@@ -1597,6 +1607,8 @@ func (s *Server) awaitSuccessorLoss(ctx context.Context, session protocol.Sessio
 
 func (s *Server) handlePublicConn(ctx context.Context, conn net.Conn) {
 	defer conn.Close() //nolint:errcheck // public connection cleanup.
+	stopClosing := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stopClosing()
 	result, err := sni.PeekClientHello(conn, 64*1024, s.publicPeekT)
 	if err != nil {
 		if s.publicRejectLog.shouldLog("peek_failed") {
@@ -1638,6 +1650,15 @@ func (s *Server) handlePublicConn(ctx context.Context, conn net.Conn) {
 		}
 		return
 	}
+	s.streamMu.Lock()
+	if s.streamDraining {
+		s.streamMu.Unlock()
+		return
+	}
+	// Admission and shutdown share this lock so Wait never races a new Add.
+	s.streamWG.Add(1)
+	s.streamMu.Unlock()
+	defer s.streamWG.Done()
 	source := sourcePrefix(conn.RemoteAddr())
 	carrier, stream, release, err := s.openCarrierStream(result.ServerName, source, carrier)
 	for capErr, reason := range map[error]string{
@@ -1679,10 +1700,6 @@ func (s *Server) handlePublicConn(ctx context.Context, conn net.Conn) {
 	}
 	defer release()
 	defer stream.Close() //nolint:errcheck // stream teardown during relay splice cleanup.
-	// Track this as an in-flight relayed stream so graceful shutdown can drain
-	// it within the grace window before force-closing carrier sessions.
-	s.streamWG.Add(1)
-	defer s.streamWG.Done()
 	s.metrics.streamsActive.Add(1)
 	defer s.metrics.streamsActive.Add(-1)
 	if s.redactConnLogs {

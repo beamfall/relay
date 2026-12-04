@@ -581,6 +581,12 @@ func TestLiveCacheSpecialNodesReturnWithoutBlockingAndKeepExactQuota(t *testing.
 			if putErr == nil {
 				t.Fatal("put replaced a special live node")
 			}
+			deleteErr := errorWithin(t, func() error {
+				return restarted.Delete("segset", "0001.m4s")
+			})
+			if deleteErr == nil {
+				t.Fatal("delete removed a special live node")
+			}
 			after, err := restarted.Quota("segset")
 			if err != nil {
 				t.Fatalf("quota after: %v", err)

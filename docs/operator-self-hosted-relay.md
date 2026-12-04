@@ -139,19 +139,21 @@ transport to it explicitly:
 
 - **Compose:** `packaging/compose/compose.self-hosted.yml` sets `logging.driver: json-file` with
   `max-size: "10m"` / `max-file: "3"` so container logs rotate and get pruned instead of growing
-  unbounded. Tune `max-size`/`max-file` to your traffic volume, but keep the effective retention
-  within the published window.
-- **systemd/journald:** the unit does not bound journald retention by default. Add a per-unit
-  drop-in at `/etc/systemd/journald@beamfall-relayd.conf.d/retention.conf`:
+  unbounded. These settings cap disk usage. Low-volume logs can outlive 24 hours, so use a
+  logging driver and sink with age-based expiry to enforce the published window.
+- **systemd/journald:** the unit uses the default journal. For relay-specific retention, set
+  `LogNamespace=beamfall-relayd` under `[Service]` in a service override. Set the namespace's
+  retention in `/etc/systemd/journald@beamfall-relayd.conf.d/retention.conf`:
 
   ```ini
   [Journal]
   MaxRetentionSec=1day
   ```
 
-  (or scope it to the whole journal via `/etc/systemd/journald.conf.d/beamfall-relay-retention.conf`
-  if this host runs no other service needing longer retention), then
-  `sudo systemctl restart systemd-journald`.
+  Reload systemd and restart `beamfall-relayd` to apply the service override. If the named journal
+  was already running, restart `systemd-journald@beamfall-relayd.service` to apply its settings.
+  To apply the limit to the default journal instead, use
+  `/etc/systemd/journald.conf.d/beamfall-relay-retention.conf` and restart `systemd-journald`.
 
 ## Ports
 
@@ -429,9 +431,11 @@ rm -f /tmp/beamfall-relay-channel-compose.yml
 
 Return to `BEAMFALL_RELAY_DIGEST` as soon as the verified digest is available.
 
-The compose file binds the admin listener to `127.0.0.1:9080` (both the container's own
-listener and the host port mapping), so `/metrics`, `/healthz`, and `/readyz` are reachable
-only from the host loopback, not from sibling containers on the bridge network.
+The Compose template keeps the admin listener on loopback inside the container. Check
+readiness from the host with `docker compose -f packaging/compose/compose.self-hosted.yml
+exec -T relayd /usr/local/bin/relay-healthcheck`. To scrape metrics over the bridge,
+configure a private admin bind and a mounted metrics token in a Compose override. Publish
+the port on host loopback only if a host-side collector needs it.
 
 The image declares `/var/lib/beamfall-relay` as its state volume, and Compose attaches the named
 `relayd_state` volume so it persists across container replacement. It is initialized from the
@@ -439,6 +443,8 @@ image with uid 65532 and mode `0700`, so the distroless nonroot process can dura
 replay state. That named volume is single-host/single-instance;
 for multiple relay hosts, replace it with storage shared by every instance and set
 `RELAYD_HMAC_NONCE_STORE` to the common mounted path as described above.
+
+If you select the Redis fair-use backend, supply `RELAYD_FAIR_USE_REDIS_URL` to Compose.
 
 The carrier port mapping defaults to `RELAYD_CARRIER_BIND=127.0.0.1` for the same reason: a
 Docker-published port is not filtered by host firewalls (see "Docker bypasses host firewalls"
@@ -525,6 +531,11 @@ is discovered even if the deploy hook is missed. Each successful reload logs the
 certificate's `not_after`. If the replacement pair is unreadable, corrupt, or mismatched, reload
 logs a Warn and keeps the last good pair; fix both files and reload again. Existing carrier
 sessions are unchanged, while the next carrier TLS handshake receives the newly loaded pair.
+
+The Compose template mounts the certificate and key as individual files. After an atomic
+replacement of either host file, recreate the service with
+`docker compose -f packaging/compose/compose.self-hosted.yml up -d --force-recreate relayd`
+so Docker mounts the new files. This briefly interrupts carrier connections.
 
 Probe the carrier endpoint with Prometheus blackbox exporter and alert on its Unix-timestamp gauge
 `probe_ssl_earliest_cert_expiry`, for example when

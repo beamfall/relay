@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -115,6 +116,7 @@ type fileFairUseOutbox struct {
 	lock       *os.File
 	log        *os.File
 	state      fairUseOutboxState
+	totalBytes int64 // sum of state.Records, protected by mu
 	pendingOps int
 	closed     bool
 	fatalErr   error
@@ -162,6 +164,9 @@ func newFileFairUseOutbox(path string) (*fileFairUseOutbox, error) {
 		return nil, err
 	}
 	outbox.state = state
+	for _, record := range state.Records {
+		outbox.totalBytes += record.Bytes
+	}
 	outbox.updateReadinessHoldLocked()
 	if err := outbox.writeState(state); err != nil {
 		_ = outbox.closeLock()
@@ -348,7 +353,7 @@ func applyFairUseOutboxOp(state *fairUseOutboxState, entry fairUseOutboxLogEntry
 		}
 		for i, existing := range state.Records {
 			if existing.BatchID == entry.BatchID {
-				state.Records = append(state.Records[:i], state.Records[i+1:]...)
+				state.Records = slices.Delete(state.Records, i, i+1)
 				return nil
 			}
 		}
@@ -511,17 +516,14 @@ func (o *fileFairUseOutbox) enqueue(record fairUseOutboxRecord) error {
 		// forever and readiness could only recover via process restart.
 		return errFairUseOutboxRecordLimit
 	}
-	var totalBytes int64
-	for _, existing := range o.state.Records {
-		totalBytes += existing.Bytes
-	}
-	if totalBytes > o.byteLimit()-record.Bytes {
+	if o.totalBytes > o.byteLimit()-record.Bytes {
 		return errFairUseOutboxByteLimit
 	}
 	if err := o.appendOp(fairUseOutboxLogEntry{Op: fairUseOutboxOpAdd, Record: &record}); err != nil {
 		return o.failLocked(err)
 	}
 	o.state.Records = append(o.state.Records, record)
+	o.totalBytes += record.Bytes
 	o.pendingOps++
 	o.updateReadinessHoldLocked()
 	if err := o.compactIfDueLocked(); err != nil {
@@ -549,7 +551,8 @@ func (o *fileFairUseOutbox) remove(batchID string) error {
 	if err := o.appendOp(fairUseOutboxLogEntry{Op: fairUseOutboxOpRemove, BatchID: batchID}); err != nil {
 		return o.failLocked(err)
 	}
-	o.state.Records = append(o.state.Records[:index], o.state.Records[index+1:]...)
+	o.totalBytes -= o.state.Records[index].Bytes
+	o.state.Records = slices.Delete(o.state.Records, index, index+1)
 	o.pendingOps++
 	o.updateReadinessHoldLocked()
 	if err := o.compactIfDueLocked(); err != nil {
@@ -568,12 +571,18 @@ func (o *fileFairUseOutbox) records() ([]fairUseOutboxRecord, error) {
 }
 
 func (o *fileFairUseOutbox) replay(ctx context.Context, store sharedFairUseStore, now time.Time) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	records, err := o.records()
 	if err != nil {
 		return err
 	}
 	var replayErr error
 	for _, record := range records {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(replayErr, err)
+		}
 		if now.Unix() < record.ExpiresAt {
 			createdAt := time.Unix(record.CreatedAt, 0)
 			if _, err := addFairUseDigest(ctx, store, record.TunnelDigest, record.BatchID, record.Bytes, createdAt); err != nil {
@@ -599,11 +608,7 @@ func (o *fileFairUseOutbox) count() int {
 func (o *fileFairUseOutbox) pendingBytes() int64 {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	var total int64
-	for _, record := range o.state.Records {
-		total += record.Bytes
-	}
-	return total
+	return o.totalBytes
 }
 
 func (o *fileFairUseOutbox) healthy() bool {
@@ -641,11 +646,7 @@ func (o *fileFairUseOutbox) atCapacityLocked() bool {
 	if len(o.state.Records) >= o.recordLimit() {
 		return true
 	}
-	var totalBytes int64
-	for _, record := range o.state.Records {
-		totalBytes += record.Bytes
-	}
-	return totalBytes > o.byteLimit()-fairUseBatchBytes
+	return o.totalBytes > o.byteLimit()-fairUseBatchBytes
 }
 
 func (o *fileFairUseOutbox) recordLimit() int {

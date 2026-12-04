@@ -1147,6 +1147,8 @@ func (r *blockingReader) Read(p []byte) (int, error) {
 }
 
 func TestStorePutStreamStalledBodyDoesNotBlockOtherTenantReads(t *testing.T) {
+	spoolDir := t.TempDir()
+	t.Setenv("TMPDIR", spoolDir)
 	store, err := NewStore(t.TempDir(), testKey, 64*1024)
 	if err != nil {
 		t.Fatalf("new store: %v", err)
@@ -1166,17 +1168,30 @@ func TestStorePutStreamStalledBodyDoesNotBlockOtherTenantReads(t *testing.T) {
 	}
 	var releaseOnce sync.Once
 	unblock := func() { releaseOnce.Do(func() { close(reader.release) }) }
-	defer unblock()
 
 	putErr := make(chan error, 1)
 	go func() {
 		putErr <- store.PutStream("home-a", "0001.m4s", "video/mp4", expires, 6, reader)
+		close(putErr)
+	}()
+	defer func() {
+		unblock()
+		if err := <-putErr; err != nil {
+			t.Errorf("finish cache put during cleanup: %v", err)
+		}
 	}()
 
 	select {
 	case <-reader.started:
 	case <-time.After(2 * time.Second):
 		t.Fatal("PutStream did not start reading body")
+	}
+	entries, err := os.ReadDir(spoolDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Errorf("active cache spool left %d named files vulnerable to crash remnants", len(entries))
 	}
 
 	readDone := make(chan error, 1)
