@@ -1,6 +1,7 @@
 package sni
 
 import (
+	"encoding/binary"
 	"strings"
 	"testing"
 )
@@ -31,6 +32,40 @@ func TestParseClientHelloRejectsMalformedRecords(t *testing.T) {
 			name, err := parseClientHelloRecord(tc.record)
 			if err == nil {
 				t.Fatalf("malformed record %q parsed to server name %q, want error", tc.name, name)
+			}
+		})
+	}
+}
+
+func TestParseClientHelloRejectsUnframedTrailingBytes(t *testing.T) {
+	// These are the nested length fields in the fixture's empty-session,
+	// single-cipher ClientHello. Grow each outer vector in turn, leaving one
+	// appended byte outside the next inner vector or inside an incomplete item.
+	const extensionsLength = 50
+	const sniExtensionLength = 54
+	const serverNameListLength = 56
+	for _, tc := range []struct {
+		name    string
+		lengths []int
+	}{
+		{"after extension vector", nil},
+		{"inside extension vector", []int{extensionsLength}},
+		{"after name list", []int{extensionsLength, sniExtensionLength}},
+		{"inside name list", []int{extensionsLength, sniExtensionLength, serverNameListLength}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			record := buildClientHello(t, "home.relay.example", func(record []byte) []byte {
+				record = append(record, 0)
+				copy(record[3:5], uint16be(len(record)-5))
+				copy(record[6:9], uint24be(len(record)-9))
+				for _, offset := range tc.lengths {
+					length := record[offset : offset+2]
+					binary.BigEndian.PutUint16(length, binary.BigEndian.Uint16(length)+1)
+				}
+				return record
+			})
+			if name, err := parseClientHelloRecord(record); err == nil {
+				t.Fatalf("malformed record routed to %q", name)
 			}
 		})
 	}

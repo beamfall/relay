@@ -124,6 +124,9 @@ func TestServerServesSegmentsAndAggregateOnlyMetrics(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d, want 200", resp.StatusCode)
 	}
+	if got := resp.Header.Get("Cache-Control"); got != "private, no-store" {
+		t.Fatalf("cached segment Cache-Control = %q, want private, no-store", got)
+	}
 
 	metricsResp, err := http.Get("http://" + server.AdminAddr() + "/metrics")
 	if err != nil {
@@ -357,7 +360,7 @@ func TestServerPullThroughCoalescesWaiters(t *testing.T) {
 	close(release)
 	for range viewers {
 		resp := <-responses
-		if resp.status != http.StatusOK || string(resp.body) != "ciphertext" {
+		if resp.status != http.StatusOK || string(resp.body) != "ciphertext" || resp.cacheControl != "private, no-store" {
 			t.Fatalf("response = %#v, want one pulled segment", resp)
 		}
 	}
@@ -715,8 +718,9 @@ func getCacheSegment(t *testing.T, server *Server, token, segment string) int {
 }
 
 type cacheResponse struct {
-	status int
-	body   []byte
+	status       int
+	body         []byte
+	cacheControl string
 }
 
 func getCacheSegmentResponse(t *testing.T, server *Server, token, segment string) cacheResponse {
@@ -736,7 +740,7 @@ func getCacheSegmentResponse(t *testing.T, server *Server, token, segment string
 	if err != nil {
 		t.Fatalf("read segment: %v", err)
 	}
-	return cacheResponse{status: resp.StatusCode, body: body}
+	return cacheResponse{status: resp.StatusCode, body: body, cacheControl: resp.Header.Get("Cache-Control")}
 }
 
 func TestServerEnforcesConnectionCap(t *testing.T) {

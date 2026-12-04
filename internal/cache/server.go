@@ -226,6 +226,9 @@ func (s *Server) Close() error {
 }
 
 func (s *Server) handleSegment(w http.ResponseWriter, r *http.Request) {
+	// The URL contains only a segment name. Its set and lifetime are bound to
+	// the bearer token, so even a client's private cache must not reuse it.
+	w.Header().Set("Cache-Control", "private, no-store")
 	if r.Method != http.MethodGet {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
@@ -270,14 +273,12 @@ func (s *Server) serveEntry(w http.ResponseWriter, entry Entry) {
 	s.metrics.bytesServed.Add(int64(len(entry.Bytes)))
 	w.Header().Set("Content-Type", entry.ContentType)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Cache-Control", "private, max-age=60")
 	_, _ = w.Write(entry.Bytes)
 }
 
 func (s *Server) serveStream(w http.ResponseWriter, entry StreamEntry) {
 	w.Header().Set("Content-Type", entry.ContentType)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Cache-Control", "private, max-age=60")
 	w.Header().Set("Content-Length", strconv.FormatInt(entry.Size, 10))
 	bufPtr := cacheCopyBufPool.Get().(*[]byte)
 	written, _ := io.CopyBuffer(w, entry.Body, *bufPtr)
