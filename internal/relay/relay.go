@@ -1496,20 +1496,16 @@ func (r *cacheCarrierRegistry) get(carrierID string) protocol.Session {
 // (RELAY-REVOKE-1). The verifier's deferred Close() then unregisters the carrier.
 //
 // verified.ExpiresAt is the token's own self-contained, already-verified expiry
-// claim (ADR-0018 §5 short-TTL tunnel token), not a fetched revocation list or a
-// playback-time phone-home; the teardown reads no external state. A zero
-// ExpiresAt (e.g. the StaticTokenVerifier's shared-secret carriers) means no
-// token-driven deadline, preserving the long-lived-session behavior.
+// claim (ADR-0018 §5 short-TTL tunnel token). A zero ExpiresAt (e.g. the
+// StaticTokenVerifier's shared-secret carriers) leaves the token timer disabled.
+// Either kind of carrier can still close after a replacement drains it.
 func (s *Server) awaitCarrierEnd(ctx context.Context, session protocol.Session, verified VerifiedCarrier, carrier *carrier) {
-	if verified.ExpiresAt.IsZero() {
-		select {
-		case <-session.CloseChan():
-		case <-ctx.Done():
-		}
-		return
+	var expiry <-chan time.Time
+	if !verified.ExpiresAt.IsZero() {
+		timer := time.NewTimer(time.Until(verified.ExpiresAt))
+		defer timer.Stop()
+		expiry = timer.C
 	}
-	timer := time.NewTimer(time.Until(verified.ExpiresAt))
-	defer timer.Stop()
 	var drained <-chan struct{}
 	if carrier != nil {
 		drained = carrier.drained
@@ -1520,7 +1516,7 @@ func (s *Server) awaitCarrierEnd(ctx context.Context, session protocol.Session, 
 	case <-drained:
 		_ = session.Close()
 		<-session.CloseChan()
-	case <-timer.C:
+	case <-expiry:
 		if carrier != nil && carrier.isDraining() && s.holdSupersededCarrier(ctx, session, carrier, verified.ExpiresAt) {
 			return
 		}
