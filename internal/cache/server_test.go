@@ -151,6 +151,88 @@ func TestServerServesSegmentsAndAggregateOnlyMetrics(t *testing.T) {
 	}
 }
 
+type countingCacheVerifier struct {
+	TokenVerifier
+	calls atomic.Int64
+}
+
+func (v *countingCacheVerifier) VerifyCacheAccessToken(ctx context.Context, token string) (VerifiedAccess, error) {
+	v.calls.Add(1)
+	return v.TokenVerifier.VerifyCacheAccessToken(ctx, token)
+}
+
+func TestServerBoundsCacheAndAdminRequestHeaders(t *testing.T) {
+	now := testCacheNow()
+	store, err := NewStore(t.TempDir(), testKey, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	const set, segment = "header-test", "0001.m4s"
+	if err := store.Put(set, segment, Entry{Bytes: []byte("ciphertext"), ExpiresAt: now.Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	token, err := MintToken(testKey, set, now.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier := &countingCacheVerifier{TokenVerifier: HMACTokenVerifier{Key: testKey, Now: func() time.Time { return now }}}
+	server, err := Start(t.Context(), Config{
+		Addr:      "127.0.0.1:0",
+		AdminAddr: "127.0.0.1:0",
+		TLSConfig: &tls.Config{
+			Certificates: []tls.Certificate{testCertificate(t)},
+			MinVersion:   tls.VersionTLS13,
+		},
+		TokenVerifier: verifier,
+		Store:         store,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = server.Close() })
+	client := &http.Client{
+		Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}, //nolint:gosec // Local test certificate.
+		Timeout:   3 * time.Second,
+	}
+	t.Cleanup(client.CloseIdleConnections)
+	for _, endpoint := range []struct {
+		name string
+		url  string
+	}{
+		{"cache", "https://" + server.Addr() + "/cache/v1/segments/" + segment},
+		{"admin", "http://" + server.AdminAddr() + "/metrics"},
+	} {
+		t.Run(endpoint.name, func(t *testing.T) {
+			for _, tc := range []struct {
+				size int
+				want int
+			}{
+				{8 << 10, http.StatusOK},
+				{32 << 10, http.StatusRequestHeaderFieldsTooLarge},
+			} {
+				req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, endpoint.url, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Header.Set("Authorization", "Bearer "+token)
+				req.Header.Set("X-Test-Padding", strings.Repeat("x", tc.size))
+				resp, err := client.Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_ = resp.Body.Close()
+				if resp.StatusCode != tc.want {
+					t.Errorf("status for %d header bytes = %d, want %d", tc.size, resp.StatusCode, tc.want)
+				}
+			}
+		})
+	}
+	if got := verifier.calls.Load(); got != 1 {
+		t.Errorf("cache verifier called %d times, want only the valid request", got)
+	}
+}
+
 func TestCachePrivacyLogWritersOmitJoinKeys(t *testing.T) {
 	forbidden := []string{
 		"segmentSetID",

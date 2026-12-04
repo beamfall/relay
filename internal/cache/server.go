@@ -25,6 +25,11 @@ import (
 // HTTPS listener.
 const DefaultMaxConns = 1024
 
+// The cache and its admin endpoints need only a short bearer credential and
+// ordinary request metadata. Keep header buffers bounded independently of the
+// concurrent connection limit.
+const maxRequestHeaderBytes = 16 << 10
+
 type Config struct {
 	Addr              string
 	AdminAddr         string
@@ -130,6 +135,7 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 	s.httpServer = &http.Server{
 		Addr:              cfg.Addr,
 		Handler:           mux,
+		MaxHeaderBytes:    maxRequestHeaderBytes,
 		ReadHeaderTimeout: 5 * time.Second,
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       60 * time.Second,
@@ -163,6 +169,7 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 		s.adminServer = &http.Server{
 			Addr:              cfg.AdminAddr,
 			Handler:           adminMux,
+			MaxHeaderBytes:    maxRequestHeaderBytes,
 			ReadHeaderTimeout: 5 * time.Second,
 			WriteTimeout:      10 * time.Second,
 			IdleTimeout:       60 * time.Second,

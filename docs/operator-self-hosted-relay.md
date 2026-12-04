@@ -75,6 +75,9 @@ above, started as `relayd cache-serve`.
 | `--cache-tenant-cap-bytes` | `RELAYD_CACHE_TENANT_CAP_BYTES` | `0` (min of 25 GiB or 10% free disk) | per-tenant cache hard cap in bytes |
 | `--cache-max-conns` | `RELAYD_CACHE_MAX_CONNS` | `1024` | max concurrent HTTPS connections on the cache-serve listener; `0` uses the default |
 
+The cache HTTPS and admin listeners use a 16 KiB request-header budget. Keep bearer credentials
+and reverse-proxy metadata within that budget.
+
 ### `cache-supervise` subcommand
 
 Crash-loop supervisor that runs `cache-serve` as a monitored child, started as `relayd
