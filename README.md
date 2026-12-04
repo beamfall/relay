@@ -2,106 +2,102 @@
   <img src=".github/brand/beamfall-logo.png" alt="Beamfall" width="96" height="96">
 </p>
 
-# Beamfall Relay
+<h1 align="center">Beamfall Relay</h1>
 
-A byte-blind, SNI-peek remote-access relay written in Go. Public clients connect to the
-relay; it peeks **only** the TLS ClientHello SNI hostname, then splices the raw client bytes
-over an authenticated [yamux](https://github.com/hashicorp/yamux) carrier session to the
-home server. It **never terminates client TLS**, holds no public-hostname certificates, and
-**never logs tokens or relayed payload bytes** — TLS terminates on the home server, so the
-relay only ever sees encrypted bytes, SNI hostnames, connection metadata, and traffic volume.
+<p align="center">
+  Secure remote access to a Beamfall server without terminating user traffic in the relay.
+</p>
 
-The repo ships two binaries plus a soak harness:
+<p align="center">
+  <a href="https://github.com/beamfall/relay/actions/workflows/gate.yml"><img alt="Gate" src="https://github.com/beamfall/relay/actions/workflows/gate.yml/badge.svg"></a>
+  <a href="LICENSE"><img alt="License: AGPL-3.0" src="https://img.shields.io/badge/license-AGPL--3.0-blue.svg"></a>
+</p>
 
-- `relayd` — the relay daemon (public + carrier + admin listeners).
-- `tunnel-client` — the home-server side that opens the outbound carrier and forwards
-  inbound streams to a local backend.
-- `relay-loadgen` — an in-process soak/load harness (no network deployment).
+Beamfall Relay is a byte-blind, SNI-peek relay written in Go. It gives public clients a route to a
+Beamfall server while keeping TLS end to end between the client and the home server. The relay
+reads the hostname from the TLS ClientHello, selects an authenticated carrier, and splices the
+encrypted bytes without terminating the client connection.
 
-The product is the libraries under `internal/`; `cmd/` is thin wiring. See
-[`PROTOCOL.md`](PROTOCOL.md) for the wire contract and [`AGENTS.md`](AGENTS.md) for the
-build/contributor conventions.
+```text
+Public client                 Relay host                         Home network
 
-## Prerequisites
+┌──────────────┐     TLS      ┌──────────────┐   authenticated   ┌───────────────┐
+│ Beamfall app │ ───────────▶ │    relayd    │ ═══ carrier ═══▶ │ tunnel-client │
+└──────────────┘              │ SNI peek only│                  └───────┬───────┘
+                              └──────────────┘                          │ raw TLS
+                                                                        ▼
+                                                               ┌────────────────┐
+                                                               │ Beamfall server│
+                                                               └────────────────┘
+```
 
-- Go at the version declared by `go.mod`.
-- `make`; the full gate also invokes the repository-pinned lint, vulnerability, and vector checks.
-- Docker only when building or running the container image.
+## Why Relay
 
-The protocol security boundary is defined in [`PROTOCOL.md`](PROTOCOL.md). Deployment, secrets,
-TLS, and operational hardening live in
-[`docs/operator-self-hosted-relay.md`](docs/operator-self-hosted-relay.md); hosted launch controls
-live in [`docs/hosted-relay-launch-runbook.md`](docs/hosted-relay-launch-runbook.md).
+| Property | What it means |
+| --- | --- |
+| End-to-end TLS | Client TLS terminates on the home server, not on the relay. |
+| Byte-blind forwarding | The relay never decrypts or inspects HTTP paths, credentials, media, or payload bytes. |
+| Outbound home connection | `tunnel-client` opens the carrier from the home network, so the server does not need a direct inbound carrier port. |
+| Short-lived authentication | Self-hosted HMAC mode mints expiring, replay-resistant tokens for each carrier dial. |
+| Fail-closed routing | Unknown hostnames, invalid tokens, replays, malformed handshakes, and exhausted limits are rejected. |
+| Bounded operation | Connection, stream, memory, handshake, and fair-use controls protect the public service. |
+| Privacy-aware telemetry | Metrics are aggregate and label-free. Tokens and relayed payload bytes are never logged. |
 
-## Launch posture (ADR-0025 / ADR-0018)
+The relay can still observe the requested SNI hostname, network endpoints, timing, connection
+metadata, and traffic volume. Read the complete [threat model](docs/relay-threat-model.md) and
+[wire protocol](PROTOCOL.md) before operating an internet-facing instance.
 
-Per **ADR-0025**, the launch promise is the **user-run self-hosted relay**: an operator runs
-`relayd` on their own VPS and runs `tunnel-client` next to their home server. Self-hosted
-ships first, and RELAY-1 readiness is scoped to the hosted token verifier/client boundary
-described below. The SniTun-style relay contract and hosted internals are specified in
-**ADR-0018**. Both ADRs are maintained with Core's decision records, not in this repo.
+## Start here
 
-RELAY-1 has implemented only the hosted token-boundary seam: `relayd` can consume a
-cloud-minted short-lived tunnel token through `TokenVerifier`, and `tunnel-client` can
-hand off an externally supplied token before carrier dial. That is not a hosted relay
-runtime release: DNS-01 delegation, claim codes, hosted deployment/control-plane rollout,
-and production entitlement operations remain deferred future-roadmap work.
+| Goal | Documentation |
+| --- | --- |
+| Deploy a self-hosted relay | [Self-hosted operator guide](docs/operator-self-hosted-relay.md) |
+| Understand ports, scaling, and failover | [Scaling and failover](docs/relay-scaling-and-failover.md) |
+| Run behind CGNAT | [CGNAT bootstrap](docs/relay-cgnat-bootstrap.md) |
+| Review the security model | [Threat model](docs/relay-threat-model.md) |
+| Inspect implemented behavior and tests | [Feature inventory](docs/FEATURES.md) |
+| Contribute code | [Contributing guide](CONTRIBUTING.md) and [agent conventions](AGENTS.md) |
 
-Any future Hosted Relay beta/GA must pass the launch gates in
-[`docs/hosted-relay-launch-runbook.md`](docs/hosted-relay-launch-runbook.md) before serving real
-users.
+### Build from source
 
-For end-to-end operator setup (Docker Compose, systemd, ports, secrets, fair-use), see
-[`docs/operator-self-hosted-relay.md`](docs/operator-self-hosted-relay.md).
+Prerequisites are the Go version declared by `go.mod` and `make`. Docker is needed only for the
+container image and Compose deployment.
 
-## Authorization boundary (out of repo)
+```sh
+git clone https://github.com/beamfall/relay.git
+cd relay
+make build
+```
 
-This repo is licensed under AGPL v3 (see [LICENSE](LICENSE)) and legitimately holds the `TokenVerifier` seam and the
-test/self-hosted verifiers (`StaticTokenVerifier`, `HMACTokenVerifier`). The **production
-hosted token mint / entitlement check lives outside this repo** — there is no token-mint code
-in-tree. The relay only ever calls the `TokenVerifier` interface
-(`internal/relay/token.go`) with the opaque token bytes and the requested hostnames; the
-hosted control plane supplies the real verifier behind that seam. Per the workspace firewall
-(see `AGENTS.md`), entitlement/licensing/account logic never moves toward the AGPL core.
+For a production deployment, continue with the [operator guide](docs/operator-self-hosted-relay.md).
+It covers certificates, replay-resistant tokens, firewall rules, Docker Compose, systemd, secret
+permissions, health checks, upgrades, and release-signature verification.
 
-For self-hosted deployments, `relayd` defaults to `HMACTokenVerifier`: tunnel clients mint
-expiring, replay-resistant v2 tokens from a shared secret. `StaticTokenVerifier` is available
-only for development with `BEAMFALL_RELAY_DEV=1`; static bearer tokens are replayable if
-captured. Keep `relayd` and `tunnel-client` on the same mode (see the operator guide's
-"Expiring, Replay-Resistant Tunnel Tokens (v2)").
+## What ships
 
-## Build
+| Binary | Role |
+| --- | --- |
+| `relayd` | Public relay daemon with public, carrier, and local admin listeners. |
+| `tunnel-client` | Home-side client that maintains the outbound carrier and forwards streams to the local server. |
+| `relay-loadgen` | In-process load and soak harness for development and release testing. |
 
-Build caches are redirected into `.cache/` (gitignored) via `GOCACHE`/`GOMODCACHE`, so prefer
-the Makefile targets, which set those automatically.
+The reusable implementation lives under `internal/`; `cmd/` contains the process wiring.
 
-- `make gate` — the full gate: `gofmt-check`, `build`, `vet`, `lint`, `vuln`, `cover` (race-enabled
-  `go test -coverprofile` with a 70% floor), `verify-vectors`. Run this by hand before submitting.
-  CI (`.github/workflows/gate.yml`) runs a parallel gate on push/PR to `main`: `go build`, `go vet`,
-  `go test -race`, plus a 30s fuzz smoke of `FuzzReadFrame` and `FuzzParseClientHelloRecord`. CI
-  does not run `gofmt-check`, `lint`, `vuln`, or `verify-vectors`, so keep running `make gate`
-  locally to catch those.
-- `make build` — `go build ./...`.
-- `make vet` / `make test` — vet / test individually.
-- `make soak STREAMS=8 MBPS=32` — bounded in-process load session (heavy; perf only).
+## Deployment shape
 
-A multi-stage [`Dockerfile`](Dockerfile) builds static `relayd` and `tunnel-client` binaries
-into a distroless nonroot image (entrypoint `relayd`, exposes `8443`, `9443` (TCP and UDP), `9080`).
-Release images are signed with keyless cosign; see the operator guide for the verification
-command before deploying a new digest.
+`relayd` has three separate surfaces:
 
-## Run
+| Surface | Default | Purpose |
+| --- | --- | --- |
+| Public | `:8443` TCP | Client TLS passthrough. Normally published as external TCP `443`. |
+| Carrier | `:9443` TCP and UDP | TLS 1.3 and QUIC carriers from `tunnel-client`. |
+| Admin | `127.0.0.1:9080` | `/healthz`, `/readyz`, and Prometheus `/metrics`. |
 
-### relayd
+The public and carrier listeners cannot map directly to the same external `IP:443`. Use separate
+addresses, ports, or an appropriate TCP/ALPN demultiplexer. The admin listener is loopback-only by
+default; a non-loopback metrics bind refuses to start without a bearer credential.
 
-Listens on three surfaces (binary defaults shown): public TLS passthrough `:8443`, carrier
-TLS 1.3 `:9443` (plus the QUIC carrier on the same port over UDP, which tunnel clients try
-first), and a localhost admin listener `127.0.0.1:9080` serving `/healthz` and
-`/metrics`. Production deployments should expose public traffic on external TCP `443`; if
-home-server egress is restricted to `443`, expose the carrier listener on a separate
-`IP:443`, or behind an ALPN-demux/TCP proxy/NAT endpoint. The public and carrier listeners
-cannot share one external `IP:443` directly. Every flag has a matching `RELAYD_*` environment
-variable (see [Environment](#environment)).
+### Minimal `relayd` invocation
 
 ```sh
 relayd \
@@ -111,14 +107,10 @@ relayd \
   --hostnames    home.relay.example
 ```
 
-`--carrier-cert`/`--carrier-key` are the relay carrier listener's TLS material (not the
-public-hostname certificate — that lives on the home server). The token may instead be
-supplied via `RELAYD_TOKEN`. At least one hostname is required.
+The carrier certificate secures the relay-to-home carrier listener. The certificate for
+`home.relay.example` remains on the home server.
 
-### tunnel-client
-
-Runs next to the home server, dials the relay carrier listener, authenticates with the shared
-token, and forwards each inbound stream to the local backend. Auto-reconnects.
+### Minimal `tunnel-client` invocation
 
 ```sh
 tunnel-client \
@@ -129,36 +121,56 @@ tunnel-client \
   --relay-ca     /etc/beamfall-relay/carrier-ca.pem
 ```
 
-`--relay-ca` pins the relay carrier CA. `--insecure-skip-verify` skips carrier TLS
-verification and is for local tests only; it is refused at startup unless
-`BEAMFALL_RELAY_DEV=1` is set, so release/systemd deployments must never enable it.
-The token may instead be supplied via `TUNNEL_TOKEN`.
+`--relay-ca` pins the carrier CA. `--insecure-skip-verify` is restricted to explicit development
+mode and must never be used for a deployed relay. The tunnel client reconnects automatically and
+mints a fresh short-lived token on each carrier dial when both sides use the default HMAC mode.
 
-The relay routes public traffic by the visible ClientHello SNI only. Do not publish ECH or
-HTTPS-RR ECH configs for relay-served hostnames unless the ECH outer `public_name` is itself
-one of the relay-routable hostnames registered by the carrier; a shared provider
-`public_name` fails closed as unknown SNI.
+Every connection flag has an environment-variable equivalent. The annotated [`.env.example`](.env.example)
+lists them all. Prefer `0600` secret files or a secrets manager over inline token and key values.
 
-## Environment
+## Security boundaries
 
-Every `relayd` flag and the `tunnel-client` connection flags can be set via environment
-variables. See [`.env.example`](.env.example) for the full list with descriptions and secret
-markers. Token/key values are secrets — supply them via a `0600` file (`*_TOKEN_FILE`) or a
-secrets manager rather than committing them.
+- `relayd` does not hold certificates or private keys for public Beamfall hostnames.
+- Self-hosted deployments use `HMACTokenVerifier` by default. Replayable static tokens require
+  `BEAMFALL_RELAY_DEV=1` and are for development only.
+- The production hosted token mint and entitlement checks are outside this AGPL repository. Relay
+  receives only opaque credentials through its `TokenVerifier` boundary.
+- Routing uses the visible ClientHello SNI. ECH deployments must use a routable outer
+  `public_name`; an unknown outer name fails closed.
+- Operational logs may contain hostnames, network addresses, carrier identifiers, byte counts,
+  errors, and durations. They must never contain token values or relayed payload bytes.
 
-## Observability
+See the [operator hardening guide](docs/operator-self-hosted-relay.md),
+[hosted launch controls](docs/hosted-relay-launch-runbook.md), and
+[ECH evaluation](docs/ech-hostname-evaluation.md) for the detailed contracts.
 
-The admin listener (`/metrics`, Prometheus text format) exports aggregate-only, label-free
-counters and gauges — connected carriers, active tunnels/streams, total bytes relayed,
-handshake failures, public over-cap refusals, and fair-use counters. Metrics never export
-tunnel ids, hostnames, tokens, payload bytes, or per-stream records.
+## Hosted Relay status
 
-Operational logs are transient operator logs. They may include hostnames, remote addresses,
-carrier ids, byte counts, errors, and durations for abuse/debugging, but must never include
-tunnel token bytes or relayed payload bytes. See `docs/operator-self-hosted-relay.md` for
-the full metric list.
+Self-hosting is the currently documented deployment model. This repository includes the hosted
+`TokenVerifier` seam and external-token handoff, but that alone is not a hosted service release.
+Any future Beamfall-hosted offering must satisfy the independent controls in the
+[hosted launch runbook](docs/hosted-relay-launch-runbook.md).
 
-If `--admin-addr` binds anywhere other than loopback, `/metrics` requires a bearer credential:
-set it via `--admin-metrics-token-file` (or `RELAYD_ADMIN_METRICS_TOKEN`/
-`RELAYD_ADMIN_METRICS_TOKEN_FILE`) per ADR-0146 §5. A non-loopback admin bind refuses to start
-without one; loopback-only admin listeners don't need it.
+## Development
+
+The Makefile keeps Go caches under the gitignored `.cache/` directory.
+
+```sh
+make build                         # compile every package and binary
+make test                          # run the test suite
+make gate                          # full release gate
+make soak STREAMS=8 MBPS=32        # bounded performance soak
+```
+
+`make gate` checks formatting, builds both Go modules, runs vet and the pinned linter, scans known
+vulnerabilities, runs the full race-enabled suite with its coverage floor, verifies protocol
+vectors, proves the dependency build is credential-free and hermetic, and builds the release
+container image. Pull requests also run protocol and ClientHello fuzz smoke tests.
+
+Release images are distroless, run as nonroot, and are signed with keyless cosign. Verify the image
+digest and signature using the command in the [operator guide](docs/operator-self-hosted-relay.md)
+before deployment.
+
+## License
+
+Beamfall Relay is available under the [GNU Affero General Public License v3.0](LICENSE).
