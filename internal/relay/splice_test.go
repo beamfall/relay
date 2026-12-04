@@ -3,6 +3,7 @@ package relay
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"io"
 	"log/slog"
@@ -11,6 +12,84 @@ import (
 	"testing"
 	"time"
 )
+
+type streamOpenRecorder struct {
+	*closeTrackingSession
+	opened bool
+}
+
+func (s *streamOpenRecorder) Open() (net.Conn, error) {
+	s.opened = true
+	return nil, io.EOF
+}
+
+func TestGracefulShutdownDoesNotOpenStreamsFromPendingConnections(t *testing.T) {
+	public, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = public.Close() })
+	carrierListener, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = carrierListener.Close() })
+
+	server := &Server{
+		publicListener:   public,
+		carrierListener:  carrierListener,
+		registry:         newRegistry(),
+		logger:           slog.New(slog.NewTextHandler(io.Discard, nil)),
+		redactConnLogs:   true,
+		publicPeekT:      5 * time.Second,
+		publicRejectLog:  newPublicRejectSampler(publicRejectLogSampleInterval, time.Now),
+		streamSlots:      make(chan struct{}, 2),
+		publicPerCarrier: newSourceCarrierLimiter(2),
+		identityStreams:  newPerIPLimiter(2),
+	}
+	const host = "home.relay.test"
+	session := &streamOpenRecorder{closeTrackingSession: newCloseTrackingSession()}
+	server.registry.register(&carrier{id: "home", streamCap: 2, session: session}, []string{host})
+
+	client, pending := net.Pipe()
+	t.Cleanup(func() { _ = client.Close() })
+	t.Cleanup(func() { _ = pending.Close() })
+	handlerDone := make(chan struct{})
+	go func() {
+		defer close(handlerDone)
+		server.handlePublicConn(t.Context(), pending)
+	}()
+
+	// An established stream holds the drain window open while the pending
+	// connection waits to send its ClientHello.
+	server.streamWG.Add(1)
+	shutdownDone := make(chan struct{})
+	go func() {
+		defer close(shutdownDone)
+		server.Shutdown(10 * time.Second)
+	}()
+	defer func() {
+		server.streamWG.Done()
+		<-shutdownDone
+	}()
+	if err := public.SetDeadline(time.Now().Add(5 * time.Second)); err != nil && !errors.Is(err, net.ErrClosed) {
+		t.Fatal(err)
+	}
+	if _, err := public.Accept(); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("public listener did not close at the beginning of shutdown: %v", err)
+	}
+
+	tlsClient := tls.Client(client, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS13})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := tlsClient.HandshakeContext(ctx); err == nil {
+		t.Fatal("pending connection completed a TLS handshake during shutdown")
+	}
+	<-handlerDone
+	if session.opened {
+		t.Fatal("pending connection opened a carrier stream during shutdown")
+	}
+}
 
 // blockingConn is a net.Conn whose Read blocks until Close is called, modelling a
 // peer that is open but silent (e.g. an upstream that has gone quiet). Once

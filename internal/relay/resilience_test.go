@@ -437,7 +437,14 @@ func TestPublicPerIPCapClosesOverCapConnections(t *testing.T) {
 // in-flight relayed stream completes after the shutdown signal, while no new
 // public connection is accepted post-signal.
 func TestGracefulShutdownDrainsInFlightStream(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
+	t.Run("explicit shutdown", func(t *testing.T) { testGracefulShutdownDrainsInFlightStream(t, false) })
+	t.Run("parent cancellation", func(t *testing.T) { testGracefulShutdownDrainsInFlightStream(t, true) })
+}
+
+func testGracefulShutdownDrainsInFlightStream(t *testing.T, cancelParent bool) {
+	t.Helper()
+	const grace = 2 * time.Second
+	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
 	home := startHomeTLSEcho(t, testHost)
@@ -448,10 +455,11 @@ func TestGracefulShutdownDrainsInFlightStream(t *testing.T) {
 			CarrierID: "carrier-1",
 			Hostnames: []string{testHost},
 		},
-		StreamCap: 8,
+		StreamCap:     8,
+		ShutdownGrace: grace,
 	})
 
-	client := startTunnelClient(t, ctx, node.CarrierAddr(), home.Addr(), []byte("test-token"), []string{testHost})
+	client := startTunnelClient(t, t.Context(), node.CarrierAddr(), home.Addr(), []byte("test-token"), []string{testHost})
 	defer client.Close()
 
 	// Establishing the TLS connection opens the relayed stream end-to-end (the
@@ -467,7 +475,12 @@ func TestGracefulShutdownDrainsInFlightStream(t *testing.T) {
 	// Shutdown with a generous grace; the in-flight stream must survive it.
 	done := make(chan struct{})
 	go func() {
-		node.Shutdown(2 * time.Second)
+		if cancelParent {
+			cancel()
+			node.Wait()
+		} else {
+			node.Shutdown(grace)
+		}
 		close(done)
 	}()
 
