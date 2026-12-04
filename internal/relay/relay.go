@@ -854,6 +854,13 @@ func (s *Server) reserveCarrierSlot(rw protocol.FrameReadWriter) (func(), bool) 
 
 func (s *Server) handleCarrierConn(ctx context.Context, conn net.Conn, endPending func()) {
 	defer conn.Close() //nolint:errcheck // carrier connection cleanup.
+	raw := conn
+	if secured, ok := conn.(*tls.Conn); ok {
+		// Force-close must also unblock a write that could stall TLS close_notify.
+		raw = secured.NetConn()
+	}
+	stopClosing := context.AfterFunc(ctx, func() { _ = raw.Close() })
+	defer stopClosing()
 	// Bound the handshake (both reads and writes): a carrier that connects and
 	// sends nothing—or advertises a zero TCP window during TLS handshake, error
 	// frames, or FrameAck—must not hold a goroutine or slot indefinitely.
@@ -1600,6 +1607,8 @@ func (s *Server) awaitSuccessorLoss(ctx context.Context, session protocol.Sessio
 
 func (s *Server) handlePublicConn(ctx context.Context, conn net.Conn) {
 	defer conn.Close() //nolint:errcheck // public connection cleanup.
+	stopClosing := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stopClosing()
 	result, err := sni.PeekClientHello(conn, 64*1024, s.publicPeekT)
 	if err != nil {
 		if s.publicRejectLog.shouldLog("peek_failed") {
