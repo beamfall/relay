@@ -32,7 +32,10 @@ import (
 	"github.com/beamfall/relay/relaytoken"
 )
 
-const testHost = "home.relay.test"
+const (
+	testHost           = "home.relay.test"
+	alternateCacheHost = "second-home.relay.test"
+)
 
 type mapTokenVerifier map[string]relay.VerifiedCarrier
 
@@ -96,14 +99,18 @@ func (dualCacheSurfaceVerifier) VerifyTunnelToken(ctx context.Context, token []b
 }
 
 func (dualCacheSurfaceVerifier) VerifyCarrierToken(_ context.Context, token []byte, requested []string, surface string) (relay.VerifiedCarrier, error) {
+	if len(requested) != 1 {
+		return relay.VerifiedCarrier{}, relay.ErrUnauthorized
+	}
+	host := requested[0]
 	switch {
-	case surface == protocol.SurfacePassthrough && string(token) == "passthrough-token-1":
+	case host == testHost && surface == protocol.SurfacePassthrough && string(token) == "passthrough-token-1":
 		return relay.VerifiedCarrier{ID: "carrier-1", Hostnames: requested, Surface: surface}, nil
-	case surface == protocol.SurfaceCache && string(token) == "cache-token-1":
+	case host == testHost && surface == protocol.SurfaceCache && string(token) == "cache-token-1":
 		return relay.VerifiedCarrier{ID: "carrier-1", Hostnames: requested, Surface: surface}, nil
-	case surface == protocol.SurfacePassthrough && string(token) == "passthrough-token-2":
+	case host == alternateCacheHost && surface == protocol.SurfacePassthrough && string(token) == "passthrough-token-2":
 		return relay.VerifiedCarrier{ID: "carrier-2", Hostnames: requested, Surface: surface}, nil
-	case surface == protocol.SurfaceCache && string(token) == "cache-token-2":
+	case host == alternateCacheHost && surface == protocol.SurfaceCache && string(token) == "cache-token-2":
 		return relay.VerifiedCarrier{ID: "carrier-2", Hostnames: requested, Surface: surface}, nil
 	default:
 		return relay.VerifiedCarrier{}, relay.ErrUnauthorized
@@ -525,11 +532,13 @@ func TestRelayPullsCacheMissThroughAuthenticatedCacheCarrier(t *testing.T) {
 }
 
 func TestRelayPullsCacheMissThroughRequestedAuthenticatedCarrier(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 
 	home := startHomeTLSEcho(t, testHost)
 	defer home.Close()
+	otherHome := startHomeTLSEcho(t, alternateCacheHost)
+	defer otherHome.Close()
 
 	node := startRelay(t, ctx, relay.Config{
 		TokenVerifier:       dualCacheSurfaceVerifier{},
@@ -563,9 +572,9 @@ func TestRelayPullsCacheMissThroughRequestedAuthenticatedCarrier(t *testing.T) {
 	client2, err := tunnel.Start(ctx, tunnel.Config{
 		Transport:            tunnel.TransportTCP,
 		RelayAddr:            node.CarrierAddr(),
-		BackendAddr:          home.Addr(),
+		BackendAddr:          otherHome.Addr(),
 		Token:                []byte("passthrough-token-2"),
-		Hostnames:            []string{testHost},
+		Hostnames:            []string{alternateCacheHost},
 		TLSConfig:            &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS13},
 		BackoffMin:           5 * time.Millisecond,
 		BackoffMax:           10 * time.Millisecond,
