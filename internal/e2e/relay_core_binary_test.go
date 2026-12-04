@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -229,6 +230,40 @@ func TestRelaydReadyLine(t *testing.T) {
 
 	cancel()
 	waitProcessExit(t, "relayd", relayDone, 10*time.Second)
+}
+
+func TestProcessCleanupReapsChild(t *testing.T) {
+	const childEnv = "BEAMFALL_RELAY_TEST_CLEANUP_CHILD"
+	if os.Getenv(childEnv) == "1" {
+		signal.Ignore(os.Interrupt)
+		if _, err := os.Stdout.WriteString("cleanup-child-ready\n"); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Minute)
+		return
+	}
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var done <-chan error
+	if !t.Run("child", func(t *testing.T) {
+		log := newProcessLog()
+		done = startProcessEnv(t, ctx, log, []string{childEnv + "=1"}, binary, "-test.run=^TestProcessCleanupReapsChild$")
+		log.waitFor(t, regexp.MustCompile("cleanup-child-ready"), 5*time.Second)
+	}) {
+		return
+	}
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("blocking child exited without cancellation")
+		}
+	default:
+		t.Fatal("child still awaits reaping after test cleanup")
+	}
 }
 
 // startRelayd runs relayd and waits for its ready line; the returned match holds
@@ -483,7 +518,10 @@ func startProcess(t *testing.T, ctx context.Context, log *processLog, name strin
 
 func startProcessEnv(t *testing.T, ctx context.Context, log *processLog, extraEnv []string, name string, args ...string) <-chan error {
 	t.Helper()
-	cmd := exec.CommandContext(ctx, name, args...)
+	processCtx, cancelProcess := context.WithCancel(ctx)
+	t.Cleanup(cancelProcess)
+	cmd := exec.CommandContext(processCtx, name, args...)
+	cmd.WaitDelay = 5 * time.Second
 	cmd.Env = mergedEnv(os.Environ(), extraEnv)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -510,10 +548,19 @@ func startProcessEnv(t *testing.T, ctx context.Context, log *processLog, extraEn
 	go scan(stderr)
 
 	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
+	reaped := make(chan struct{})
+	go func() {
+		done <- cmd.Wait()
+		close(reaped)
+	}()
 	t.Cleanup(func() {
-		if cmd.Process != nil {
-			_ = cmd.Process.Signal(os.Interrupt)
+		cancelProcess()
+		timer := time.NewTimer(10 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-reaped:
+		case <-timer.C:
+			t.Errorf("%s did not exit during test cleanup", name)
 		}
 	})
 	return done
