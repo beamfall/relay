@@ -101,6 +101,7 @@ type tunnelUsage struct {
 	buckets        []fairUseBucket
 	total          int64
 	lastSeen       time.Time
+	attached       int // carriers holding this entry for their entire session
 	lastSweepHour  int64
 	lastLevel      fairUseLevel
 	lastRefusalLog time.Time
@@ -213,11 +214,24 @@ func newFairUseLimiterContext(ctx context.Context, cfg FairUseConfig, logger *sl
 }
 
 func (l *fairUseLimiter) tunnel(id string) *tunnelUsage {
+	return l.lookupTunnel(id, false)
+}
+
+func (l *fairUseLimiter) attachCarrier(id string) *tunnelUsage {
+	return l.lookupTunnel(id, true)
+}
+
+func (l *fairUseLimiter) lookupTunnel(id string, attach bool) *tunnelUsage {
 	now := l.clock()
 	l.mu.Lock()
 	evicted := l.evictLocked(now)
 	if usage := l.tunnels[id]; usage != nil {
-		usage.touch(now)
+		usage.mu.Lock()
+		usage.lastSeen = now
+		if attach {
+			usage.attached++
+		}
+		usage.mu.Unlock()
 		l.mu.Unlock()
 		stopTunnelUsage(evicted)
 		return usage
@@ -229,6 +243,9 @@ func (l *fairUseLimiter) tunnel(id string) *tunnelUsage {
 		buckets:       make([]fairUseBucket, l.windowHours),
 		lastSeen:      now,
 		lastSweepHour: hourOf(now),
+	}
+	if attach {
+		usage.attached = 1
 	}
 	if l.closed {
 		usage.stopping = true
@@ -271,12 +288,12 @@ func (l *fairUseLimiter) evictLocked(now time.Time) []*tunnelUsage {
 	var evicted []*tunnelUsage
 	for id, usage := range l.tunnels {
 		usage.mu.Lock()
-		idle := now.Sub(usage.lastSeen)
-		if idle > window {
+		expired := usage.attached == 0 && now.Sub(usage.lastSeen) > window
+		if expired {
 			usage.stopping = true
 		}
 		usage.mu.Unlock()
-		if idle > window {
+		if expired {
 			delete(l.tunnels, id)
 			evicted = append(evicted, usage)
 		}
@@ -854,9 +871,11 @@ func (u *tunnelUsage) shouldLogRefusal() bool {
 	return true
 }
 
-func (u *tunnelUsage) touch(now time.Time) {
+func (u *tunnelUsage) detachCarrier() {
+	now := u.parent.clock()
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	u.attached--
 	u.lastSeen = now
 }
 

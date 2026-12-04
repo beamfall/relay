@@ -1263,10 +1263,10 @@ func (s *Server) serveCarrierSession(ctx context.Context, rw protocol.FrameReadW
 	if s.fairUse != nil {
 		// Resolve the per-carrier usage entry once at connect time. The byte hot path
 		// (recordBytes, per 32 KiB) then accounts directly against this cached pointer
-		// instead of taking the limiter's global lock and scanning every tunnel on each
-		// chunk. The carrier id is fixed for the connection's lifetime, and an actively
-		// relaying carrier is never idle long enough to be evicted from the limiter map.
-		carrier.usage = s.fairUse.tunnel(verified.ID)
+		// instead of scanning the limiter map on each chunk. Keep the entry attached
+		// even if this carrier stays idle for an entire accounting window.
+		carrier.usage = s.fairUse.attachCarrier(verified.ID)
+		defer carrier.usage.detachCarrier()
 	}
 	accepted, refused := s.registry.register(carrier, verified.Hostnames)
 	if len(refused) > 0 {

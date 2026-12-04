@@ -67,6 +67,32 @@ func TestFairUseWindowRollsAndEvictsIdleTunnels(t *testing.T) {
 	}
 }
 
+func TestFairUseEvictsOnlyAfterLastCarrierDetaches(t *testing.T) {
+	clock := &fakeClock{now: time.Unix(100*int64(time.Hour/time.Second), 0)}
+	limiter := newFairUseLimiter(FairUseConfig{
+		Enabled: true, WindowDays: 1, Clock: clock.Now,
+	}, nil)
+	t.Cleanup(limiter.close)
+	first := limiter.attachCarrier("shared")
+	second := limiter.attachCarrier("shared")
+	if first != second {
+		t.Fatal("carriers for one identity did not share usage")
+	}
+	first.detachCarrier()
+
+	clock.Advance(25 * time.Hour)
+	_ = limiter.snapshot()
+	if !second.add(1) {
+		t.Fatal("usage was stopped with one carrier still attached")
+	}
+	second.detachCarrier()
+	clock.Advance(25 * time.Hour)
+	_ = limiter.snapshot()
+	if got := len(limiter.tunnels); got != 0 {
+		t.Fatalf("tracked tunnels after both carriers detached = %d, want 0", got)
+	}
+}
+
 func TestFairUseHardLimitAndSampledRefusalLogs(t *testing.T) {
 	clock := &fakeClock{now: time.Unix(200*int64(time.Hour/time.Second), 0)}
 	var logs bytes.Buffer

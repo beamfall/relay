@@ -1320,6 +1320,49 @@ func TestRelayFairUseThrottleRefusesOnlyNewConnections(t *testing.T) {
 	}
 }
 
+func TestRelayFairUseKeepsConnectedCarrierAfterIdleWindow(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var now atomic.Int64
+	now.Store(time.Now().Unix())
+	home := startHomeTLSEcho(t, testHost)
+	defer home.Close()
+	node := startRelay(t, ctx, relay.Config{
+		AdminAddr: "127.0.0.1:0",
+		TokenVerifier: relay.StaticTokenVerifier{
+			Token:     []byte("test-token"),
+			CarrierID: "carrier-1",
+			Hostnames: []string{testHost},
+		},
+		FairUse: relay.FairUseConfig{
+			Enabled:    true,
+			WindowDays: 1,
+			Clock:      func() time.Time { return time.Unix(now.Load(), 0) },
+		},
+	})
+	defer node.Close()
+	client := startTunnelClient(t, ctx, node.CarrierAddr(), home.Addr(), []byte("test-token"), []string{testHost})
+	defer client.Close()
+
+	now.Add(int64((25 * time.Hour) / time.Second))
+	// A metrics scrape sweeps accounts that have been idle for the window.
+	_ = getMetrics(t, node.AdminAddr())
+
+	conn := dialPublicTLS(t, node.PublicAddr(), testHost, home.Roots)
+	defer conn.Close() //nolint:errcheck // test connection cleanup.
+	if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Write([]byte("after-idle\n")); err != nil {
+		t.Fatalf("write after idle: %v", err)
+	}
+	got, err := bufio.NewReader(conn).ReadString('\n')
+	if err != nil || got != "echo:after-idle\n" {
+		t.Fatalf("read after idle = %q, %v", got, err)
+	}
+}
+
 func TestRelayFairUseDisabledDoesNotThrottle(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
