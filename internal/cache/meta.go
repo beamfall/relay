@@ -239,14 +239,18 @@ func spoolPushBody(size int64, body io.Reader) (*os.File, string, error) {
 	if err != nil {
 		return nil, "", fmt.Errorf("create cache spool file: %w", err)
 	}
+	// The open descriptor keeps the spool available until close. Unlink
+	// before reading any upload bytes so a crash cannot leave a named file.
+	if err := os.Remove(file.Name()); err != nil {
+		_ = file.Close()
+		return nil, "", fmt.Errorf("unlink cache spool file: %w", err)
+	}
 	digest, err := copyExactWithSHA256(file, body, size)
 	if err == nil {
 		_, err = file.Seek(0, io.SeekStart)
 	}
 	if err != nil {
-		name := file.Name()
 		_ = file.Close()
-		_ = os.Remove(name)
 		return nil, "", err
 	}
 	return file, digest, nil
@@ -547,6 +551,25 @@ func (s *Store) nodeStat(path string) (unix.Stat_t, error) {
 	var stat unix.Stat_t
 	err = unix.Fstatat(int(parent.Fd()), name, &stat, unix.AT_SYMLINK_NOFOLLOW)
 	return stat, err
+}
+
+// inspectRemovalNode checks both the type and size without reading bytes.
+// Callers hold the root write lock, and any needed digest checks precede removal.
+func (s *Store) inspectRemovalNode(path string, maxBytes int64) (nodeState, error) {
+	info, err := s.nodeStat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nodeState{}, nil
+	}
+	if err != nil {
+		return nodeState{}, fmt.Errorf("inspect cache node: %w", err)
+	}
+	if info.Mode&unix.S_IFMT != unix.S_IFREG {
+		return nodeState{}, fmt.Errorf("cache node is not regular: %s", path)
+	}
+	if info.Size > maxBytes {
+		return nodeState{}, fmt.Errorf("cache node exceeds %d-byte limit: %s", maxBytes, path)
+	}
+	return nodeState{exists: true, size: info.Size}, nil
 }
 
 func (s *Store) removePath(path string) error {
