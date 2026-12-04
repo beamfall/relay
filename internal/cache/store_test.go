@@ -1176,7 +1176,9 @@ func TestStorePutStreamStalledBodyDoesNotBlockOtherTenantReads(t *testing.T) {
 	}()
 	defer func() {
 		unblock()
-		<-putErr
+		if err := <-putErr; err != nil {
+			t.Errorf("finish cache put during cleanup: %v", err)
+		}
 	}()
 
 	select {
