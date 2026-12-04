@@ -46,7 +46,8 @@ MemoryMax=512M
 LimitNOFILE=65536
 # Journald retains this unit's logs indefinitely by default, which contradicts the published
 # operational-log retention window (24h; see docs/relay-threat-model.md "Retention Bounds"). Bound
-# it with a per-unit journald drop-in, e.g. /etc/systemd/journald@beamfall-relayd.conf.d/retention.conf:
+# it with LogNamespace=beamfall-relayd in a service override and set the named journal's
+# retention in /etc/systemd/journald@beamfall-relayd.conf.d/retention.conf:
 #   [Journal]
 #   MaxRetentionSec=1day
 # or scope it to the whole journal in /etc/systemd/journald.conf.d/beamfall-relay-retention.conf.

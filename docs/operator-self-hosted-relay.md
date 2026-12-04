@@ -141,17 +141,19 @@ transport to it explicitly:
   `max-size: "10m"` / `max-file: "3"` so container logs rotate and get pruned instead of growing
   unbounded. These settings cap disk usage. Low-volume logs can outlive 24 hours, so use a
   logging driver and sink with age-based expiry to enforce the published window.
-- **systemd/journald:** the unit does not bound journald retention by default. Add a per-unit
-  drop-in at `/etc/systemd/journald@beamfall-relayd.conf.d/retention.conf`:
+- **systemd/journald:** the unit uses the default journal. For relay-specific retention, set
+  `LogNamespace=beamfall-relayd` under `[Service]` in a service override. Set the namespace's
+  retention in `/etc/systemd/journald@beamfall-relayd.conf.d/retention.conf`:
 
   ```ini
   [Journal]
   MaxRetentionSec=1day
   ```
 
-  (or scope it to the whole journal via `/etc/systemd/journald.conf.d/beamfall-relay-retention.conf`
-  if this host runs no other service needing longer retention), then
-  `sudo systemctl restart systemd-journald`.
+  Reload systemd and restart `beamfall-relayd` to apply the service override. If the named journal
+  was already running, restart `systemd-journald@beamfall-relayd.service` to apply its settings.
+  To apply the limit to the default journal instead, use
+  `/etc/systemd/journald.conf.d/beamfall-relay-retention.conf` and restart `systemd-journald`.
 
 ## Ports
 
