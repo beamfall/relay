@@ -273,7 +273,10 @@ func Start(ctx context.Context, cfg Config) (*Client, error) {
 	}
 	go func() {
 		c.wg.Wait()
+		c.mu.Lock()
 		close(c.done)
+		c.broadcastLocked()
+		c.mu.Unlock()
 	}()
 	return c, nil
 }
@@ -286,36 +289,36 @@ func (c *Client) Transport() string {
 	return c.transport
 }
 
-// WaitReady blocks until the client has a live carrier session or ctx is done.
-// It returns nil once a session is established, or ctx.Err() if cancelled first.
-// Across reconnects it reflects the current state: if the session is live it
-// returns immediately.
+// WaitReady waits for a live carrier session, cancellation of ctx, or permanent
+// client shutdown. Across reconnects it reflects the current session state.
 func (c *Client) WaitReady(ctx context.Context) error {
 	// Wake the cond waiter when ctx is cancelled so we don't block forever.
-	stop := make(chan struct{})
-	defer close(stop)
-	go func() {
-		select {
-		case <-ctx.Done():
-			c.mu.Lock()
-			c.broadcastLocked()
-			c.mu.Unlock()
-		case <-stop:
-		}
-	}()
+	stop := context.AfterFunc(ctx, func() {
+		c.mu.Lock()
+		c.broadcastLocked()
+		c.mu.Unlock()
+	})
+	defer stop()
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for c.session == nil {
+	for {
+		if c.session != nil && !c.session.IsClosed() && !c.isClosed() {
+			return nil
+		}
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		if c.isClosed() {
-			return errors.New("tunnel client closed")
+			return errTunnelClientClosed
+		}
+		select {
+		case <-c.done:
+			return errTunnelClientClosed
+		default:
 		}
 		c.cond.Wait()
 	}
-	return nil
 }
 
 // Close permanently stops the client: it ends the reconnect loop and tears down
@@ -553,32 +556,28 @@ func (c *Client) serveOnce(ctx context.Context) (wentLive bool, err error) {
 }
 
 func (c *Client) serveOnceReady(ctx context.Context, ready func()) (wentLive bool, err error) {
-	token := c.cfg.Token
-	if c.cfg.TokenProvider != nil {
-		token, err = c.cfg.TokenProvider(ctx)
-		if err != nil {
-			return false, fmt.Errorf("load tunnel token: %w", err)
-		}
-	}
-
 	attempt, attemptCtx, err := c.beginCarrierAttempt(ctx, false)
 	if err != nil {
 		return false, err
 	}
 	defer c.abortCarrierAttempt(attempt, false)
 
+	token := c.cfg.Token
+	if c.cfg.TokenProvider != nil {
+		token, err = c.cfg.TokenProvider(attemptCtx)
+		if err != nil {
+			return false, fmt.Errorf("load tunnel token: %w", err)
+		}
+	}
 	conn, session, transport, err := c.establishCarrier(attemptCtx, attempt, token, tokenRefreshFunc(c.cfg.TokenProvider), passthroughHello(), false)
 	if err != nil {
 		return false, err
 	}
-	if err := c.activateCarrier(attemptCtx, attempt, conn, session, false); err != nil {
+	if err := c.activateCarrier(attemptCtx, attempt, conn, session, transport, false); err != nil {
 		_ = session.Close()
 		_ = conn.Close()
 		return false, err
 	}
-	c.mu.Lock()
-	c.transport = transport
-	c.mu.Unlock()
 	c.logger.Info("tunnel connected", "relay", c.cfg.RelayAddr, "transport", transport, "backend", c.cfg.BackendAddr, "hosts", c.cfg.Hostnames)
 	if ready != nil {
 		ready()
@@ -614,16 +613,22 @@ func (c *Client) serveOnceReady(ctx context.Context, ready func()) (wentLive boo
 }
 
 func (c *Client) serveCacheOnce(ctx context.Context) (wentLive bool, err error) {
+	attempt, attemptCtx, err := c.beginCarrierAttempt(ctx, true)
+	if err != nil {
+		return false, err
+	}
+	defer c.abortCarrierAttempt(attempt, true)
+
 	token := c.cfg.CacheToken
 	if c.cfg.CacheTokenProvider != nil {
-		token, err = c.cfg.CacheTokenProvider(ctx)
+		token, err = c.cfg.CacheTokenProvider(attemptCtx)
 		if err != nil {
 			return false, fmt.Errorf("load cache carrier token: %w", err)
 		}
 	}
 	key := c.cfg.CacheVerificationKey
 	if c.cfg.CacheVerificationKeyProvider != nil {
-		key, err = c.cfg.CacheVerificationKeyProvider(ctx)
+		key, err = c.cfg.CacheVerificationKeyProvider(attemptCtx)
 		if err != nil {
 			return false, fmt.Errorf("load cache verification key: %w", err)
 		}
@@ -632,17 +637,11 @@ func (c *Client) serveCacheOnce(ctx context.Context) (wentLive bool, err error) 
 		return false, err
 	}
 
-	attempt, attemptCtx, err := c.beginCarrierAttempt(ctx, true)
-	if err != nil {
-		return false, err
-	}
-	defer c.abortCarrierAttempt(attempt, true)
-
 	conn, session, _, err := c.establishCarrier(attemptCtx, attempt, token, tokenRefreshFunc(c.cfg.CacheTokenProvider), c.cacheHello(key), true)
 	if err != nil {
 		return false, err
 	}
-	if err := c.activateCarrier(attemptCtx, attempt, conn, session, true); err != nil {
+	if err := c.activateCarrier(attemptCtx, attempt, conn, session, "", true); err != nil {
 		_ = session.Close()
 		_ = conn.Close()
 		return false, err

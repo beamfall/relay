@@ -136,7 +136,7 @@ func (c *Client) ownCarrierConn(ctx context.Context, attempt *carrierAttempt, co
 	return nil
 }
 
-func (c *Client) activateCarrier(ctx context.Context, attempt *carrierAttempt, conn io.Closer, session protocol.Session, cacheCarrier bool) error {
+func (c *Client) activateCarrier(ctx context.Context, attempt *carrierAttempt, conn io.Closer, session protocol.Session, transport string, cacheCarrier bool) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -158,6 +158,7 @@ func (c *Client) activateCarrier(ctx context.Context, attempt *carrierAttempt, c
 	*sessionSlot = session
 	attempt.cancel()
 	if !cacheCarrier {
+		c.transport = transport
 		c.broadcastLocked()
 	}
 	return nil

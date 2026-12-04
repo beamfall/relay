@@ -18,6 +18,72 @@ import (
 	"github.com/beamfall/relay/internal/protocol"
 )
 
+func TestClientCloseCancelsCarrierProviders(t *testing.T) {
+	for _, name := range []string{"token", "cache token", "cache key"} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			entered := make(chan struct{})
+			blocked := func(ctx context.Context) ([]byte, error) {
+				close(entered)
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			cfg := Config{RelayAddr: "unused", BackendAddr: "unused"}
+			switch name {
+			case "token":
+				cfg.TokenProvider = blocked
+			case "cache token", "cache key":
+				cfg.TokenProvider = func(context.Context) ([]byte, error) {
+					return nil, errors.New("passthrough disabled by test")
+				}
+				cfg.CacheCarrier = true
+				if name == "cache token" {
+					cfg.CacheTokenProvider = blocked
+				} else {
+					cfg.CacheVerificationKeyProvider = blocked
+				}
+			}
+			client, err := Start(ctx, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			waitSignal(t, entered, "carrier provider did not start")
+			client.Close()
+			waitClient(t, client, "client did not cancel the carrier provider on Close")
+		})
+	}
+}
+
+func TestClientWaitReadyWakesWhenClientLifetimeEnds(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	entered := make(chan struct{})
+	client, err := Start(ctx, Config{
+		RelayAddr:   "unused",
+		BackendAddr: "unused",
+		TokenProvider: func(ctx context.Context) ([]byte, error) {
+			close(entered)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	waitSignal(t, entered, "carrier provider did not start")
+	waitCtx, cancelWait := context.WithTimeout(t.Context(), time.Second)
+	defer cancelWait()
+	readyErr := make(chan error, 1)
+	go func() { readyErr <- client.WaitReady(waitCtx) }()
+	cancel()
+	if err := <-readyErr; !errors.Is(err, errTunnelClientClosed) {
+		t.Fatalf("WaitReady returned %v, want %v", err, errTunnelClientClosed)
+	}
+}
+
 func TestClientDeliversFullUploadAfterBackendHalfClose(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
