@@ -311,12 +311,8 @@ func runStream(ctx context.Context, addr, host string, roots *x509.CertPool, byt
 	for i := range payload {
 		payload[i] = byte(i)
 	}
-	sleepFor := time.Duration(0)
-	if bytesPerSecond > 0 {
-		sleepFor = time.Duration(float64(len(payload)) / bytesPerSecond * float64(time.Second))
-	}
-
 	var written int64
+	pacingStart := time.Now()
 	for ctx.Err() == nil {
 		writeDeadline := time.Now().Add(5 * time.Second)
 		if deadline, ok := ctx.Deadline(); ok && deadline.Before(writeDeadline) {
@@ -330,8 +326,17 @@ func runStream(ctx context.Context, addr, host string, roots *x509.CertPool, byt
 		if err != nil {
 			return latency, written, err
 		}
-		if sleepFor > 0 {
-			timer := time.NewTimer(sleepFor)
+		if bytesPerSecond > 0 {
+			// Pace against the cumulative byte deadline. Sleeping once per chunk
+			// accumulates scheduler and write overhead, so high-rate runs can
+			// substantially under-drive the requested load and falsely pass a
+			// throughput gate. A cumulative deadline catches up after late wakes
+			// without ever sending ahead of the requested average rate.
+			wait := time.Until(pacingDeadline(pacingStart, written, bytesPerSecond))
+			if wait <= 0 {
+				continue
+			}
+			timer := time.NewTimer(wait)
 			select {
 			case <-ctx.Done():
 				timer.Stop()
@@ -340,6 +345,14 @@ func runStream(ctx context.Context, addr, host string, roots *x509.CertPool, byt
 		}
 	}
 	return latency, written, nil
+}
+
+func pacingDeadline(start time.Time, written int64, bytesPerSecond float64) time.Time {
+	if bytesPerSecond <= 0 || written <= 0 {
+		return start
+	}
+	elapsed := time.Duration(float64(written) / bytesPerSecond * float64(time.Second))
+	return start.Add(elapsed)
 }
 
 func startHome(host string) (net.Listener, *x509.CertPool, error) {
