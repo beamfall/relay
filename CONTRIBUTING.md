@@ -7,7 +7,8 @@ terms.
 Before opening a pull request:
 
 1. Follow the process in [CLA.md](CLA.md) to provide a signed CLA.
-2. Read the [Code of Conduct](CODE_OF_CONDUCT.md).
+2. Read the shared Beamfall
+   [Code of Conduct](https://github.com/beamfall/core/blob/main/CODE_OF_CONDUCT.md).
 3. Run the focused tests for the changed area.
 4. Run `make gate` before submission.
 
