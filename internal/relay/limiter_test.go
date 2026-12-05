@@ -309,15 +309,35 @@ func TestCopyWithLimitDoesNotWriteAfterRateWaitCancellation(t *testing.T) {
 	limiter.last = time.Now()
 	limiter.mu.Unlock()
 	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
 	var dst bytes.Buffer
+	var reserved, recorded int
+	done := make(chan struct{})
+	var n int64
+	var err error
+	go func() {
+		n, err = copyWithLimit(ctx, &dst, bytes.NewReader([]byte("not-after-cancel")), limiter,
+			func(int64) bool { reserved++; return true },
+			func(int64, int64) { recorded++ })
+		close(done)
+	}()
+	// The empty limiter makes Wait block for seconds. Cancel while it is parked,
+	// rather than presenting an already-cancelled context.
+	time.Sleep(20 * time.Millisecond)
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("copy did not return promptly after cancelling a blocked rate wait")
+	}
 
-	n, err := copyWithLimit(ctx, &dst, bytes.NewReader([]byte("not-after-cancel")), limiter, nil, nil)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("copy error = %v, want context.Canceled", err)
 	}
 	if n != 0 || dst.Len() != 0 {
 		t.Fatalf("copied %d bytes (dst %d) after cancellation, want 0", n, dst.Len())
+	}
+	if reserved != 0 || recorded != 0 {
+		t.Fatalf("callbacks after cancellation: reserve=%d record=%d, want both 0", reserved, recorded)
 	}
 }
 
