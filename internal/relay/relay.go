@@ -1956,6 +1956,12 @@ func copyWithLimit(ctx context.Context, dst io.Writer, src io.Reader, limiter *b
 		nr, er := src.Read(buf)
 		if nr > 0 {
 			limiter.Wait(ctx, nr)
+			// Wait returns promptly when shutdown cancels the splice. Do not
+			// forward the chunk it was waiting to admit after authority has
+			// ended; that would also reserve and account bytes after teardown.
+			if err := ctx.Err(); err != nil {
+				return written, err
+			}
 			if reserve != nil && !reserve(int64(nr)) {
 				return written, errFairUseBound
 			}

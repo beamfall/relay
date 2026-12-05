@@ -7,11 +7,13 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log"
 	"log/slog"
+	"math"
 	"math/big"
 	"net"
 	"runtime"
@@ -80,6 +82,10 @@ func main() {
 	}
 	if *mbps <= 0 {
 		log.Fatal("mbps must be positive")
+	}
+	perStreamBps, err := throughputBytesPerSecond(*mbps, *streams)
+	if err != nil {
+		log.Fatalf("invalid throughput: %v", err)
 	}
 	if *transport != tunnel.TransportTCP && *transport != tunnel.TransportQUIC {
 		log.Fatalf("transport must be %q or %q, got %q", tunnel.TransportTCP, tunnel.TransportQUIC, *transport)
@@ -162,8 +168,6 @@ func main() {
 	var streamsOpened atomic.Int64
 	latencies := make([]time.Duration, *streams)
 	perStreamBytes := make([]int64, *streams)
-	perStreamBps := (*mbps * 1000 * 1000 / 8) / float64(*streams)
-
 	start := time.Now()
 	deadline := start.Add(*duration)
 	runCtx, cancelRun := context.WithDeadline(ctx, deadline)
@@ -311,13 +315,28 @@ func runStream(ctx context.Context, addr, host string, roots *x509.CertPool, byt
 	for i := range payload {
 		payload[i] = byte(i)
 	}
-	sleepFor := time.Duration(0)
-	if bytesPerSecond > 0 {
-		sleepFor = time.Duration(float64(len(payload)) / bytesPerSecond * float64(time.Second))
-	}
-
 	var written int64
+	pacingStart := time.Now()
 	for ctx.Err() == nil {
+		if bytesPerSecond > 0 {
+			// Keep cumulative pacing so ordinary write/scheduler overhead does not
+			// permanently under-drive the requested load. A late wake may catch up,
+			// but rebase when it falls more than one chunk behind: this caps an
+			// artificial CBR catch-up burst at one 32 KiB write.
+			deadline, rebasedStart, err := pacingPlan(pacingStart, written, bytesPerSecond, int64(len(payload)), time.Now())
+			if err != nil {
+				return latency, written, err
+			}
+			pacingStart = rebasedStart
+			if wait := time.Until(deadline); wait > 0 {
+				timer := time.NewTimer(wait)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+				case <-timer.C:
+				}
+			}
+		}
 		writeDeadline := time.Now().Add(5 * time.Second)
 		if deadline, ok := ctx.Deadline(); ok && deadline.Before(writeDeadline) {
 			writeDeadline = deadline
@@ -330,16 +349,77 @@ func runStream(ctx context.Context, addr, host string, roots *x509.CertPool, byt
 		if err != nil {
 			return latency, written, err
 		}
-		if sleepFor > 0 {
-			timer := time.NewTimer(sleepFor)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-			case <-timer.C:
-			}
-		}
 	}
 	return latency, written, nil
+}
+
+func throughputBytesPerSecond(mbps float64, streams int) (float64, error) {
+	if streams < 1 {
+		return 0, errors.New("streams must be at least 1")
+	}
+	if math.IsNaN(mbps) || math.IsInf(mbps, 0) || mbps <= 0 {
+		return 0, fmt.Errorf("mbps must be finite and positive, got %v", mbps)
+	}
+	bytesPerSecond := mbps * 1_000_000 / 8 / float64(streams)
+	if math.IsNaN(bytesPerSecond) || math.IsInf(bytesPerSecond, 0) || bytesPerSecond <= 0 {
+		return 0, fmt.Errorf("per-stream byte rate is not finite and positive: %v", bytesPerSecond)
+	}
+	if _, err := pacingDuration(32*1024, bytesPerSecond); err != nil {
+		return 0, fmt.Errorf("per-stream byte rate %g cannot pace a 32 KiB chunk: %w", bytesPerSecond, err)
+	}
+	return bytesPerSecond, nil
+}
+
+func pacingDuration(bytes int64, bytesPerSecond float64) (time.Duration, error) {
+	if bytes <= 0 {
+		return 0, nil
+	}
+	if math.IsNaN(bytesPerSecond) || math.IsInf(bytesPerSecond, 0) || bytesPerSecond <= 0 {
+		return 0, fmt.Errorf("byte rate must be finite and positive, got %v", bytesPerSecond)
+	}
+	nanos := float64(bytes) / bytesPerSecond * float64(time.Second)
+	// float64(math.MaxInt64) rounds up to 2^63, which time.Duration cannot
+	// represent, so equality at this precision is overflow too.
+	if math.IsNaN(nanos) || math.IsInf(nanos, 0) || nanos >= float64(math.MaxInt64) {
+		return 0, errors.New("pacing duration overflows time.Duration")
+	}
+	if nanos < 1 {
+		return 0, errors.New("pacing duration is below one nanosecond")
+	}
+	return time.Duration(nanos), nil
+}
+
+func pacingDeadline(start time.Time, written int64, bytesPerSecond float64) (time.Time, error) {
+	if bytesPerSecond <= 0 || written <= 0 {
+		return start, nil
+	}
+	elapsed, err := pacingDuration(written, bytesPerSecond)
+	if err != nil {
+		return time.Time{}, err
+	}
+	return start.Add(elapsed), nil
+}
+
+func pacingPlan(start time.Time, written int64, bytesPerSecond float64, burstBytes int64, now time.Time) (time.Time, time.Time, error) {
+	deadline, err := pacingDeadline(start, written, bytesPerSecond)
+	if err != nil {
+		return time.Time{}, start, err
+	}
+	burst, err := pacingDuration(burstBytes, bytesPerSecond)
+	if err != nil {
+		return time.Time{}, start, err
+	}
+	if now.Sub(deadline) <= burst {
+		return deadline, start, nil
+	}
+	elapsed, err := pacingDuration(written, bytesPerSecond)
+	if err != nil {
+		return time.Time{}, start, err
+	}
+	// Make bytes already sent due now. The next chunk is then due one chunk
+	// later, preventing an arbitrarily long delayed run from dumping a burst.
+	start = now.Add(-elapsed)
+	return now, start, nil
 }
 
 func startHome(host string) (net.Listener, *x509.CertPool, error) {
