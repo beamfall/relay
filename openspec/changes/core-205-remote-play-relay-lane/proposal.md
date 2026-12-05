@@ -1,4 +1,4 @@
-# Bound the relay lane for interactive remote play
+# Gate an interactive relay fallback for remote play
 
 Ticket: CORE-205 (`queue:core:main`).
 
@@ -9,29 +9,27 @@ ceiling. Emulator remote play needs a tighter, separately measured lane, while p
 byte-blind design and its existing abuse controls. The current public listener is TLS/TCP and the
 QUIC carrier exposes ordered streams, not an end-to-end datagram path.
 
-Calling the existing carrier “near zero latency” would therefore be inaccurate. The design needs an
-explicit control/media split, measurable QUIC budgets, and an honest degraded result when the TCP
-fallback cannot meet them.
+Calling the existing carrier “near zero latency,” TURN, or a WebRTC relay would therefore be
+inaccurate. The first proof uses direct WebRTC/ICE. A relay fallback needs a cross-repository decision
+on TURN-style allocation, authentication, routing, and privacy before implementation.
 
 ## What changes
 
-- Remote-play clients and Core use separate end-to-end encrypted public connections for controller
-  traffic and media. Relay maps them to independent carrier streams without learning their role.
-- The QUIC relay path gets a remote-play control benchmark with 90 ms p95 and 150 ms p99 ceilings on
-  the reference WAN/relay profile. These are relay round-trip acceptance ceilings, not an
-  input-to-photon promise.
-- TLS/TCP remains a connectivity fallback but cannot be advertised as responsive remote play unless
-  the live probe meets the same budget.
-- Every connection remains subject to the existing public, source, carrier, identity, memory, rate,
-  and fair-use limits. Interactive traffic receives no admission bypass.
-- Core/client/home retain session authorization and controller replay, freshness, release-all, and
-  disconnect safety. Relay remains unable to parse or forge controller events.
+- Record direct WebRTC/ICE as the first proof and explicitly refuse to advertise today's passthrough
+  Relay as an interactive media relay.
+- Define the security, privacy, allocation, isolation, and measurable latency gates that any future
+  TURN-style or equivalent relay fallback must meet.
+- Keep the existing QUIC stream harness as feasibility evidence only. Its 90 ms p95 and 150 ms p99
+  controller targets are not proof that reliable carrier streams satisfy WebRTC media semantics.
+- Require an honest unavailable/degraded result whenever a selected fallback misses its live probe.
+- Preserve the existing admission, rate, fair-use, byte-blindness, and aggregate-observability
+  boundaries in any future allocation design.
 
 ## Not in this change
 
 - No ROM acquisition, firmware distribution, emulator runtime, codec, or client UI.
-- No QUIC datagram API. It would not provide end-to-end datagrams while public ingress remains
-  TLS/TCP and would invite Relay to terminate application semantics.
-- No new carrier surface or dedicated remote-play hostname. Either would expose a traffic class to
-  Relay and requires a cross-repository privacy/issuer ADR before implementation.
+- No claim that reliable QUIC carrier streams are the selected media path. They do not supply public
+  UDP allocation, ICE, TURN permissions, consent freshness, or end-to-end datagrams.
+- No new public allocation protocol, carrier surface, or dedicated remote-play hostname. Those
+  choices require the cross-repository ADR and threat-model review recorded here.
 - No claim that every network can provide responsive play.

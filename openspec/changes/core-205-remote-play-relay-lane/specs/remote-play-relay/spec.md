@@ -1,65 +1,81 @@
 ## ADDED Requirements
 
-### Requirement: Remote-play control and media use isolated byte-blind streams
+### Requirement: Direct WebRTC is the first remote-play transport proof
 
-Controller traffic and media SHALL use separate end-to-end encrypted public connections. Relay
-SHALL map each connection to an independent carrier stream without decrypting, classifying, or
-prioritizing its payload. The QUIC carrier SHALL isolate loss recovery between those streams.
+The first native proof SHALL use WebRTC/ICE and prefer a direct client-to-home route. Beamfall SHALL
+NOT advertise the existing passthrough Relay as TURN or as a responsive interactive media relay.
+Reliable QUIC carrier-stream measurements MAY be feasibility evidence only.
 
-#### Scenario: Media saturates its stream
+#### Scenario: Direct route succeeds
 
-- **WHEN** bidirectional media saturates one public connection and controller traffic uses another
-- **THEN** Relay forwards them on independent carrier streams and does not inspect either payload
+- **WHEN** ICE establishes an authorized direct route that meets the live latency probe
+- **THEN** the session uses that route without sending media through Beamfall Relay
 
-#### Scenario: Media stream is reset
+#### Scenario: Direct route fails
 
-- **WHEN** the media carrier stream is reset while the controller stream remains healthy
-- **THEN** the controller stream continues without waiting for media recovery
+- **WHEN** ICE cannot establish an acceptable direct route and no approved relay candidate exists
+- **THEN** the host reports relay play unavailable instead of treating passthrough as TURN
 
-### Requirement: The QUIC relay lane meets a remote-play controller budget
+### Requirement: An interactive relay fallback requires an approved allocation contract
 
-On the CORE-205 reference WAN/relay profile, controller echo RTT SHALL be at most 90 ms p95 and
-150 ms p99 over QUIC while media saturates a separate stream in both directions. The gate SHALL
-measure at least 5,000 post-warmup messages with 1% packet loss and report p50, p95, p99, and max.
+Before implementation, an ADR SHALL select the allocation protocol and define UDP/TCP/TLS exposure,
+credentials, server/session scope, replay and revocation, permission lifetime, consent freshness,
+amplification defenses, quotas, routing, failover, and retention. Carrier credentials SHALL NOT be
+valid allocation credentials.
 
-#### Scenario: Saturated QUIC carrier with loss
+#### Scenario: Client requests an allocation with a carrier token
 
-- **WHEN** controller echoes and saturating media share a QUIC carrier on the 1% loss profile
-- **THEN** controller RTT meets both ceilings and every acknowledged button edge is returned
+- **WHEN** a client presents a home-server carrier credential to an interactive allocation endpoint
+- **THEN** the endpoint rejects it without creating allocation, permission, or routing state
+
+#### Scenario: Allocation loses consent
+
+- **WHEN** consent freshness expires or the scoped session authority revokes the allocation
+- **THEN** forwarding stops and bounded allocation state is removed
+
+### Requirement: A candidate relay path meets the remote-play controller budget
+
+On the CORE-205 reference WAN/relay profile, controller echo RTT SHALL be at most 90 ms p95 and 150
+ms p99 while media saturates the candidate path. The gate SHALL measure at least 5,000 post-warmup
+messages with 1% packet loss and report p50, p95, p99, max, route type, and transport.
+
+#### Scenario: Saturated candidate path with loss
+
+- **WHEN** controller echoes and saturating media share the candidate on the 1% loss profile
+- **THEN** controller RTT meets both ceilings and every acknowledged controller edge is returned
 
 #### Scenario: Higher impairment
 
 - **WHEN** loss, reorder, duplication, or queue growth exceeds the release profile
 - **THEN** the harness reports the miss instead of increasing buffers or claiming responsive play
 
-### Requirement: TLS/TCP fallback is an explicit degraded capability
+### Requirement: Every relay fallback is an explicit measured capability
 
-The tunnel client SHALL report the selected carrier transport accurately. A higher layer SHALL NOT
-advertise responsive relay play over TLS/TCP unless a live probe meets the remote-play budget. Relay
-SHALL NOT hide a miss by increasing queues or delaying controller delivery.
+Core SHALL report the selected direct or relay route and transport accurately. It SHALL NOT
+advertise responsive relay play unless a live probe meets the remote-play budget. A fallback SHALL
+NOT hide a miss by increasing queues or delaying controller delivery.
 
-#### Scenario: UDP is blocked and TCP misses the budget
+#### Scenario: Selected fallback misses the budget
 
-- **WHEN** the carrier falls back to TLS/TCP and its live controller probe exceeds a ceiling
-- **THEN** the transport and miss remain observable to Core so launch is blocked or play is paused
+- **WHEN** the live controller probe exceeds a ceiling before or during play
+- **THEN** the route and miss remain visible so launch is blocked or play is paused
 
 ### Requirement: Remote play receives no admission or accounting bypass
 
-Every controller and media connection SHALL consume the existing global, per-source, per-carrier,
-carrier-identity, stream-memory, rate, and fair-use limits. Opening additional controller
-connections SHALL NOT reserve capacity or evade those limits.
+Every interactive allocation SHALL consume bounded global, per-source, per-server, packet-rate,
+bandwidth, memory, and lifetime capacity. A co-located passthrough experiment SHALL also consume its
+existing carrier, stream-memory, rate, and fair-use limits. Interactive traffic receives no bypass.
 
 #### Scenario: One source opens controller connections to capacity
 
-- **WHEN** a source reaches an applicable public or per-carrier stream limit
-- **THEN** Relay refuses additional connections exactly as it does for ordinary passthrough traffic
+- **WHEN** a source reaches an allocation, connection, packet-rate, or bandwidth limit
+- **THEN** the service refuses additional work without disturbing unrelated authorized allocations
 
 ### Requirement: Session and input authority stays end to end
 
-Carrier authentication SHALL authorize only the home-server carrier. Relay SHALL NOT interpret a
-carrier credential as user, emulator, game, controller, or session authorization. Controller
-freshness, replay rejection, state snapshots, and release-all safety SHALL stay inside the encrypted
-Core/client/home protocol.
+Relay or allocation authentication SHALL NOT replace user, server, profile, emulator, controller, or
+session authorization. Controller freshness, replay rejection, state snapshots, and release-all
+safety SHALL remain end-to-end Core/client/home protocol obligations.
 
 #### Scenario: A remote-play session grant expires
 

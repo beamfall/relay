@@ -13,57 +13,72 @@ TLS/TCP fallback measured roughly 330–366 ms p99 under that loss because all y
 loss recovery. The current 250 ms contract is a playback-control regression ceiling, not remote-play
 evidence.
 
-## Connection model
+## First proof: direct WebRTC
 
-The controller and media planes use separate end-to-end TLS connections to the same authorized home
-server route. Each public connection maps to a distinct QUIC carrier stream. Media congestion and a
-lost QUIC stream packet therefore do not head-of-line block the controller stream at the carrier.
-Relay neither marks nor prioritizes either stream; doing so would require inspecting application
-traffic or adding linkable routing metadata.
+The native first proof uses WebRTC with ICE and prefers a direct peer-to-home path. Media uses SRTP;
+controller edges and snapshots use an authenticated data channel with the CORE-205 sequencing,
+freshness, and release-all rules. This establishes the emulator/session contract without pretending
+the existing Relay implements TURN.
+
+Direct connectivity will fail for some NAT, firewall, and enterprise networks. Supporting those
+networks may require TURN-style UDP allocations with TCP/TLS fallback, or another end-to-end
+encrypted interactive allocation protocol. The ADR must compare standards compatibility, native and
+browser support, allocation abuse, metadata exposure, congestion behavior, operations, and license
+cost before a path is selected.
+
+## Why current carrier streams are not the decision
+
+Two separate TLS connections through today's passthrough Relay would map to distinct QUIC carrier
+streams and provide useful loss-recovery isolation on the home-facing hop. That can be benchmarked as
+an experiment, but the public hop remains TCP and the design provides none of WebRTC's UDP allocation,
+ICE, TURN permission/channel binding, consent freshness, or media datagram semantics. Reliable QUIC
+streams are therefore feasibility evidence, not the chosen interactive media path.
 
 Button-edge reliability, latest-wins analog/motion coalescing, sequence numbers, timestamps, replay
 windows, periodic full snapshots, and release-all watchdogs are end-to-end Core/client/home protocol
-obligations. They remain inside the encrypted stream. Relay forwards close/reset promptly but is not
-the controller state authority.
+obligations. They remain end to end. Any relay forwards packets or opaque ciphertext but is not the
+controller state authority.
 
 ## Acceptance budget
 
-The relay-specific benchmark uses the CORE-205 WAN/relay profile: 50 ms base RTT, 20 Mbit/s in each
-direction, 25 ms queue, and 1% packet loss. It measures the controller echo stream while bidirectional
-media saturates a separate public connection/carrier stream. After warmup it records at least 5,000
-messages and reports p50, p95, p99, max, loss, and carrier transport.
+Every candidate fallback uses the CORE-205 WAN/relay profile: 50 ms base RTT, 20 Mbit/s in each
+direction, 25 ms queue, and 1% packet loss. The benchmark measures controller echo while
+bidirectional media saturates the candidate path. After warmup it records at least 5,000 messages and
+reports p50, p95, p99, max, loss, route type, and transport.
 
-For QUIC, controller RTT is at most 90 ms p95 and 150 ms p99. This is one component of the broader
-150/220 ms p95/p99 input-to-photon relay tier; it is not itself an end-user promise. At 3% and 5%
-loss the harness records degradation and verifies bounded completion, but the 1% ceilings are the
-release gate.
+The candidate relay controller RTT is at most 90 ms p95 and 150 ms p99. This is one component of the
+broader 150/220 ms p95/p99 input-to-photon relay tier; it is not itself an end-user promise. At 3%
+and 5% loss the harness records degradation and verifies bounded completion, but the 1% ceilings are
+the release gate. Direct WebRTC and every fallback are reported separately.
 
-The tunnel client already reports whether the carrier is QUIC or TLS/TCP. A higher layer probes the
-session before launch and during play. TCP is an explicit degraded capability: if it exceeds the
-budget, launch is blocked or the session pauses with an honest diagnostic. Increasing application or
-network buffering to conceal the miss is forbidden.
+Core probes the selected route before launch and during play. A TCP/TLS fallback is an explicit
+degraded capability: if it exceeds the budget, launch is blocked or the session pauses with an honest
+diagnostic. Increasing application or network buffering to conceal the miss is forbidden.
 
 ## Resource and abuse boundaries
 
-Controller and media connections consume ordinary public, per-source, per-carrier, carrier-identity,
-stream-memory, rate, and fair-use capacity. No interactive flag skips these controls. Multiple
-controllers multiplex inside the authorized controller connection unless Core explicitly opens and
-accounts for additional connections.
+Any future interactive allocation consumes bounded global, per-source, per-server, per-account,
+bandwidth, packet-rate, memory, and lifetime capacity. No interactive flag skips these controls.
+Existing passthrough experiments also consume their ordinary public, per-source, per-carrier,
+carrier-identity, stream-memory, rate, and fair-use limits.
 
-Carrier tokens authorize a home-server carrier only. They never authorize a person, controller,
-emulator, game, or remote-play session. Short-lived session grants and input authorization remain
-end-to-end and are not sent to Relay outside encrypted payloads. Aggregate metrics may add a bounded
-pass/fail counter for the benchmark or transport, but never a per-session, account, hostname,
-controller, game, or media label.
+Carrier tokens authorize a home-server carrier only and SHALL NOT authorize an interactive
+allocation. A future allocation uses a short-lived, audience-bound, single-purpose credential with
+replay protection, revocation, consent freshness, and server/profile/session scope while avoiding a
+durable account join at Relay. The ADR must assign mint, verify, and revocation authority explicitly.
 
-## Deferred transport evolution
+Controller input authorization remains end to end. Aggregate metrics may add a bounded pass/fail
+counter for route type or transport, but never a per-session, account, hostname, controller, game, or
+media label.
 
-End-to-end QUIC/WebTransport could later carry unreliable latest-state datagrams while reliable
-button edges use ordered streams. That requires client-to-home transport, NAT/relay routing, browser
-and native capability negotiation, congestion interaction, and privacy review across Core, Cloud,
-Relay, and clients. Adding QUIC datagrams only between Relay and the home would not be end-to-end and
-is deliberately excluded.
+## ADR decision required before implementation
 
-A dedicated interactive carrier or hostname could isolate congestion from all ordinary traffic, but
-it also reveals the traffic class and changes issuer/token/routing semantics. A cross-repository ADR
-must compare that cost with the byte-blind same-route design before such a surface is added.
+The ADR decides between standards-based TURN, a dedicated WebRTC-compatible service, or another
+end-to-end interactive allocation. It specifies public UDP/TCP/TLS exposure, authentication,
+allocation and permission lifetimes, consent freshness, amplification defenses, quotas, regional
+routing, failover, privacy retention, and client capability negotiation.
+
+It also decides whether the existing Relay process may host that service. Co-location cannot silently
+broaden the current Relay's byte-blind threat model or make carrier credentials valid allocation
+credentials. Adding QUIC datagrams only between Relay and the home is not end to end and remains
+excluded.
