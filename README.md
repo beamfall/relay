@@ -55,6 +55,7 @@ metadata, and traffic volume. Read the complete [threat model](docs/relay-threat
 | Understand ports, scaling, and failover | [Scaling and failover](docs/relay-scaling-and-failover.md) |
 | Run behind CGNAT | [CGNAT bootstrap](docs/relay-cgnat-bootstrap.md) |
 | Review the security model | [Threat model](docs/relay-threat-model.md) |
+| Report a security vulnerability | [Security policy](SECURITY.md) |
 | Inspect implemented behavior and tests | [Feature inventory](docs/FEATURES.md) |
 | Contribute code | [Contributing guide](CONTRIBUTING.md) and [agent conventions](AGENTS.md) |
 
