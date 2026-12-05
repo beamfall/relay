@@ -299,6 +299,28 @@ func TestCtxSleepHonorsCancellation(t *testing.T) {
 	}
 }
 
+// A cancelled rate-limit wait must not forward the chunk it was waiting to
+// admit. Wait deliberately has no error return, so copyWithLimit owns this
+// post-wait authority check.
+func TestCopyWithLimitDoesNotWriteAfterRateWaitCancellation(t *testing.T) {
+	limiter := newByteLimiter(1, 1)
+	limiter.mu.Lock()
+	limiter.tokens = 0
+	limiter.last = time.Now()
+	limiter.mu.Unlock()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var dst bytes.Buffer
+
+	n, err := copyWithLimit(ctx, &dst, bytes.NewReader([]byte("not-after-cancel")), limiter, nil, nil)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("copy error = %v, want context.Canceled", err)
+	}
+	if n != 0 || dst.Len() != 0 {
+		t.Fatalf("copied %d bytes (dst %d) after cancellation, want 0", n, dst.Len())
+	}
+}
+
 // CORE-1407: a refused fair-use reservation stops the copy before the chunk
 // reaches the destination, and every admitted chunk is settled with the bytes
 // actually written.
