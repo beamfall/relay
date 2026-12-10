@@ -664,6 +664,42 @@ func (r *promoRegistry) tag(name string) string {
 	return r.tags[name]
 }
 
+// The accessors below take the registry lock: the httptest handler goroutine reads and writes the
+// same fields while a script is still running, so the test goroutine must not touch them bare.
+func (r *promoRegistry) setTag(name, digest string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.tags[name] = digest
+}
+
+func (r *promoRegistry) setFault(corrupt, failPut bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.corrupt, r.failPut = corrupt, failPut
+}
+
+func (r *promoRegistry) putCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.puts
+}
+
+func (r *promoRegistry) mediaType(digest string) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.types[digest]
+}
+
+func (r *promoRegistry) tagsCopy() map[string]string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make(map[string]string, len(r.tags))
+	for k, v := range r.tags {
+		out[k] = v
+	}
+	return out
+}
+
 func (r *promoRegistry) serve(w http.ResponseWriter, req *http.Request) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -847,29 +883,29 @@ func TestPromotionAgainstDisposableRegistry(t *testing.T) {
 		if run.values["preexisting"] != "false" {
 			t.Fatalf("preexisting = %q, want false", run.values["preexisting"])
 		}
-		if r.types[digest] != promoIndexType {
-			t.Fatalf("promoted media type %q, want %q", r.types[digest], promoIndexType)
+		if got := r.mediaType(digest); got != promoIndexType {
+			t.Fatalf("promoted media type %q, want %q", got, promoIndexType)
 		}
 	})
 
 	t.Run("rerun of the same digest is a no-op", func(t *testing.T) {
 		r := newPromoRegistry(t)
 		digest := r.push(manifest)
-		r.tags[promoVersion] = digest
+		r.setTag(promoVersion, digest)
 		run := runPromoScript(t, tools, promote, promoEnv(r, digest))
-		if run.err != nil || run.values["preexisting"] != "true" || r.puts != 0 {
-			t.Fatalf("idempotent rerun: err=%v preexisting=%q puts=%d\n%s", run.err, run.values["preexisting"], r.puts, run.output)
+		if run.err != nil || run.values["preexisting"] != "true" || r.putCount() != 0 {
+			t.Fatalf("idempotent rerun: err=%v preexisting=%q puts=%d\n%s", run.err, run.values["preexisting"], r.putCount(), run.output)
 		}
 	})
 
 	t.Run("rerun cannot retarget a published release", func(t *testing.T) {
 		r := newPromoRegistry(t)
 		published := r.push(manifest)
-		r.tags[promoVersion] = published
+		r.setTag(promoVersion, published)
 		rebuilt := r.push(manifest + " ")
 		requirePromotionRefused(t, runPromoScript(t, tools, promote, promoEnv(r, rebuilt)))
-		if r.tag(promoVersion) != published || r.puts != 0 {
-			t.Fatalf("published tag moved: %q (puts %d)", r.tag(promoVersion), r.puts)
+		if r.tag(promoVersion) != published || r.putCount() != 0 {
+			t.Fatalf("published tag moved: %q (puts %d)", r.tag(promoVersion), r.putCount())
 		}
 	})
 
@@ -879,12 +915,12 @@ func TestPromotionAgainstDisposableRegistry(t *testing.T) {
 		},
 		"registry bytes do not match the digest": func(r *promoRegistry) map[string]string {
 			digest := r.push(manifest)
-			r.corrupt = true
+			r.setFault(true, false)
 			return promoEnv(r, digest)
 		},
 		"registry refuses the tag": func(r *promoRegistry) map[string]string {
 			digest := r.push(manifest)
-			r.failPut = true
+			r.setFault(false, true)
 			return promoEnv(r, digest)
 		},
 		"empty digest": func(r *promoRegistry) map[string]string {
@@ -911,8 +947,8 @@ func TestPromotionAgainstDisposableRegistry(t *testing.T) {
 			r := newPromoRegistry(t)
 			env := setup(r)
 			requirePromotionRefused(t, runPromoScript(t, tools, promote, env))
-			if len(r.tags) != 0 {
-				t.Fatalf("refused promotion left tags %v", r.tags)
+			if tags := r.tagsCopy(); len(tags) != 0 {
+				t.Fatalf("refused promotion left tags %v", tags)
 			}
 		})
 	}
