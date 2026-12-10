@@ -23,6 +23,16 @@ on:
     tags:
       - "v*"
 
+# Atomic promotion (CORE-0506). The image is pushed by digest only, with no tag. The `verify` job
+# then signs, checks attestations, cosign-verifies and smoke-runs that exact digest, and only after
+# all of that does the `promote` job point the public version tag at it, by copying the verified
+# manifest bytes. A failure anywhere before `promote` leaves no version tag, and `discard-staging`
+# deletes the untagged digest. `promote` never moves an existing version tag to another digest, so
+# a rerun cannot retarget a published release. One run per tag at a time.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   IMAGE: ghcr.io/beamfall/relay
 
@@ -205,8 +215,9 @@ jobs:
         with:
           context: .
           platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ env.IMAGE }}:${{ github.ref_name }}
+          # Untagged, run-scoped staging: the digest is the only name this push creates. The
+          # version tag is created later, by the promote job, after verification.
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
           provenance: mode=max
           sbom: true
 
@@ -214,16 +225,18 @@ jobs:
       # stored anywhere — the signature is bound to this repo's GitHub OIDC
       # identity via Fulcio + Rekor.
       - name: cosign sign image (keyless)
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
         run: |
-          digest="${{ steps.build.outputs.digest }}"
-          if [ -z "${digest}" ] || [ "${digest}" = "null" ]; then
-            echo "could not resolve pushed image digest from build metadata" >&2
+          set -euo pipefail
+          if [[ ! "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error title=release refused::could not resolve the pushed image digest from build metadata" >&2
             exit 1
           fi
-          cosign sign --yes "${IMAGE}@${digest}"
+          cosign sign --yes "${IMAGE}@${DIGEST}"
 
   # Post-publish verification: prove the published image is signed, pullable,
-  # and runnable BEFORE anything downstream trusts the tag.
+  # and runnable BEFORE the promote job creates the version tag.
   verify:
     needs: image
     runs-on: ubuntu-latest
@@ -239,25 +252,158 @@ jobs:
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       # Verify the keyless signature against THIS repo's OIDC identity. The
-      # identity regexp pins the signer to a tag-push workflow in this repo, so
-      # a signature minted by any other workflow/repo is rejected.
+      # exact identity pins the signer to this workflow run for this tag, so a
+      # signature minted by any other workflow, repo or tag is rejected.
       - name: cosign verify (keyless, by digest)
+        env:
+          DIGEST: ${{ needs.image.outputs.digest }}
         run: |
-          digest="${{ needs.image.outputs.digest }}"
-          if [ -z "${digest}" ] || [ "${digest}" = "null" ]; then
-            echo "no digest passed from image job" >&2
+          set -euo pipefail
+          if [[ ! "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error title=release refused::no sha256 digest passed from the image job" >&2
             exit 1
           fi
+          # The signer must be this workflow, run for this exact tag.
           cosign verify \
-            --certificate-identity-regexp "^https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml@refs/tags/" \
+            --certificate-identity "https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml@${GITHUB_REF}" \
             --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
-            "${IMAGE}@${digest}"
+            "${IMAGE}@${DIGEST}"
 
-      # Smoke: pull by digest and run the entrypoint. relayd has no --version
-      # subcommand; --help exits 0 after printing usage (Go flag.Parse), which
-      # proves the signed binary is present and executes without launching the
-      # long-running listeners.
-      - name: smoke-run published image (by digest)
+      # The SBOM and SLSA provenance must be attached to the digest for every published platform.
+      - name: require SBOM and provenance attestations (by digest)
+        env:
+          DIGEST: ${{ needs.image.outputs.digest }}
         run: |
-          digest="${{ needs.image.outputs.digest }}"
-          docker run --rm "${IMAGE}@${digest}" --help
+          set -euo pipefail
+          work=$(mktemp -d)
+          docker buildx imagetools inspect "${IMAGE}@${DIGEST}" --format '{{json .Provenance}}' > "${work}/provenance.json"
+          docker buildx imagetools inspect "${IMAGE}@${DIGEST}" --format '{{json .SBOM}}' > "${work}/sbom.json"
+          for platform in linux/amd64 linux/arm64; do
+            jq -e --arg p "${platform}" '.[$p].SLSA | type == "object" and length > 0' "${work}/provenance.json" > /dev/null || {
+              echo "::error title=release refused::${IMAGE}@${DIGEST} has no SLSA provenance for ${platform}" >&2
+              exit 1
+            }
+            jq -e --arg p "${platform}" '.[$p].SPDX | type == "object" and length > 0' "${work}/sbom.json" > /dev/null || {
+              echo "::error title=release refused::${IMAGE}@${DIGEST} has no SPDX SBOM for ${platform}" >&2
+              exit 1
+            }
+          done
+
+      # Smoke: pull by digest and run the entrypoint; --help exits 0 after printing usage, which
+      # proves the signed binary is present and executes without starting its listeners.
+      - name: smoke-run published image (by digest)
+        env:
+          DIGEST: ${{ needs.image.outputs.digest }}
+        run: |
+          set -euo pipefail
+          docker run --rm "${IMAGE}@${DIGEST}" --help
+
+  # The only step that creates a version tag. It runs after the digest is signed, attested,
+  # verified and smoke-run, and copies the verified manifest bytes to the tag, so the tag names
+  # exactly the verified digest. A version tag that already names another digest is never moved.
+  promote:
+    needs: [image, verify]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write # create the version tag on ghcr.io
+    outputs:
+      preexisting: ${{ steps.promote.outputs.preexisting }}
+    steps:
+      - name: promote the verified digest to the version tag
+        id: promote
+        env:
+          REGISTRY_URL: https://ghcr.io
+          REGISTRY_USER: ${{ github.actor }}
+          REGISTRY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+          DIGEST: ${{ needs.image.outputs.digest }}
+          VERSION: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error title=promotion refused::$1" >&2; exit 1; }
+          [[ "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "verified digest is not a sha256 digest: ${DIGEST}"
+          [[ "${VERSION}" =~ ^v[0-9A-Za-z][0-9A-Za-z._-]{0,126}$ ]] || fail "version is not a v* OCI tag: ${VERSION}"
+          repository=${IMAGE#*/}
+          manifests="${REGISTRY_URL}/v2/${repository}/manifests"
+          work=$(mktemp -d)
+          accept='application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.v2+json'
+          token=$(curl --fail --silent --show-error --user "${REGISTRY_USER}:${REGISTRY_PASSWORD}" \
+            "${REGISTRY_URL}/token?service=${REGISTRY_URL#*://}&scope=repository:${repository}:pull,push" | jq -er .token) ||
+            fail "registry token exchange failed"
+          # registry METHOD URL [curl args...] prints the HTTP status; headers and body land in $work.
+          registry() {
+            local method=$1 url=$2
+            shift 2
+            local verb=(--request "${method}")
+            [ "${method}" = HEAD ] && verb=(--head)
+            curl --silent --show-error "${verb[@]}" --header "Authorization: Bearer ${token}" --header "Accept: ${accept}" \
+              --dump-header "${work}/headers" --output "${work}/body" --write-out '%{http_code}' "$@" "${url}"
+          }
+          header() {
+            tr -d '\r' < "${work}/headers" | awk -v name="$1" \
+              'index(tolower($0), tolower(name) ":") == 1 { sub(/^[^:]*:[ \t]*/, ""); value = $0 } END { print value }'
+          }
+
+          status=$(registry GET "${manifests}/${DIGEST}")
+          [ "${status}" = 200 ] || fail "verified digest ${DIGEST} is not in the registry (HTTP ${status})"
+          cp "${work}/body" "${work}/manifest"
+          media_type=$(header content-type)
+          [ -n "${media_type}" ] || fail "registry returned no manifest media type for ${DIGEST}"
+          [ "sha256:$(sha256sum "${work}/manifest" | cut -d' ' -f1)" = "${DIGEST}" ] ||
+            fail "registry manifest bytes do not hash to the verified digest ${DIGEST}"
+
+          status=$(registry HEAD "${manifests}/${VERSION}")
+          case "${status}" in
+            404) ;;
+            200)
+              existing=$(header docker-content-digest)
+              [ "${existing}" = "${DIGEST}" ] ||
+                fail "${IMAGE}:${VERSION} already names ${existing:-an unknown digest}; a release tag is never retargeted"
+              echo "${IMAGE}:${VERSION} already names the verified digest ${DIGEST}; nothing to promote"
+              echo "preexisting=true" >> "${GITHUB_OUTPUT}"
+              exit 0
+              ;;
+            *) fail "could not read ${IMAGE}:${VERSION} (HTTP ${status})" ;;
+          esac
+
+          status=$(registry PUT "${manifests}/${VERSION}" --header "Content-Type: ${media_type}" --data-binary "@${work}/manifest")
+          [ "${status}" = 201 ] || fail "registry refused the version tag ${VERSION} (HTTP ${status})"
+          status=$(registry HEAD "${manifests}/${VERSION}")
+          [ "${status}" = 200 ] && [ "$(header docker-content-digest)" = "${DIGEST}" ] ||
+            fail "${IMAGE}:${VERSION} does not read back as ${DIGEST} after promotion"
+          echo "preexisting=false" >> "${GITHUB_OUTPUT}"
+          echo "promoted ${IMAGE}:${VERSION} -> ${DIGEST}"
+
+  # Failure or cancellation after the digest was pushed: delete the untagged staging digest and its
+  # cosign signature, so nothing from the failed run stays addressable. A version that carries any
+  # other tag is never deleted. Deleting needs this repository to hold Admin access to the package.
+  discard-staging:
+    needs: [image, verify, promote]
+    if: (failure() || cancelled()) && needs.image.outputs.digest != '' && needs.promote.outputs.preexisting != 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write # delete the unpromoted staging digest
+    steps:
+      - name: delete the unpromoted staging digest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DIGEST: ${{ needs.image.outputs.digest }}
+          OWNER: ${{ github.repository_owner }}
+          PACKAGE: relay
+        run: |
+          set -euo pipefail
+          fail() { echo "::error title=staging cleanup failed::$1" >&2; exit 1; }
+          [[ "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "staging digest is not a sha256 digest: ${DIGEST}"
+          hex=${DIGEST#sha256:}
+          versions=$(gh api --paginate "orgs/${OWNER}/packages/container/${PACKAGE}/versions" \
+            --jq "[.[] | select((.name == \"${DIGEST}\" and (.metadata.container.tags | length) == 0) or
+                  ((.metadata.container.tags | length) > 0 and
+                   all(.metadata.container.tags[]; . == \"sha256-${hex}.sig\" or . == \"sha256-${hex}.att\")))
+                  | .id] | .[]") || fail "cannot list ${OWNER}/${PACKAGE} versions; grant this repository Admin access to the package"
+          [ -n "${versions}" ] || { echo "::warning title=staging cleanup::no untagged version of ${DIGEST} found"; exit 0; }
+          for id in ${versions}; do
+            gh api --method DELETE "orgs/${OWNER}/packages/container/${PACKAGE}/versions/${id}" ||
+              fail "cannot delete ${OWNER}/${PACKAGE} version ${id}; grant this repository Admin access to the package"
+            echo "deleted staging version ${id}"
+          done
