@@ -27,7 +27,152 @@ env:
   IMAGE: ghcr.io/beamfall/relay
 
 jobs:
+  # Release provenance (CORE-0505). The publish job below holds packages: write, so nothing runs
+  # there until this job proves the tag names a commit on protected main and that commit has an exact
+  # canonical local-gate receipt. It holds no publish scope and no secret beyond the read-only token.
+  # Owner setup (not code): the receipt trust store (GATE_* below) is UNPROVISIONED until the owner
+  # approves an issuer and scope for TRUSTED_REPOSITORY (workspace docs/local-gate-receipts.md); until
+  # then every tag is refused here, before the publish job starts. The receipt is the release asset
+  # local-gate-receipt-<commit> on the repository, uploaded after the local `make gate` on that commit.
+  verify-gate:
+    name: verify the exact gated main commit
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      sha: ${{ steps.guard.outputs.sha }}
+    env:
+      TRUSTED_REPOSITORY: beamfall/relay
+      # Workspace reference verifier, as published in the public beamfall/relay repository, pinned by
+      # commit and by file digest.
+      RECEIPT_VERIFIER_URL: https://raw.githubusercontent.com/beamfall/relay/bffe2de2f9fd93edf56aac872e4cbbd74dcab268/script/local-gate-receipt-verify.py
+      RECEIPT_VERIFIER_SHA256: 0c054c4daa0baab5ffad37cca359a895f31bf435bf161161840165c0f04b9cc4
+      GATE_COMMAND: '["/usr/bin/make","gate"]'
+      GATE_ISSUER_ID: UNPROVISIONED
+      GATE_ISSUER_SCOPE: UNPROVISIONED
+      GATE_POLICY_VERSION: UNPROVISIONED
+      GATE_HOST: UNPROVISIONED
+      GATE_TOOLCHAIN: UNPROVISIONED
+    steps:
+      - name: Refuse anything but a tag on protected main
+        id: guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          REF_TYPE: ${{ github.ref_type }}
+          REPOSITORY: ${{ github.repository }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error title=release refused::$1"; exit 1; }
+          [ "$EVENT_NAME" = push ] || fail "not a tag push"
+          [ "$REF_TYPE" = tag ] || fail "ref is not a tag"
+          case "$REF" in refs/tags/v*) ;; *) fail "ref is not a v* tag" ;; esac
+          repository=$(printf '%s' "$REPOSITORY" | tr '[:upper:]' '[:lower:]')
+          [ "$repository" = "$TRUSTED_REPOSITORY" ] || fail "repository is not $TRUSTED_REPOSITORY"
+          [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || fail "tag commit is not a full commit SHA"
+          protected=$(gh api "repos/$REPOSITORY/branches/main" --jq .protected)
+          [ "$protected" = true ] || fail "main is not a protected branch"
+          status=$(gh api "repos/$REPOSITORY/compare/$HEAD_SHA...main" --jq .status)
+          case "$status" in
+            identical | ahead) ;;
+            *) fail "tag commit is not on protected main (compare status: $status)" ;;
+          esac
+          echo "sha=$HEAD_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the exact tag commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+        with:
+          ref: ${{ steps.guard.outputs.sha }}
+          persist-credentials: false
+
+      - name: Confirm the checkout is the tag commit
+        id: checkout
+        env:
+          HEAD_SHA: ${{ steps.guard.outputs.sha }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error title=release refused::$1"; exit 1; }
+          [ "$(git rev-parse HEAD)" = "$HEAD_SHA" ] || fail "checked-out HEAD is not the tag commit"
+          [ -z "$(git status --porcelain --untracked-files=all)" ] || fail "checkout is not clean"
+          echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+
+      - name: Verify the commit's local gate receipt
+        id: receipt
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          HEAD_SHA: ${{ steps.guard.outputs.sha }}
+          HEAD_TREE: ${{ steps.checkout.outputs.tree }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error title=release refused::$1"; exit 1; }
+          for value in "$GATE_ISSUER_ID" "$GATE_ISSUER_SCOPE" "$GATE_POLICY_VERSION" "$GATE_HOST" "$GATE_TOOLCHAIN"; do
+            [ "$value" != UNPROVISIONED ] || fail "local gate receipt trust store is unprovisioned for $TRUSTED_REPOSITORY"
+          done
+          work=$(mktemp -d)
+          gh release download "local-gate-receipt-$HEAD_SHA" --repo "$REPOSITORY" \
+            --pattern 'local-gate-receipt-*.json' --dir "$work/receipt" || fail "no gate receipt release for $HEAD_SHA"
+          set -- "$work"/receipt/*
+          [ "$#" -eq 1 ] || fail "receipt release must carry exactly one receipt asset"
+          receipt=$1
+          name=$(basename "$receipt")
+          [[ "$name" =~ ^local-gate-receipt-[0-9a-f]{64}\.json$ ]] || fail "receipt asset name is not digest-bound"
+          digest=${name#local-gate-receipt-}
+          digest=${digest%.json}
+          [ "$(sha256sum "$receipt" | cut -d' ' -f1)" = "$digest" ] || fail "receipt bytes do not match the asset digest"
+          curl --fail --silent --show-error --proto '=https' --max-filesize 1048576 \
+            --output "$work/verify.py" "$RECEIPT_VERIFIER_URL"
+          echo "$RECEIPT_VERIFIER_SHA256  $work/verify.py" | sha256sum --check --strict --quiet ||
+            fail "pinned receipt verifier digest mismatch"
+          # Every authority-bearing tuple field comes from this file or from the checked-out commit.
+          # outputSHA256 (the digest of the gate log) is copied from the signed receipt: it carries no
+          # authority, and no trusted source knows it in advance.
+          python3 - "$receipt" "$work/expected.json" <<'PY'
+          import json
+          import os
+          import sys
+
+          receipt = json.loads(open(sys.argv[1], "rb").read(65537))
+          expected = {
+              "repository": os.environ["TRUSTED_REPOSITORY"],
+              "commit": os.environ["HEAD_SHA"],
+              "tree": os.environ["HEAD_TREE"],
+              "command": json.loads(os.environ["GATE_COMMAND"]),
+              "outputSHA256": receipt.get("outputSHA256") if isinstance(receipt, dict) else None,
+              "result": "success",
+              "host": json.loads(os.environ["GATE_HOST"]),
+              "toolchain": os.environ["GATE_TOOLCHAIN"],
+              "issuerId": os.environ["GATE_ISSUER_ID"],
+              "issuerScope": os.environ["GATE_ISSUER_SCOPE"],
+              "policyVersion": os.environ["GATE_POLICY_VERSION"],
+          }
+          with open(sys.argv[2], "w") as handle:
+              json.dump(expected, handle)
+          PY
+          python3 -I "$work/verify.py" --receipt "$receipt" --expected "$work/expected.json" > "$work/authorization.json" ||
+            fail "local gate receipt verification denied the commit"
+          python3 - "$work/authorization.json" <<'PY'
+          import json
+          import os
+          import sys
+
+          authorization = json.load(open(sys.argv[1]))
+          required = {
+              "authorized": True,
+              "repository": os.environ["TRUSTED_REPOSITORY"],
+              "commit": os.environ["HEAD_SHA"],
+              "tree": os.environ["HEAD_TREE"],
+          }
+          for key, value in required.items():
+              if authorization.get(key) != value:
+                  print(f"::error title=release refused::receipt authorization {key} does not match")
+                  sys.exit(1)
+          PY
+
   image:
+    needs: verify-gate
     runs-on: ubuntu-latest
     permissions:
       contents: read
