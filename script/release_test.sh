@@ -212,7 +212,15 @@ printf '%s\n' side >>"$fixture/Dockerfile"
 git -C "$fixture" commit -q -am side
 git -C "$fixture" tag -f v0.1.0 >/dev/null
 git -C "$fixture" update-ref refs/remotes/origin/main main
-assert_refused "is not on origin/main" run_release
+assert_refused "is not origin/main" run_release
+
+new_fixture main-moved
+gated=$(git -C "$fixture" rev-parse HEAD)
+printf '%s\n' later >>"$fixture/Dockerfile"
+git -C "$fixture" commit -q -am later
+git -C "$fixture" update-ref refs/remotes/origin/main HEAD
+git -C "$fixture" checkout -q --detach "$gated"
+assert_refused "is not origin/main" run_release
 
 new_fixture caller-verifier
 assert_refused "usage: script/release.sh" run_release \
