@@ -9,6 +9,9 @@ surfaces:
   upgrades the connection to yamux.
 - cache carrier: a second authenticated home-server carrier connection for the Media Cache
   surface. It is opt-in and separately versioned; passthrough deployments do not need it.
+- reachability probe: a one-shot authenticated request on the carrier listener asking the relay
+  to dial the home server's own mapped port from outside (CORE-2030). See
+  [Reachability probe](#reachability-probe).
 
 ## Error frames
 
@@ -108,7 +111,9 @@ length-prefixed JSON frame. Frame encoding: 4-byte big-endian `uint32` body leng
   must match a hostname the relay is configured to accept.
 - **`surface`**: optional discriminator. Empty/absent and `"passthrough"` are the legacy
   passthrough carrier. `"cache"` opens the Media Cache surface. Passthrough credentials must
-  not register `"cache"` and cache credentials must not register passthrough.
+  not register `"cache"` and cache credentials must not register passthrough. `"reach_probe"`
+  asks for one reachability dial-back and registers nothing (see
+  [Reachability probe](#reachability-probe)).
 
 Cache-surface hello:
 
@@ -283,6 +288,49 @@ rules and serves the waiting client response.
 waiter has its own bounded wait; timeout returns the same miss/fallback signal as v1 so an offline
 home does not hold playback indefinitely. After a successful pull, the relay may sequentially pull
 the next segment names, capped by measured upstream headroom.
+
+## Reachability probe
+
+A home server that mapped a port on its gateway (UPnP/NAT-PMP) cannot prove the port is open
+from outside by dialing its own public address: the gateway may loop the connection back. It
+asks the relay instead, on a fresh carrier-listener connection (TLS 1.3 or QUIC), with its
+ordinary passthrough credential (v2 tokens are minted per dial) and a hello that registers
+nothing:
+
+```json
+{
+  "type": "hello",
+  "hello": {
+    "version": 1,
+    "token": "<passthrough carrier credential>",
+    "hostnames": ["home.relay.example"],
+    "surface": "reach_probe",
+    "reach_probe": {"address": "203.0.113.9", "port": 32400, "nonce": "<32 lowercase hex>"}
+  }
+}
+```
+
+The relay verifies the token as for the passthrough surface. It then refuses the target
+(`target_refused`) unless `address` is the connection's own source address and a public unicast
+address (not private, loopback, link-local or carrier-grade NAT shared space), `port` is non-zero
+and `nonce` is 16 to 64 lowercase hex characters, so the relay cannot be pointed at a third
+party or at its own network. It admits one probe per carrier identity and per source prefix
+every 10 seconds (`rate_limited`) and a bounded number in flight (`unavailable`).
+
+An admitted probe dials `address:port` over TCP with a 5 second budget and sends one TLS
+ClientHello with no SNI and a single ALPN protocol, `beamfall-reach/<nonce>`. The home server
+recognises its nonce and aborts the handshake, so no certificate, request or library data is
+exchanged. The relay answers with one frame and closes:
+
+```json
+{"type": "reach_probe_result", "reach_probe_result": {"status": "connected"}}
+```
+
+`status` is one of `connected`, `connection_refused`, `timeout`, `dial_error`, `target_refused`,
+`rate_limited` or `unavailable` (the relay runs with `DisableReachProbe`). `connected` only means
+a TCP connection opened; the home server decides reachability by whether its listener saw the
+nonce. A relay that predates the probe answers `"invalid hello"`, which the home server treats as
+dial-back unavailable.
 
 ## Carrier token v2
 

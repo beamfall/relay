@@ -68,6 +68,9 @@ type VerifiedCarrier struct {
 	TraceCorrelationID   string
 	Surface              string
 	CacheVerificationKey []byte
+	// ReachProbe is the dial-back target of a protocol.SurfaceReachProbe
+	// hello (CORE-2030); nil for every other surface.
+	ReachProbe *protocol.ReachProbe
 	// ExpiresAt is the token's own expiry claim (ADR-0018 §5: hosted-relay tunnel
 	// tokens carry a short-TTL expires-at). When non-zero, the relay tears down the
 	// still-open carrier session at this deadline rather than only refusing the next

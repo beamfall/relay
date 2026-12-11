@@ -189,6 +189,11 @@ type Config struct {
 	// protocol.SurfaceCache. Disabled by default so relayd refuses the
 	// unshipped Media Cache carrier surface until it is wired and served.
 	CacheCarrierEnabled bool
+	// DisableReachProbe refuses protocol.SurfaceReachProbe hellos: the
+	// reachability dial-back to a carrier's own mapped port (CORE-2030).
+	// Enabled by default; it dials only the requester's own public source
+	// address, rate limited per carrier identity and per source.
+	DisableReachProbe bool
 }
 
 type Server struct {
@@ -237,6 +242,7 @@ type Server struct {
 	wg                     sync.WaitGroup
 	yamuxStreamWindowBytes int
 	cacheCarrierEnabled    bool
+	reachProbes            *reachProber // nil when DisableReachProbe is set
 	tracer                 trace.Tracer // metadata-only mint→relay span (ADR-0146 §7); no-op unless operator opts in
 	publicRejectLog        *publicRejectSampler
 }
@@ -441,6 +447,9 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 		s.metrics.nonceStore = reporter
 	}
 	s.handshakeThrottle = newHandshakeThrottle()
+	if !cfg.DisableReachProbe {
+		s.reachProbes = newReachProber()
+	}
 
 	if cfg.AdminAddr != "" {
 		warning, err := config.AdminExposureCheck(cfg.AdminAddr, cfg.AdminAllowPublic)
@@ -876,6 +885,11 @@ func (s *Server) handleCarrierConn(ctx, pendingCtx context.Context, conn net.Con
 		endPending()
 		return
 	}
+	if verified.Surface == protocol.SurfaceReachProbe {
+		endPending()
+		s.serveReachProbe(ctx, conn, conn.RemoteAddr(), verified)
+		return
+	}
 	releaseSlot, ok := s.reserveCarrierSlot(conn)
 	endPending()
 	if !ok {
@@ -1064,6 +1078,12 @@ func (s *Server) handleQUICCarrierConn(ctx, pendingCtx context.Context, conn *qu
 		lingerQUICRefusal(conn, hsStream)
 		return
 	}
+	if verified.Surface == protocol.SurfaceReachProbe {
+		endPending()
+		s.serveReachProbe(ctx, hsStream, conn.RemoteAddr(), verified)
+		lingerQUICRefusal(conn, hsStream)
+		return
+	}
 	releaseSlot, ok := s.reserveCarrierSlot(hsStream)
 	endPending()
 	if !ok {
@@ -1139,6 +1159,15 @@ func (s *Server) carrierHandshake(ctx context.Context, rw protocol.FrameReadWrit
 			return VerifiedCarrier{}, false
 		}
 	}
+	if surface == protocol.SurfaceReachProbe && s.reachProbes == nil {
+		// Not abuse: a server asking a relay that does not offer dial-back.
+		setHandshakeOutcome(span, dialOutcomeInvalid)
+		_ = protocol.WriteFrame(rw, protocol.Frame{
+			Type:             protocol.FrameReachProbeResult,
+			ReachProbeResult: &protocol.ReachProbeResult{Status: protocol.ReachProbeUnavailable},
+		})
+		return VerifiedCarrier{}, false
+	}
 	// The per-source backoff for repeated failed handshakes runs before the
 	// handshake (in acceptCarriers/acceptQUICCarriers) and never occupies a
 	// carrier slot (SECREV-RELAY-8). Here we only record the outcome of this
@@ -1179,6 +1208,10 @@ func (s *Server) carrierHandshake(ctx context.Context, rw protocol.FrameReadWrit
 	if surface == protocol.SurfaceCache {
 		verified.CacheVerificationKey = append([]byte(nil), frame.Hello.CacheVerificationKey...)
 	}
+	if surface == protocol.SurfaceReachProbe {
+		probe := *frame.Hello.ReachProbe
+		verified.ReachProbe = &probe
+	}
 	return verified, true
 }
 
@@ -1210,6 +1243,11 @@ func (s *Server) logHandshakeReadFailure(message string, remote net.Addr, err er
 }
 
 func (s *Server) verifyCarrierToken(ctx context.Context, token []byte, hostnames []string, surface string, cacheVerificationKey []byte) (VerifiedCarrier, error) {
+	if surface == protocol.SurfaceReachProbe {
+		// A dial-back request rides the carrier's own passthrough credential:
+		// only the server that may carry these hostnames can ask.
+		surface = protocol.SurfacePassthrough
+	}
 	if surface == protocol.SurfaceCache {
 		if v, ok := s.verifier.(CacheCarrierTokenVerifier); ok {
 			return v.VerifyCacheCarrierToken(ctx, token, hostnames, cacheVerificationKey)

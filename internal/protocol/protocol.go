@@ -24,8 +24,16 @@ const (
 	FrameCachePullRequest      = "cache_pull_request"
 	FrameCachePullResponse     = "cache_pull_response"
 
+	// FrameReachProbeResult answers a SurfaceReachProbe hello (CORE-2030).
+	FrameReachProbeResult = "reach_probe_result"
+
 	SurfacePassthrough = "passthrough"
 	SurfaceCache       = "cache"
+	// SurfaceReachProbe is a one-shot request, not a carrier: the server asks
+	// the relay to dial its own mapped address and port from outside and send
+	// a nonce-only TLS ClientHello, and the relay answers with one
+	// FrameReachProbeResult and closes the connection (CORE-2030).
+	SurfaceReachProbe = "reach_probe"
 
 	CacheProtocolVersion      = 1
 	MinCacheVerificationBytes = 32
@@ -55,15 +63,54 @@ type Frame struct {
 	CacheInventory        *CacheInventory        `json:"cache_inventory,omitempty"`
 	CachePullRequest      *CachePullRequest      `json:"cache_pull_request,omitempty"`
 	CachePullResponse     *CachePullResponse     `json:"cache_pull_response,omitempty"`
+
+	ReachProbeResult *ReachProbeResult `json:"reach_probe_result,omitempty"`
 }
 
 type Hello struct {
-	Version              int      `json:"version"`
-	Token                []byte   `json:"token"`
-	Hostnames            []string `json:"hostnames"`
-	Surface              string   `json:"surface,omitempty"`
-	CacheProtocolVersion int      `json:"cache_protocol_version,omitempty"`
-	CacheVerificationKey []byte   `json:"cache_verification_key,omitempty"`
+	Version              int         `json:"version"`
+	Token                []byte      `json:"token"`
+	Hostnames            []string    `json:"hostnames"`
+	Surface              string      `json:"surface,omitempty"`
+	CacheProtocolVersion int         `json:"cache_protocol_version,omitempty"`
+	CacheVerificationKey []byte      `json:"cache_verification_key,omitempty"`
+	ReachProbe           *ReachProbe `json:"reach_probe,omitempty"`
+}
+
+// ReachProbe is the dial-back target a SurfaceReachProbe hello asks for. The
+// relay dials Address:Port only when Address is the requesting connection's
+// own source address, and sends a TLS ClientHello whose only ALPN entry is
+// ReachProbeALPNPrefix+Nonce. No token, hostname or other data travels to the
+// target.
+type ReachProbe struct {
+	Address string `json:"address"`
+	Port    uint16 `json:"port"`
+	Nonce   string `json:"nonce"`
+}
+
+// ReachProbeALPNPrefix is the ALPN prefix of the dial-back ClientHello; the
+// server's listener recognises it and aborts the handshake.
+const ReachProbeALPNPrefix = "beamfall-reach/"
+
+// Reach probe result statuses, a closed vocabulary.
+const (
+	// ReachProbeConnected: the TCP connection opened and the ClientHello was
+	// sent. Whether the server's own listener saw it is the server's call,
+	// made by its nonce, never the relay's.
+	ReachProbeConnected = "connected"
+	ReachProbeRefused   = "connection_refused"
+	ReachProbeTimeout   = "timeout"
+	ReachProbeDialError = "dial_error"
+	// ReachProbeTargetRefused: the address is not the requester's own.
+	ReachProbeTargetRefused = "target_refused"
+	ReachProbeRateLimited   = "rate_limited"
+	// ReachProbeUnavailable: the relay does not offer dial-back or is at its
+	// concurrent probe cap.
+	ReachProbeUnavailable = "unavailable"
+)
+
+type ReachProbeResult struct {
+	Status string `json:"status"`
 }
 
 type Ack struct {
@@ -128,11 +175,19 @@ func HelloSurface(h *Hello) (string, error) {
 	}
 	switch h.Surface {
 	case "", SurfacePassthrough:
-		if h.CacheProtocolVersion != 0 || len(h.CacheVerificationKey) != 0 {
+		if h.CacheProtocolVersion != 0 || len(h.CacheVerificationKey) != 0 || h.ReachProbe != nil {
 			return "", ErrInvalidSurface
 		}
 		return SurfacePassthrough, nil
+	case SurfaceReachProbe:
+		if h.CacheProtocolVersion != 0 || len(h.CacheVerificationKey) != 0 || h.ReachProbe == nil {
+			return "", ErrInvalidSurface
+		}
+		return SurfaceReachProbe, nil
 	case SurfaceCache:
+		if h.ReachProbe != nil {
+			return "", ErrInvalidSurface
+		}
 		if h.CacheProtocolVersion != CacheProtocolVersion {
 			return "", ErrInvalidSurface
 		}

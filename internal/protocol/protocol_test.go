@@ -72,6 +72,30 @@ func TestHelloSurfaceValidatesCacheVersionAndKey(t *testing.T) {
 	}
 }
 
+// TestHelloSurfaceReachProbe (CORE-2030): a dial-back request names its
+// target, and the target never rides any other surface.
+func TestHelloSurfaceReachProbe(t *testing.T) {
+	probe := &ReachProbe{Address: "203.0.113.9", Port: 32400, Nonce: "00112233445566778899aabbccddeeff"}
+	surface, err := HelloSurface(&Hello{Version: Version, Surface: SurfaceReachProbe, ReachProbe: probe})
+	if err != nil || surface != SurfaceReachProbe {
+		t.Fatalf("reach probe surface = %q, %v; want %q", surface, err, SurfaceReachProbe)
+	}
+	if _, err := HelloSurface(&Hello{Version: Version, Surface: SurfaceReachProbe}); err != ErrInvalidSurface {
+		t.Fatalf("probe without target err = %v, want %v", err, ErrInvalidSurface)
+	}
+	if _, err := HelloSurface(&Hello{Version: Version, ReachProbe: probe}); err != ErrInvalidSurface {
+		t.Fatalf("passthrough with target err = %v, want %v", err, ErrInvalidSurface)
+	}
+	if _, err := HelloSurface(&Hello{
+		Version:              Version,
+		Surface:              SurfaceReachProbe,
+		ReachProbe:           probe,
+		CacheProtocolVersion: CacheProtocolVersion,
+	}); err != ErrInvalidSurface {
+		t.Fatalf("probe with cache fields err = %v, want %v", err, ErrInvalidSurface)
+	}
+}
+
 func TestReadFrameRejectsOversizedPayload(t *testing.T) {
 	var buf bytes.Buffer
 	buf.Write([]byte{0, 1, 0, 1})
