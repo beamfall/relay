@@ -6,9 +6,9 @@ GOENV := GOCACHE=$(GOCACHE) GOMODCACHE=$(GOMODCACHE) GOLANGCI_LINT_CACHE=$(GOLAN
 # Coverage floor (ADR-0121 §4). Baseline measured at 73%; floor set at 70%.
 COVERAGE_FLOOR ?= 70
 
-.PHONY: gate private-pointer-scan relaytoken-check hermetic-check release-image build vet test cover lint vuln gofmt-check soak gen-vectors verify-vectors fuzz makefile-cache-isolation
+.PHONY: gate private-pointer-scan receipt-verifier-test relaytoken-check hermetic-check release-image build vet test cover lint vuln gofmt-check soak gen-vectors verify-vectors fuzz makefile-cache-isolation
 
-gate: gofmt-check private-pointer-scan build vet relaytoken-check hermetic-check makefile-cache-isolation lint vuln cover verify-vectors fuzz release-image
+gate: gofmt-check private-pointer-scan receipt-verifier-test build vet relaytoken-check hermetic-check makefile-cache-isolation lint vuln cover verify-vectors fuzz release-image
 
 relaytoken-check:
 	cd relaytoken && $(GOENV) GOTOOLCHAIN=local GOPROXY=off GOVCS='*:off' GOENV=off go vet ./...
@@ -76,6 +76,10 @@ lint:
 
 makefile-cache-isolation:
 	sh script/makefile-cache-isolation_test.sh
+
+# CORE-0505: the embedded local-gate receipt trust store stays valid and scoped.
+receipt-verifier-test:
+	python3 -I script/local_gate_receipt_verify_test.py
 
 # CORE-1516: this public tree must not cite private paths (agent-memory notes,
 # untracked evidence files, private sibling repos).
