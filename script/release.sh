@@ -73,6 +73,15 @@ fi
 HEAD_SHA="$(git -C "${ROOT}" rev-parse HEAD)"
 TREE_SHA="$(git -C "${ROOT}" rev-parse 'HEAD^{tree}')"
 
+# Release only the exact tagged commit on main (CORE-0505).
+TAG_SHA="$(git -C "${ROOT}" rev-parse -q --verify "refs/tags/${VERSION}^{commit}")" ||
+  fail "tag ${VERSION} does not exist; tag the exact gated commit first"
+[ "${TAG_SHA}" = "${HEAD_SHA}" ] || fail "tag ${VERSION} names ${TAG_SHA}, not HEAD ${HEAD_SHA}"
+git -C "${ROOT}" rev-parse -q --verify refs/remotes/origin/main >/dev/null ||
+  fail "refs/remotes/origin/main is missing; fetch origin first"
+git -C "${ROOT}" merge-base --is-ancestor "${HEAD_SHA}" refs/remotes/origin/main ||
+  fail "HEAD ${HEAD_SHA} is not on origin/main; fetch origin and release a main commit"
+
 assert_exact_source() {
   [ "$(git -C "${ROOT}" rev-parse HEAD)" = "${HEAD_SHA}" ] ||
     fail "HEAD changed after gate-receipt validation"

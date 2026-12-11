@@ -79,12 +79,15 @@ with open(sys.argv[2], "w", encoding="utf-8", newline="\n") as output:
     output.write("\n")
 PY
 
+git fetch origin
+git tag v0.1.0 HEAD
 GOTOOLCHAIN=local script/release.sh v0.1.0 \
   --gate-receipt /tmp/beamfall-relay-v0.1.0-gate-receipt.json \
   --gate-expected /tmp/beamfall-relay-v0.1.0-gate-expected.json
 ```
 
-The release script makes no outward changes. It writes a local Docker image tarball, the Buildx
+The release script refuses unless the worktree is clean, the local `v0.1.0` tag names HEAD, HEAD
+is on `origin/main`, and the receipt verifies for that exact commit and tree. It makes no outward changes. It writes a local Docker image tarball, the Buildx
 manifest digest, and the exact `cosign sign` command under `script/dist/`; it tags the local image
 as both `:v0.1.0` and `:sha-${HEAD_SHA%${HEAD_SHA#????????????}}`. Compare the digest files from two
 runs on the same platform before publishing:

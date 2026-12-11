@@ -32,6 +32,8 @@ git -C "$fixture" config user.email release-repro-test@beamfall.invalid
 git -C "$fixture" config user.name release-repro-test
 git -C "$fixture" add .
 git -C "$fixture" commit -q -m fixture
+git -C "$fixture" tag v0.1.0
+git -C "$fixture" update-ref refs/remotes/origin/main HEAD
 
 head=$(git -C "$fixture" rev-parse HEAD)
 tree=$(git -C "$fixture" rev-parse 'HEAD^{tree}')

@@ -89,6 +89,8 @@ new_fixture() {
   git -C "$fixture" config user.name release-test
   git -C "$fixture" add .
   git -C "$fixture" commit -q -m fixture
+  git -C "$fixture" tag v0.1.0
+  git -C "$fixture" update-ref refs/remotes/origin/main HEAD
 
   head=$(git -C "$fixture" rev-parse HEAD)
   tree=$(git -C "$fixture" rev-parse 'HEAD^{tree}')
@@ -174,6 +176,8 @@ new_fixture missing-verifier
 rm "$fixture/script/local-gate-receipt-verify.py"
 git -C "$fixture" add -u
 git -C "$fixture" commit -q -m missing-verifier
+git -C "$fixture" tag -f v0.1.0 >/dev/null
+git -C "$fixture" update-ref refs/remotes/origin/main HEAD
 head=$(git -C "$fixture" rev-parse HEAD)
 tree=$(git -C "$fixture" rev-parse 'HEAD^{tree}')
 python3 - "$expected" "$head" "$tree" <<'PY'
@@ -189,6 +193,26 @@ with open(sys.argv[1], "r+", encoding="utf-8") as source:
     source.truncate()
 PY
 assert_refused "committed receipt verifier is missing" run_release
+
+new_fixture tag-absent
+git -C "$fixture" tag -d v0.1.0 >/dev/null
+assert_refused "tag v0.1.0 does not exist" run_release
+
+new_fixture tag-elsewhere
+printf '%s\n' next >>"$fixture/Dockerfile"
+git -C "$fixture" commit -q -am next
+git -C "$fixture" update-ref refs/remotes/origin/main HEAD
+assert_refused "tag v0.1.0 names" run_release
+
+new_fixture off-main
+git -C "$fixture" update-ref -d refs/remotes/origin/main
+assert_refused "refs/remotes/origin/main is missing" run_release
+git -C "$fixture" checkout -q -b side
+printf '%s\n' side >>"$fixture/Dockerfile"
+git -C "$fixture" commit -q -am side
+git -C "$fixture" tag -f v0.1.0 >/dev/null
+git -C "$fixture" update-ref refs/remotes/origin/main main
+assert_refused "is not on origin/main" run_release
 
 new_fixture caller-verifier
 assert_refused "usage: script/release.sh" run_release \
