@@ -6,64 +6,30 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"sort"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
+
+	"github.com/beamfall/relay/internal/storageguard"
 )
 
 // ADR-0165 §5 (amending ADR-0103): rendezvous metadata falls under the
 // session-log retention window and the relay stores no long-lived pairwise
 // edge. A "Circle pair" is two parties' relationship (for example a Circle,
 // peer, viewer/owner pair or account link). The relay has no such code today,
-// so this is a storage-schema guard: every durable surface the relay owns must
-// stay on an explicit allowlist of single-tunnel, opaque, expiring fields, and
-// nothing may outlive its retention window.
-
-// circlePairVocabulary lists words that name a relationship between two
-// parties. A persisted field or key containing one is a pair edge.
-var circlePairVocabulary = []string{
-	"circle", "pair", "peer", "friend", "member", "buddy", "viewer", "owner",
-	"account", "user", "device", "edge", "link", "relation", "invite", "partner",
-	"from", "to", "src", "dst", "source", "target",
-}
-
-// persistedJSONKeys returns the JSON key of every field reachable from t,
-// following pointers, slices, and nested structs. Map-typed fields contribute
-// their own key only: the map's keys are data, asserted separately.
-func persistedJSONKeys(t reflect.Type) []string {
-	for t.Kind() == reflect.Pointer || t.Kind() == reflect.Slice {
-		t = t.Elem()
-	}
-	if t.Kind() != reflect.Struct {
-		return nil
-	}
-	var keys []string
-	for i := 0; i < t.NumField(); i++ {
-		field := t.Field(i)
-		name := strings.Split(field.Tag.Get("json"), ",")[0]
-		if name == "" {
-			name = field.Name
-		}
-		keys = append(keys, name)
-		keys = append(keys, persistedJSONKeys(field.Type)...)
-	}
-	return keys
-}
+// so this is a storage-schema guard over the durable surfaces this package
+// owns: the fair-use outbox file, the HMAC nonce store file and the Redis
+// fair-use keyspace. Each stays on an explicit allowlist of single-tunnel,
+// opaque, expiring fields, and nothing outlives its retention window. The
+// segment cache's on-disk metadata and transaction journal are guarded in
+// internal/cache (durable_schema_test.go); the vocabulary is shared through
+// internal/storageguard.
 
 func assertNoPairVocabulary(t *testing.T, surface string, names []string) {
 	t.Helper()
-	for _, name := range names {
-		for _, word := range strings.FieldsFunc(strings.ToLower(name), func(r rune) bool { return r == '_' || r == ':' || r == '-' || r == '.' }) {
-			for _, banned := range circlePairVocabulary {
-				if word == banned {
-					t.Errorf("%s persists %q, which names a pairwise relationship (%q): ADR-0165 §5 forbids a durable Circle-pair edge", surface, name, banned)
-				}
-			}
-		}
-	}
+	storageguard.AssertNoPairVocabulary(t, surface, names)
 }
 
 func TestPersistedSchemaHasNoCirclePairEdge(t *testing.T) {
@@ -83,26 +49,9 @@ func TestPersistedSchemaHasNoCirclePairEdge(t *testing.T) {
 	}
 	for _, s := range surfaces {
 		t.Run(s.name, func(t *testing.T) {
-			got := persistedJSONKeys(s.typ)
-			assertNoPairVocabulary(t, s.name, got)
-			want := append([]string(nil), s.allow...)
-			sort.Strings(want)
-			sort.Strings(got)
-			if !reflect.DeepEqual(dedupe(got), dedupe(want)) {
-				t.Fatalf("%s persisted keys = %v, want exactly %v", s.name, dedupe(got), dedupe(want))
-			}
+			storageguard.AssertExactSchema(t, s.name, s.typ, s.allow)
 		})
 	}
-}
-
-func dedupe(sorted []string) []string {
-	var out []string
-	for i, v := range sorted {
-		if i == 0 || v != sorted[i-1] {
-			out = append(out, v)
-		}
-	}
-	return out
 }
 
 // Every persisted record is keyed by exactly one one-way tunnel digest. Two
@@ -219,14 +168,39 @@ func TestRedisKeyspaceHasNoPairEdgeAndDrainsAfterRetention(t *testing.T) {
 		}
 		assertNoPairVocabulary(t, "redis key suffix", []string{parts[1]})
 	}
+	// Every member of every structure is opaque: byte counters per hour,
+	// numeric hours, random lease IDs and the caller's batch IDs. None may
+	// carry a second identifier.
+	batches := map[string]bool{"a-batch": true, "b-batch": true}
 	for _, key := range keys {
-		if strings.HasSuffix(key, ":bytes") {
-			fields, _ := backend.HKeys(key)
-			for _, f := range fields {
-				if f != "total" && !strings.HasPrefix(f, "b:") {
-					t.Fatalf("bytes hash %q carries field %q, want only total and b:<hour>", key, f)
-				}
+		suffix := key[strings.LastIndexByte(key, ':')+1:]
+		var members []string
+		switch suffix {
+		case "bytes", "batches":
+			members, _ = backend.HKeys(key)
+		case "hours", "leases":
+			members, _ = backend.ZMembers(key)
+		}
+		if len(members) == 0 {
+			t.Fatalf("%s structure %q is empty or not the expected type", suffix, key)
+		}
+		for _, m := range members {
+			var ok bool
+			switch suffix {
+			case "bytes":
+				hour, isHour := strings.CutPrefix(m, "b:")
+				ok = m == "total" || (isHour && isDecimal(hour))
+			case "hours":
+				ok = isDecimal(m)
+			case "leases":
+				ok = validLowerHex(m, 32)
+			case "batches":
+				ok = batches[m]
 			}
+			if !ok {
+				t.Fatalf("%s structure %q carries member %q outside its opaque shape", suffix, key, m)
+			}
+			assertNoPairVocabulary(t, "redis "+suffix+" member", []string{m})
 		}
 	}
 
@@ -236,4 +210,16 @@ func TestRedisKeyspaceHasNoPairEdgeAndDrainsAfterRetention(t *testing.T) {
 	if left := backend.Keys(); len(left) != 0 {
 		t.Fatalf("keys survived the retention window: %v", left)
 	}
+}
+
+func isDecimal(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }

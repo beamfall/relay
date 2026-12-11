@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"regexp"
 	"strconv"
-	"strings"
 	"testing"
 )
 
@@ -65,7 +64,7 @@ func TestGoVersionComparisonRejectsOlderImage(t *testing.T) {
 	if !goVersionLess(older, need) {
 		t.Fatal("1.26.6 must be older than 1.26.10")
 	}
-	if goVersionLess(need, need) || strings.Contains(fmtGo(need), " ") {
+	if goVersionLess(need, need) {
 		t.Fatal("equal versions must satisfy")
 	}
 }
