@@ -16,7 +16,8 @@ relaytoken-check:
 
 # Public dependencies are prefetched into the module cache. The actual clean-tree
 # build, vet, and test run with an empty environment, no Git configuration, and
-# both module-proxy and VCS resolution disabled; relaytoken must resolve in-tree.
+# both module-proxy and VCS resolution disabled (-buildvcs=false: the copy is a git
+# archive with no repository, and a stray .git above $$TMPDIR must not leak in); relaytoken must resolve in-tree.
 hermetic-check:
 	@set -eu; \
 	test -z "$$(git status --porcelain --untracked-files=all)" || { \
@@ -32,7 +33,7 @@ hermetic-check:
 		shift; \
 		env -i PATH="$$PATH" HOME="$$repo_copy/.home" TMPDIR="$${TMPDIR:-/tmp}" \
 			GOCACHE="$$repo_copy/.cache/go-build" GOMODCACHE="$(abspath $(GOMODCACHE))" \
-			GOPROXY="$$proxy" GOVCS='*:off' GOENV=off GOWORK=off GOTOOLCHAIN=local \
+			GOPROXY="$$proxy" GOVCS='*:off' GOENV=off GOWORK=off GOTOOLCHAIN=local GOFLAGS=-buildvcs=false \
 			GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 "$$@"; \
 	}; \
 	cd "$$repo_copy"; \
