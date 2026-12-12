@@ -646,6 +646,7 @@ func (s *Server) acceptPublic(ctx context.Context) {
 			continue
 		}
 		retryDelay = 0
+		capPublicSendBuffer(conn)
 		// Bound concurrently-handled public connections. Over the cap, close
 		// immediately so a flood cannot exhaust goroutines/FDs; the accept loop
 		// stays responsive and reclaims the slot as soon as a handler finishes.

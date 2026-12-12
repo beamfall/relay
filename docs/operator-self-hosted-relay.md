@@ -685,9 +685,15 @@ limit.
   bytes at all for the whole timeout is closed, however slow it meant to be.
 - The headroom covers the 32 KiB per-direction splice buffers, goroutine and TLS state, and the
   fair-use and replay-nonce maps at the default connection caps. A container or systemd memory
-  limit also charges the kernel's socket buffers, which the budget does not count: a stalled
-  client can hold a few more MiB of unsent data per stream in the kernel. Check the cgroup's
-  `memory.peak` under real traffic and raise the limit if it comes close.
+  limit also charges the kernel's socket buffers, which the budget does not count. The relay
+  therefore sets `SO_SNDBUF` to 1 MiB on every accepted public client connection, which turns
+  off the kernel's send-buffer autotuning (up to the 4 MiB `tcp_wmem` maximum by default). Linux
+  doubles the value, so a stalled client holds about 2 MiB of unsent data in the kernel and the
+  40 streams of the default budget about 80 MiB, inside the 128 MiB headroom. This is a
+  computed bound, not a `memory.peak` measurement; the cap still allows about 160 Mbit/s per
+  stream at a 100 ms round trip. If you raise the stream budget, add 2 MiB of headroom per
+  extra stream. Check the cgroup's `memory.peak` under real traffic and raise the limit if it
+  comes close.
 - `relayd` sets the Go runtime's soft memory limit to budget + headroom at startup unless
   `GOMEMLIMIT` is set.
 
