@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -36,10 +37,12 @@ type sharedFairUseStore interface {
 }
 
 type redisFairUseStore struct {
-	client      *redis.Client
-	prefix      string
-	windowHours int64
-	healthy     atomic.Bool
+	client *redis.Client
+	// plaintextRemote is set when the URL is redis:// to a non-loopback host.
+	plaintextRemote bool
+	prefix          string
+	windowHours     int64
+	healthy         atomic.Bool
 }
 
 var redisAddScript = redis.NewScript(`
@@ -127,11 +130,30 @@ func newRedisFairUseStore(ctx context.Context, rawURL string, windowHours int64)
 	// Lease refreshes must respect the local fence even during socket I/O.
 	options.ContextTimeoutEnabled = true
 	store := &redisFairUseStore{client: redis.NewClient(options), prefix: "beamfall:fairuse:", windowHours: windowHours}
+	store.plaintextRemote = plaintextRemoteRedis(options)
 	if err := store.Ping(ctx); err != nil {
 		_ = store.client.Close()
 		return nil, fmt.Errorf("connect fair-use redis store: %w", err)
 	}
 	return store, nil
+}
+
+// plaintextRemoteRedis reports whether options dial a non-loopback Redis host
+// without TLS (a redis:// URL), which sends any AUTH password and the fair-use
+// accounting in the clear.
+func plaintextRemoteRedis(options *redis.Options) bool {
+	if options.TLSConfig != nil || options.Network == "unix" {
+		return false
+	}
+	host, _, err := net.SplitHostPort(options.Addr)
+	if err != nil {
+		host = options.Addr
+	}
+	if host == "localhost" {
+		return false
+	}
+	ip := net.ParseIP(host)
+	return ip == nil || !ip.IsLoopback()
 }
 
 func (s *redisFairUseStore) keys(id string) (string, string, string, string) {

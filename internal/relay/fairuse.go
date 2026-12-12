@@ -189,6 +189,9 @@ func newFairUseLimiterContext(ctx context.Context, cfg FairUseConfig, logger *sl
 			return nil, err
 		}
 		limiter.store = store
+		if store.plaintextRemote {
+			logger.Warn("fair_use_redis_plaintext", "hint", "use a rediss:// URL unless the network path to Redis is private")
+		}
 		outbox, err := newFileFairUseOutbox(cfg.OutboxPath)
 		if err != nil {
 			_ = store.Close()

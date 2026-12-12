@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
+	"github.com/redis/go-redis/v9"
 )
 
 func newTestRedisFairUseStore(t *testing.T, backend *miniredis.Miniredis, windowHours int64) *redisFairUseStore {
@@ -840,5 +841,25 @@ func (s *gatedFairUseStore) awaitAdd(t *testing.T) fairUseAddCall {
 	case <-time.After(5 * time.Second):
 		t.Fatal("no shared-store commit arrived")
 		return fairUseAddCall{}
+	}
+}
+
+func TestPlaintextRemoteRedis(t *testing.T) {
+	for url, want := range map[string]bool{
+		"redis://127.0.0.1:6379":      false,
+		"redis://localhost:6379":      false,
+		"redis://[::1]:6379":          false,
+		"redis://redis.internal:6379": true,
+		"redis://10.0.0.5:6379":       true,
+		"rediss://redis.example:6380": false,
+		"unix:///var/run/redis.sock":  false,
+	} {
+		options, err := redis.ParseURL(url)
+		if err != nil {
+			t.Fatalf("ParseURL(%q): %v", url, err)
+		}
+		if got := plaintextRemoteRedis(options); got != want {
+			t.Errorf("plaintextRemoteRedis(%q) = %v, want %v", url, got, want)
+		}
 	}
 }
