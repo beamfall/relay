@@ -27,7 +27,7 @@ ISSUER_VERSION = "beamfall.local-gate-receipt-issuers/v1"
 REVOCATION_VERSION = "beamfall.local-gate-receipt-revocations/v1"
 ISSUER_REGISTRY = {
     "schemaVersion": "beamfall.local-gate-receipt-issuers/v1",
-    "currentPolicyVersion": "2026-12-11.1",
+    "currentPolicyVersion": "2026-12-12.1",
     "policies": [
         {
             "policyVersion": "2026-07-28.1",
@@ -81,11 +81,60 @@ ISSUER_REGISTRY = {
                 }
             ],
         },
+        {
+            # CORE-0787: same operator Mac issuer and key, now also scoped to
+            # relay release gates. Keeps the android-ui scope unchanged.
+            "policyVersion": "2026-12-12.1",
+            "maxAgeSeconds": 604800,
+            "maxGateDurationSeconds": 14400,
+            "clockSkewSeconds": 300,
+            "uploadAuthorities": [
+                {
+                    "authorityId": "beamfall-receipt-uploader",
+                    "keys": [
+                        {
+                            "keyId": "beamfall-receipt-uploader-2026-12",
+                            "publicKey": "BKbfF3bhmXlGM8SociUMu0w5VFeijGbBbhsAHe1GX75IdjaAya0RBOrfFdDMO5InxYVlaDhegfKZyLFgQYQYhqw",
+                            "validFrom": "2026-12-11T00:00:00.000Z",
+                            "validUntil": "2027-12-11T00:00:00.000Z",
+                        }
+                    ],
+                }
+            ],
+            "issuers": [
+                {
+                    "issuerId": "beamfall-mac-operator",
+                    "validFrom": "2026-12-11T00:00:00.000Z",
+                    "validUntil": "2027-12-11T00:00:00.000Z",
+                    "keys": [
+                        {
+                            "keyId": "beamfall-mac-operator-2026-12",
+                            "publicKey": "BLLwI9XamzlWhK5Hh5OYhCJXNnlgz6i59fd43EzfDe2aGjVfH7O3M-G-dRlZbgwP8OxX681_HUglikZPEQ-FXD0",
+                            "validFrom": "2026-12-11T00:00:00.000Z",
+                            "validUntil": "2027-12-11T00:00:00.000Z",
+                        }
+                    ],
+                    "scopes": [
+                        {
+                            "scopeId": "android-ui-release-gate",
+                            "repositories": ["beamfall/android-ui"],
+                            "commands": [["/usr/bin/make", "gate"]],
+                        },
+                        {
+                            "scopeId": "relay-release-gate",
+                            "repositories": ["beamfall/relay"],
+                            "commands": [["/usr/bin/make", "gate"]],
+                        }
+                    ],
+                    "allowedUploadAuthorityIds": ["beamfall-receipt-uploader"],
+                }
+            ],
+        },
     ],
 }
 REVOCATIONS = {
     "schemaVersion": "beamfall.local-gate-receipt-revocations/v1",
-    "policyVersion": "2026-12-11.1",
+    "policyVersion": "2026-12-12.1",
     "issuers": [],
     "keys": [],
     "receiptDigests": [],

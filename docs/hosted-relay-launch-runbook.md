@@ -18,8 +18,8 @@ path whose presented server key does not match the LAN-captured SPKI pin.
 ## Cut the `v0.1.0` Relay Image
 
 This is a human operator ceremony. Do not substitute a hosted check for the exact-head local gate,
-and do not continue while the authenticated local-gate trust store is unprovisioned. The approved
-issuer scope must name repository `beamfall/relay` and command `["/usr/bin/make","gate"]`.
+and do not continue while the authenticated local-gate trust store is unprovisioned. The enrolled
+issuer scope (`relay-release-gate`, trust policy `2026-12-12.1`) names repository `beamfall/relay` and command `["/usr/bin/make","gate"]`.
 
 Use a clean canonical `main` checkout and the workspace receipt tooling:
 
@@ -42,20 +42,20 @@ TOOLCHAIN="$(go version); $(docker version --format 'docker client={{.Client.Ver
   --receipt-toolchain "$TOOLCHAIN" \
   -- /usr/bin/make gate
 
-read -r -s LOCAL_OPERATOR_KEY_SELECTOR
-printf '%s\n' "$LOCAL_OPERATOR_KEY_SELECTOR" |
+printf '%s\n' 'beamfall local-gate receipt issuer key' |
 swift "$WORKSPACE_ROOT/script/local-gate-receipt-issue.swift" \
   --issue \
+  --key-source generic-password \
+  --keychain-account beamfall \
   --key-selector-stdin true \
   --evidence /tmp/beamfall-relay-v0.1.0-gate-evidence.json \
   --candidate-root "$RELAY_ROOT" \
   --repository beamfall/relay \
-  --issuer-id operator-signer \
-  --key-id operator-signer-2026-01 \
+  --issuer-id beamfall-mac-operator \
+  --key-id beamfall-mac-operator-2026-12 \
   --issuer-scope relay-release-gate \
-  --policy-version 2026-07-28.1 \
+  --policy-version 2026-12-12.1 \
   --output /tmp/beamfall-relay-v0.1.0-gate-receipt.json
-unset LOCAL_OPERATOR_KEY_SELECTOR
 
 python3 - \
   /tmp/beamfall-relay-v0.1.0-gate-evidence.json \
@@ -70,9 +70,9 @@ expected = {key: evidence[key] for key in (
     "host", "toolchain",
 )}
 expected.update({
-    "issuerId": "operator-signer",
+    "issuerId": "beamfall-mac-operator",
     "issuerScope": "relay-release-gate",
-    "policyVersion": "2026-07-28.1",
+    "policyVersion": "2026-12-12.1",
 })
 with open(sys.argv[2], "w", encoding="utf-8", newline="\n") as output:
     json.dump(expected, output, separators=(",", ":"), sort_keys=True)

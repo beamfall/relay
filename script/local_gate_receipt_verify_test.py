@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for the trust store embedded in local-gate-receipt-verify.py (CORE-0505)."""
+"""Tests for the trust store embedded in local-gate-receipt-verify.py (CORE-0505, CORE-0787)."""
 
 import base64
 import copy
@@ -17,11 +17,13 @@ SPEC = importlib.util.spec_from_file_location("local_gate_receipt_verify", VERIF
 verifier = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(verifier)
 
-CURRENT = "2026-12-11.1"
+CURRENT = "2026-12-12.1"
+PREVIOUS = "2026-12-11.1"
 BOOTSTRAP = "2026-07-28.1"
 ISSUER_ID = "beamfall-mac-operator"
 ISSUER_KEY_ID = "beamfall-mac-operator-2026-12"
 SCOPE_ID = "android-ui-release-gate"
+RELAY_SCOPE_ID = "relay-release-gate"
 UPLOAD_ID = "beamfall-receipt-uploader"
 UPLOAD_KEY_ID = "beamfall-receipt-uploader-2026-12"
 ISSUER_PUBLIC_KEY = (
@@ -116,13 +118,22 @@ class EmbeddedTrustStoreTest(unittest.TestCase):
         self.assertEqual(revocations["keys"], [])
         self.assertEqual(revocations["receiptDigests"], [])
 
+    def test_previous_policy_is_retained_unchanged(self):
+        previous = verifier.find_unique(
+            verifier.ISSUER_REGISTRY["policies"], "policyVersion", PREVIOUS, "policy"
+        )
+        self.assertEqual(
+            [scope["scopeId"] for scope in previous["issuers"][0]["scopes"]], [SCOPE_ID]
+        )
+        self.assertEqual(previous["issuers"][0]["keys"][0]["publicKey"], ISSUER_PUBLIC_KEY)
+
     def test_bootstrap_snapshot_is_retained_unchanged(self):
         bootstrap = verifier.find_unique(
             verifier.ISSUER_REGISTRY["policies"], "policyVersion", BOOTSTRAP, "policy"
         )
         self.assertEqual(bootstrap["issuers"], [])
         self.assertEqual(bootstrap["uploadAuthorities"], [])
-        self.assertEqual(len(verifier.ISSUER_REGISTRY["policies"]), 2)
+        self.assertEqual(len(verifier.ISSUER_REGISTRY["policies"]), 3)
 
     def test_enrolled_identities_are_exact(self):
         policy = current_policy(verifier.ISSUER_REGISTRY)
@@ -143,7 +154,12 @@ class EmbeddedTrustStoreTest(unittest.TestCase):
                     "scopeId": SCOPE_ID,
                     "repositories": ["beamfall/android-ui"],
                     "commands": [["/usr/bin/make", "gate"]],
-                }
+                },
+                {
+                    "scopeId": RELAY_SCOPE_ID,
+                    "repositories": ["beamfall/relay"],
+                    "commands": [["/usr/bin/make", "gate"]],
+                },
             ],
         )
         self.assertEqual(issuer["allowedUploadAuthorityIds"], [UPLOAD_ID])
@@ -161,8 +177,24 @@ class EmbeddedTrustStoreTest(unittest.TestCase):
         registry = verifier.validate_policy(verifier.ISSUER_REGISTRY)
         revocations = verifier.validate_revocations(verifier.REVOCATIONS)
         verifier.preflight_expected(expected_tuple(), registry, revocations)
+        verifier.preflight_expected(
+            expected_tuple(repository="beamfall/relay", issuerScope=RELAY_SCOPE_ID),
+            registry,
+            revocations,
+        )
         refused = {
-            "repository is outside issuer scope": expected_tuple(repository="beamfall/relay"),
+            "relay receipt claiming the android-ui scope": expected_tuple(
+                repository="beamfall/relay"
+            ),
+            "android-ui receipt claiming the relay scope": expected_tuple(
+                issuerScope=RELAY_SCOPE_ID
+            ),
+            "relay scope with a non-gate command": expected_tuple(
+                repository="beamfall/relay",
+                issuerScope=RELAY_SCOPE_ID,
+                command=["/usr/bin/make", "gate-fast"],
+            ),
+            "repository is outside issuer scope": expected_tuple(repository="beamfall/core"),
             "command is outside issuer scope": expected_tuple(
                 command=["/usr/bin/make", "gate-fast"]
             ),
@@ -196,6 +228,33 @@ class EmbeddedTrustStoreTest(unittest.TestCase):
         )
         self.assertTrue(result["authorized"])
         self.assertEqual(result["repository"], "beamfall/android-ui")
+
+    def test_relay_scope_receipt_verifies_and_cross_scope_is_refused(self):
+        registry = copy.deepcopy(verifier.ISSUER_REGISTRY)
+        current_policy(registry)["issuers"][0]["keys"][0]["publicKey"] = public_key_text(
+            TEST_SCALAR
+        )
+        now = ENDED_AT + dt.timedelta(minutes=1)
+        expected = expected_tuple(repository="beamfall/relay", issuerScope=RELAY_SCOPE_ID)
+        result = verifier.verify_receipt(
+            signed_receipt(TEST_SCALAR, expected), expected, registry, verifier.REVOCATIONS, now
+        )
+        self.assertTrue(result["authorized"])
+        self.assertEqual(result["repository"], "beamfall/relay")
+        for crossed in (
+            expected_tuple(repository="beamfall/relay"),
+            expected_tuple(issuerScope=RELAY_SCOPE_ID),
+            expected_tuple(repository="beamfall/relay", issuerScope="unknown-release-gate"),
+        ):
+            with self.subTest(crossed["repository"], scope=crossed["issuerScope"]):
+                with self.assertRaises(verifier.VerificationError):
+                    verifier.verify_receipt(
+                        signed_receipt(TEST_SCALAR, crossed),
+                        crossed,
+                        registry,
+                        verifier.REVOCATIONS,
+                        now,
+                    )
 
     def test_receipt_before_key_validity_is_refused(self):
         registry = copy.deepcopy(verifier.ISSUER_REGISTRY)
