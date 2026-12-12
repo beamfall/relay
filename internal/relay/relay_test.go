@@ -845,7 +845,7 @@ func TestRedactConnectionLogsDefaultRedactsWrappedHostedVerifier(t *testing.T) {
 			},
 		},
 		StreamCap: 4,
-		Logger:    slog.New(slog.NewTextHandler(&logs, nil)),
+		Logger:    slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
 	})
 	defer node.Close()
 
@@ -1560,7 +1560,7 @@ func TestMetadataRetentionConformance(t *testing.T) {
 			Hostnames: []string{testHost},
 		},
 		StreamCap:            4,
-		Logger:               slog.New(slog.NewTextHandler(&logs, nil)),
+		Logger:               slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
 		RedactConnectionLogs: &redactLogs,
 	})
 	defer node.Close()

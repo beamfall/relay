@@ -1763,9 +1763,9 @@ func (s *Server) handlePublicConn(ctx context.Context, conn net.Conn) {
 	s.metrics.streamsActive.Add(1)
 	defer s.metrics.streamsActive.Add(-1)
 	if s.redactConnLogs {
-		s.logger.Info("stream opened")
+		s.logger.Debug("stream opened")
 	} else {
-		s.logger.Info("stream opened", "host", result.ServerName, "carrier", carrier.id, "remote", conn.RemoteAddr())
+		s.logger.Debug("stream opened", "host", result.ServerName, "carrier", carrier.id, "remote", conn.RemoteAddr())
 	}
 
 	clientReader := io.MultiReader(bytesReader(result.Prefix), conn)
