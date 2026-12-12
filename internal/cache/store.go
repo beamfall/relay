@@ -1,3 +1,5 @@
+//go:build !windows
+
 package cache
 
 import (
@@ -17,15 +19,6 @@ import (
 
 	"golang.org/x/sys/unix"
 )
-
-const DefaultTenantCapBytes int64 = 25 * 1024 * 1024 * 1024
-
-// defaultSweepEvery is how many Store.Put calls (across all tenants) elapse
-// between amortized expiry sweeps when SweepEvery is unset.
-const defaultSweepEvery = 64
-
-var ErrQuotaExceeded = errors.New("quota_exceeded")
-var ErrStoreClosed = errors.New("cache store is closed")
 
 type Store struct {
 	Root            string
@@ -64,19 +57,6 @@ type Store struct {
 	onReadBlob             func()
 }
 
-type Entry struct {
-	Bytes       []byte
-	ContentType string
-	ExpiresAt   time.Time
-}
-
-type StreamEntry struct {
-	Body        io.ReadCloser
-	Size        int64
-	ContentType string
-	ExpiresAt   time.Time
-}
-
 type segmentStream struct {
 	file      *os.File
 	limited   io.Reader
@@ -106,23 +86,6 @@ func (s *Store) maxBlobBytes() int64 {
 		return s.TenantCapBytes
 	}
 	return capBytes
-}
-
-type QuotaState struct {
-	UsedBytes int64
-	CapBytes  int64
-}
-
-type InventoryEntry struct {
-	Segment     string
-	Bytes       int64
-	ContentType string
-	ExpiresAt   time.Time
-}
-
-type Inventory struct {
-	Entries []InventoryEntry
-	Quota   QuotaState
 }
 
 func NewStore(root string, key []byte, tenantCapBytes int64) (*Store, error) {

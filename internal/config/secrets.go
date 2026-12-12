@@ -5,10 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"strings"
-
-	"golang.org/x/sys/unix"
 )
 
 const maxSecretFileBytes = 64 * 1024
@@ -22,9 +19,9 @@ func SecretFromEnvOrFile(envValue, filePath string) ([]byte, error) {
 	if filePath == "" {
 		return nil, errors.New("secret env value or file path is required")
 	}
-	// Open once and validate the same file descriptor we read. O_NONBLOCK
-	// prevents a non-regular file such as a FIFO from blocking before Stat.
-	file, err := os.OpenFile(filePath, os.O_RDONLY|unix.O_NONBLOCK, 0)
+	// Open once and validate the same file descriptor we read. The per-OS
+	// opener keeps a non-regular file such as a FIFO from blocking before Stat.
+	file, err := openSecretFile(filePath)
 	if err != nil {
 		return nil, fmt.Errorf("open secret file: %w", err)
 	}
@@ -36,7 +33,7 @@ func SecretFromEnvOrFile(envValue, filePath string) ([]byte, error) {
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("secret file %s must be a regular file", filePath)
 	}
-	if info.Mode().Perm()&0o077 != 0 {
+	if secretModeTooOpen(info.Mode()) {
 		return nil, fmt.Errorf("secret file %s must not be readable by group or others", filePath)
 	}
 	if info.Size() > maxSecretFileBytes {

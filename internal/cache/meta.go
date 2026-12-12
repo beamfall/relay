@@ -1,3 +1,5 @@
+//go:build !windows
+
 package cache
 
 import (
@@ -19,15 +21,6 @@ import (
 type sharedUsageCache struct {
 	mu   sync.Mutex
 	used map[string]int64
-}
-
-const cacheCopyBufSize = 32 * 1024
-
-var cacheCopyBufPool = sync.Pool{
-	New: func() any {
-		buf := make([]byte, cacheCopyBufSize)
-		return &buf
-	},
 }
 
 type verifiedDirectory struct {
@@ -217,8 +210,6 @@ func (s *Store) readDirectory(path string) ([]os.DirEntry, error) {
 	defer func() { _ = dir.Close() }()
 	return dir.ReadDir(-1)
 }
-
-var errShortPushBody = errors.New("short cache push body")
 
 func copyExactWithSHA256(dst io.Writer, src io.Reader, size int64) (string, error) {
 	hasher := sha256.New()

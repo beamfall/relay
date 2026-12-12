@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -63,6 +64,18 @@ type LatencyOptions struct {
 	// home's carrier, and writes what that client needs into the directory. See
 	// writeExternalCarrierFiles.
 	ExternalCarrierDir string
+	// ListenHost is the interface address the carrier listeners (TCP and QUIC)
+	// and the fake home server bind, and the host written into the external
+	// carrier files. Empty means 127.0.0.1. Set it to a LAN address only to let
+	// an outside client on another machine reach this run.
+	ListenHost string
+}
+
+func (o LatencyOptions) listenHost() string {
+	if o.ListenHost == "" {
+		return "127.0.0.1"
+	}
+	return o.ListenHost
 }
 
 // LatencyResult is the control stream's round-trip latency through the relay:
@@ -181,7 +194,7 @@ func RunLatency(ctx context.Context, opts LatencyOptions) (LatencyResult, error)
 	defer cancel()
 
 	var mediaBytes atomic.Int64
-	home, roots, err := startEchoHome(ctx, &mediaBytes)
+	home, roots, err := startEchoHome(ctx, &mediaBytes, opts.listenHost())
 	if err != nil {
 		return LatencyResult{}, fmt.Errorf("start home server: %w", err)
 	}
@@ -193,7 +206,7 @@ func RunLatency(ctx context.Context, opts LatencyOptions) (LatencyResult, error)
 	if err != nil {
 		return LatencyResult{}, err
 	}
-	carrierListen := fmt.Sprintf("127.0.0.1:%d", opts.CarrierPort)
+	carrierListen := net.JoinHostPort(opts.listenHost(), strconv.Itoa(opts.CarrierPort))
 	node, err := startRelay(ctx, relay.Config{
 		PublicAddr:  "127.0.0.1:0",
 		CarrierAddr: carrierListen,
@@ -440,7 +453,7 @@ func drain(conn net.Conn, total *atomic.Int64) error {
 // startEchoHome is the fake home server. The first byte of each stream picks
 // its role: echo for the control stream, or a media stream that sends and
 // discards as fast as it can.
-func startEchoHome(ctx context.Context, mediaBytes *atomic.Int64) (net.Listener, *x509.CertPool, error) {
+func startEchoHome(ctx context.Context, mediaBytes *atomic.Int64, host string) (net.Listener, *x509.CertPool, error) {
 	cert, err := selfSignedCert(latencyHost)
 	if err != nil {
 		return nil, nil, err
@@ -451,7 +464,7 @@ func startEchoHome(ctx context.Context, mediaBytes *atomic.Int64) (net.Listener,
 	}
 	roots := x509.NewCertPool()
 	roots.AddCert(leaf)
-	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+	ln, err := tls.Listen("tcp", net.JoinHostPort(host, "0"), &tls.Config{
 		Certificates: []tls.Certificate{cert},
 		MinVersion:   tls.VersionTLS13,
 	})
