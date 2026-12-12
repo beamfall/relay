@@ -46,6 +46,7 @@ func main() {
 		linkMbps     = flag.Float64("link-mbps", 20, "latency mode: emulated carrier link rate in megabits per second")
 		linkDelay    = flag.Duration("link-delay", 10*time.Millisecond, "latency mode: emulated one-way carrier link delay")
 		mediaStreams = flag.Int("media-streams", 1, "latency mode: bulk streams saturating the carrier")
+		listenHost   = flag.String("listen-host", "127.0.0.1", "latency mode: interface address for the carrier listeners and the fake home server; leave the loopback default unless the outside carrier runs on another machine")
 		externalLink = flag.Bool("external-link", false, "latency mode: no emulated link; the carrier is shaped outside the process (script/netem-latency.sh)")
 		carrierPort  = flag.Int("carrier-port", 0, "latency mode: fixed relay carrier port, TCP and UDP, for an outside shaper to match (0 picks free ports)")
 		carrierDir   = flag.String("external-carrier-dir", "", "latency mode: wait for an outside tunnel client (core's) as the carrier instead of starting this repository's; the files it needs are written to this directory")
@@ -63,6 +64,7 @@ func main() {
 			MediaStreams: *mediaStreams,
 			ExternalLink: *externalLink,
 			CarrierPort:  *carrierPort,
+			ListenHost:   *listenHost,
 
 			ExternalCarrierDir: *carrierDir,
 		}

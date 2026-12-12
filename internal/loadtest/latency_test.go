@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -330,5 +331,26 @@ func TestAutoTransportReachesQUICAtTheCarrierAddress(t *testing.T) {
 
 	if _, err := RunLatency(context.Background(), LatencyOptions{Transport: tunnel.TransportAuto, Duration: time.Millisecond}); err == nil {
 		t.Fatal("auto transport accepted an emulated link")
+	}
+}
+
+func TestListenHostDefaultsToLoopbackAndBindsASetHost(t *testing.T) {
+	if got := (LatencyOptions{}).listenHost(); got != "127.0.0.1" {
+		t.Fatalf("default listen host = %q, want 127.0.0.1", got)
+	}
+	if got := (LatencyOptions{ListenHost: "127.0.0.2"}).listenHost(); got != "127.0.0.2" {
+		t.Fatalf("set listen host = %q, want 127.0.0.2", got)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var media atomic.Int64
+	ln, _, err := startEchoHome(ctx, &media, "127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close() //nolint:errcheck // test listener.
+	host, _, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil || host != "127.0.0.1" {
+		t.Fatalf("home bound %q (%v), want 127.0.0.1", ln.Addr(), err)
 	}
 }
