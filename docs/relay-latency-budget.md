@@ -90,10 +90,13 @@ Limits of what ships:
   home server uses its own tunnel client**, which sends the media. It has the same bound on Linux
   and macOS from CORE-2282 (measured below); a home server older than that is bounded only in the
   relay-to-home direction.
-- **Windows has no bound**, in the relay or in core's tunnel client: Windows has no
-  `TCP_NOTSENT_LOWAT`. A home server on Windows using the TLS/TCP carrier still queues accepted
-  media ahead of control streams. It has not been measured there; the Linux "before" rows are the
-  nearest indication. CORE-2291 tracks it.
+- **Windows is bounded but not measured.** Windows has no `TCP_NOTSENT_LOWAT`, and `SO_SNDBUF`
+  would also cap bytes in flight, so there each write first waits until the bytes written less
+  the bytes `SIO_TCP_INFO` reports sent (`TCP_INFO_v0` `BytesOut` minus `BytesRetrans`) are no more
+  than 16 KiB, polled as on macOS, in the relay and in core's tunnel client (CORE-2291). It needs
+  Windows 10 1703 or later; on an older system the query fails and the connection stays unbounded.
+  The Windows tests and a Windows measurement with core's client as the media sender have not been
+  run yet, so the Linux "before" rows remain the only indication of the effect size.
 
 ## Measurements
 
@@ -294,4 +297,4 @@ it, so the end-to-end figure comes from the loadgen run above, not from these se
 
 - A client on the TLS/TCP fallback is over the budget under real loss. Nothing on the TCP carrier
   fixes that; the remedy is letting UDP through to the relay.
-- Windows has no unsent-backlog bound on the fallback (CORE-2291).
+- The Windows unsent-backlog bound on the fallback is implemented but not measured on Windows (CORE-2291).
