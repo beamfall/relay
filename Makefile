@@ -80,7 +80,7 @@ makefile-cache-isolation:
 
 # CORE-0505: the embedded local-gate receipt trust store stays valid and scoped.
 receipt-verifier-test:
-	python3 -I script/local_gate_receipt_verify_test.py
+	python3 -I -B script/local_gate_receipt_verify_test.py
 
 # CORE-1516: this public tree must not cite private paths (agent-memory notes,
 # untracked evidence files, private sibling repos).
