@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"io"
 	"net"
 	"syscall"
 	"testing"
@@ -25,12 +26,19 @@ func sndbuf(t *testing.T, conn *net.TCPConn) int {
 	return got
 }
 
+func closeSendBufferFixture(t *testing.T, c io.Closer) {
+	t.Helper()
+	if err := c.Close(); err != nil {
+		t.Errorf("close socket fixture: %v", err)
+	}
+}
+
 func TestCapPublicSendBufferBoundsSocketSendBuffer(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
+	defer closeSendBufferFixture(t, ln)
 	accepted := make(chan net.Conn, 1)
 	go func() {
 		c, _ := ln.Accept()
@@ -40,9 +48,9 @@ func TestCapPublicSendBufferBoundsSocketSendBuffer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer client.Close()
+	defer closeSendBufferFixture(t, client)
 	server := <-accepted
-	defer server.Close()
+	defer closeSendBufferFixture(t, server)
 
 	capPublicSendBuffer(server)
 	// Linux reports twice the requested size; allow that and nothing near the
@@ -54,7 +62,7 @@ func TestCapPublicSendBufferBoundsSocketSendBuffer(t *testing.T) {
 
 func TestCapPublicSendBufferIgnoresNonTCP(t *testing.T) {
 	a, b := net.Pipe()
-	defer a.Close()
-	defer b.Close()
+	defer closeSendBufferFixture(t, a)
+	defer closeSendBufferFixture(t, b)
 	capPublicSendBuffer(a) // must not panic
 }
