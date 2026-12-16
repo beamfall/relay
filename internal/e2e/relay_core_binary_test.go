@@ -151,7 +151,7 @@ func TestRelayCoreRealBinaryE2E(t *testing.T) {
 	assertRelayLogClean(t, relayLog, leakNeedles)
 
 	t.Run("ambient_remote_over_relay", func(t *testing.T) {
-		assertAmbientRemoteOverRelay(t, ctx, client, publicHost)
+		assertAmbientRemoteOverRelay(t, ctx, client, publicHost, eventsResp.Body)
 	})
 
 	// The legs below need core to mint a fresh single-use v2 token per dial and

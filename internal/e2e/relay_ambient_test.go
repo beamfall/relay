@@ -8,12 +8,11 @@ import (
 	"net/http"
 	"strings"
 	"testing"
-	"time"
 )
 
 // relayGraphQL posts one GraphQL body through the relay as the E2E device and
 // returns the named field of the result.
-func relayGraphQL(t *testing.T, ctx context.Context, client *http.Client, publicHost, body, field string) json.RawMessage {
+func relayGraphQL(t *testing.T, ctx context.Context, client *http.Client, publicHost, session, body, field string) json.RawMessage {
 	t.Helper()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+publicHost+"/api/graphql", strings.NewReader(body))
 	if err != nil {
@@ -21,6 +20,7 @@ func relayGraphQL(t *testing.T, ctx context.Context, client *http.Client, public
 	}
 	req.Header.Set("Content-Type", "application/json")
 	authorizeRelayE2EDevice(req)
+	req.Header.Set("X-Beamfall-Session", session)
 	resp, err := client.Do(req)
 	if err != nil {
 		t.Fatalf("graphql %s through relay: %v", field, err)
@@ -43,43 +43,31 @@ func relayGraphQL(t *testing.T, ctx context.Context, client *http.Client, public
 // assertAmbientRemoteOverRelay drives the CORE-2990 Ambient remote through the
 // relay alone: it forms and joins a group, starts a slide timeline, skips with
 // a remote slideAction and reads both slide frames off the events stream.
-func assertAmbientRemoteOverRelay(t *testing.T, ctx context.Context, client *http.Client, publicHost string) {
+func assertAmbientRemoteOverRelay(t *testing.T, ctx context.Context, client *http.Client, publicHost string, events io.Reader) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+publicHost+"/api/events", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	authorizeRelayE2EDevice(req)
-	resp, err := client.Do(req)
-	if err != nil {
-		t.Fatalf("events stream through relay: %v", err)
-	}
-	defer resp.Body.Close() //nolint:errcheck // test response cleanup.
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("events stream status = %d, want 200", resp.StatusCode)
-	}
-
+	// Only the TV joins. The same Profile's second session drives it remotely.
+	const tv, remote = "session-revealed", "session-default"
 	var group struct {
 		GroupID string `json:"groupID"`
 	}
-	formed := relayGraphQL(t, ctx, client, publicHost, `{"query":"mutation { formGroup { groupID } }"}`, "formGroup")
+	formed := relayGraphQL(t, ctx, client, publicHost, tv, `{"query":"mutation { formGroup { groupID } }"}`, "formGroup")
 	if err := json.Unmarshal(formed, &group); err != nil || group.GroupID == "" {
 		t.Fatalf("formGroup = %s (%v)", formed, err)
 	}
 	id := group.GroupID
-	relayGraphQL(t, ctx, client, publicHost, `{"query":"mutation J($groupID: String!, $clockOffsetMS: Int!, $renderLatencyMS: Int!){ joinGroup(groupID:$groupID, clockOffsetMS:$clockOffsetMS, renderLatencyMS:$renderLatencyMS){ groupID } }",`+
+	relayGraphQL(t, ctx, client, publicHost, tv, `{"query":"mutation J($groupID: String!, $clockOffsetMS: Int!, $renderLatencyMS: Int!){ joinGroup(groupID:$groupID, clockOffsetMS:$clockOffsetMS, renderLatencyMS:$renderLatencyMS){ groupID } }",`+
 		`"variables":{"groupID":"`+id+`","clockOffsetMS":0,"renderLatencyMS":0}}`, "joinGroup")
-	relayGraphQL(t, ctx, client, publicHost, `{"query":"mutation T($groupID: String!, $item: String!){ transitionGroup(groupID:$groupID, item:$item){ groupID } }",`+
-		`"variables":{"groupID":"`+id+`","item":"media-alpha","slideIndex":0,"intervalMS":60000,"fadeMS":1000,"slideItems":["media-alpha","media-archive"]}}`, "transitionGroup")
-	relayGraphQL(t, ctx, client, publicHost, `{"query":"mutation S($groupID: String!, $slideAction: String!){ transitionGroup(groupID:$groupID, slideAction:$slideAction){ groupID item presentAtMS } }",`+
-		`"variables":{"groupID":"`+id+`","slideAction":"next"}}`, "transitionGroup")
+	relayGraphQL(t, ctx, client, publicHost, tv, `{"query":"mutation T($groupID: String!, $item: String!){ transitionGroup(groupID:$groupID, item:$item){ groupID } }",`+
+		`"variables":{"groupID":"`+id+`","item":"media-archive","slideIndex":0,"intervalMS":60000,"fadeMS":1000,"slideItems":["media-archive","media-alpha"]}}`, "transitionGroup")
 
-	// Read the two transitions in order. The request deadline also bounds a
-	// blocked stream read, so no background reader can outlive the test.
-	sc := bufio.NewScanner(resp.Body)
-	for index, item := range []string{"media-alpha", "media-archive"} {
+	// Use the parent's only stream. Until Core registers it, transitions
+	// go to the replayable outbox. A second listener could miss that window.
+	sc := bufio.NewScanner(events)
+	for index, item := range []string{"media-archive", "media-alpha"} {
+		if index == 1 {
+			relayGraphQL(t, ctx, client, publicHost, remote, `{"query":"mutation S($groupID: String!, $slideAction: String!){ transitionGroup(groupID:$groupID, slideAction:$slideAction){ groupID item presentAtMS } }",`+
+				`"variables":{"groupID":"`+id+`","slideAction":"next"}}`, "transitionGroup")
+		}
 		for {
 			if !sc.Scan() {
 				t.Fatalf("stream ended waiting for slide %d: %v", index, sc.Err())
