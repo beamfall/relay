@@ -34,7 +34,7 @@ func relayGraphQL(t *testing.T, ctx context.Context, client *http.Client, public
 		Data   map[string]json.RawMessage `json:"data"`
 		Errors []json.RawMessage          `json:"errors"`
 	}
-	if err := json.Unmarshal(data, &out); err != nil || len(out.Errors) != 0 || out.Data[field] == nil {
+	if err := json.Unmarshal(data, &out); err != nil || resp.StatusCode != http.StatusOK || len(out.Errors) != 0 || out.Data[field] == nil || string(out.Data[field]) == "null" {
 		t.Fatalf("graphql %s status %d: %s (%v)", field, resp.StatusCode, data, err)
 	}
 	return out.Data[field]
@@ -53,20 +53,13 @@ func assertAmbientRemoteOverRelay(t *testing.T, ctx context.Context, client *htt
 	}
 	authorizeRelayE2EDevice(req)
 	resp, err := client.Do(req)
-	if err != nil || resp.StatusCode != http.StatusOK {
+	if err != nil {
 		t.Fatalf("events stream through relay: %v", err)
 	}
 	defer resp.Body.Close() //nolint:errcheck // test response cleanup.
-	frames := make(chan string, 8)
-	go func() {
-		defer close(frames)
-		sc := bufio.NewScanner(resp.Body)
-		for sc.Scan() {
-			if line := sc.Text(); strings.Contains(line, `"slides":true`) {
-				frames <- line
-			}
-		}
-	}()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("events stream status = %d, want 200", resp.StatusCode)
+	}
 
 	var group struct {
 		GroupID string `json:"groupID"`
@@ -83,17 +76,37 @@ func assertAmbientRemoteOverRelay(t *testing.T, ctx context.Context, client *htt
 	relayGraphQL(t, ctx, client, publicHost, `{"query":"mutation S($groupID: String!, $slideAction: String!){ transitionGroup(groupID:$groupID, slideAction:$slideAction){ groupID item presentAtMS } }",`+
 		`"variables":{"groupID":"`+id+`","slideAction":"next"}}`, "transitionGroup")
 
-	for want := 1; want <= 2; want++ {
-		select {
-		case frame, ok := <-frames:
+	// Read the two transitions in order. The request deadline also bounds a
+	// blocked stream read, so no background reader can outlive the test.
+	sc := bufio.NewScanner(resp.Body)
+	for index, item := range []string{"media-alpha", "media-archive"} {
+		for {
+			if !sc.Scan() {
+				t.Fatalf("stream ended waiting for slide %d: %v", index, sc.Err())
+			}
+			data, ok := strings.CutPrefix(sc.Text(), "data: ")
 			if !ok {
-				t.Fatalf("events stream closed after %d slide frames", want-1)
+				continue
 			}
-			if !strings.Contains(frame, id) {
-				t.Fatalf("slide frame %d names another group: %s", want, frame)
+			var event struct {
+				Payload struct {
+					Slides     bool
+					GroupID    string
+					SlideIndex int
+					Item       string
+				}
 			}
-		case <-ctx.Done():
-			t.Fatalf("slide frame %d never crossed the relay", want)
+			if err := json.Unmarshal([]byte(data), &event); err != nil {
+				t.Fatal(err)
+			}
+			frame := event.Payload
+			if !frame.Slides {
+				continue
+			}
+			if frame.GroupID != id || frame.SlideIndex != index || frame.Item != item {
+				t.Fatalf("slide %d = %+v, want group %s item %s", index, frame, id, item)
+			}
+			break
 		}
 	}
 }
