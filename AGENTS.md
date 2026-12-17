@@ -5,8 +5,11 @@
 
 > **Documentation:** before adding, moving, or archiving any doc, follow the workspace
 > [documentation governance](../DOCUMENTATION-GOVERNANCE.md) (doc map: [`../DOCS.md`](../DOCS.md)).
-> The only active work source is the core ticket queue; handoffs, artifacts, and agent notes are
-> reference only.
+> The only active work source is the Core Corvint Tasks queue (`queue:core:main`).
+> Handoffs, artifacts and agent notes are reference only.
+
+Keep the relay byte-blind. Route by SNI and preserve end-to-end TLS between the client
+and the home server. See [README.md](README.md) for the transport boundaries.
 
 ## Testing contract (ADR-0121 §8)
 
@@ -17,7 +20,7 @@ A tier is listed only if its blocking smoke test actually runs in `make gate` �
     protocol-interop tests run here under the race detector).
   - Static — `go vet ./...` + `golangci-lint run ./...`.
   - Dependency/release hermeticity — nested `relaytoken` vet/tests, a clean-tree
-    credential-free `GOPROXY=off` build/vet/test, and the release `docker build`.
+    credential-free `GOPROXY=off` build/vet/test, and the Buildx release image (`make release-image`).
 - **Coverage floor:** total-coverage floor enforced in `make cover` (`COVERAGE_FLOOR`); the gate REDs
   if total drops below it.
 - **Nightly tiers:** load/soak (`make soak`, `cmd/relay-loadgen`) — not in the PR gate.
@@ -27,7 +30,7 @@ A tier is listed only if its blocking smoke test actually runs in `make gate` �
 
 ## Corvint context
 
-Before editing, read `corvint context "<task>"` or `corvint impact <path>...`; before choosing tests,
+Before editing, read `corvint context --path <path>` or `corvint impact <path>...`; before choosing tests,
 run `corvint affected --base <origin/main sha>`. **Verify:** `make gate`.
 
 ## Hermetic relaytoken dependency
