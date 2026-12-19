@@ -139,7 +139,8 @@ Nothing terminates public TLS in front of `relayd`. The public listener (TCP/443
 file maps it to `:8443` in the container, and the systemd unit binds `:443` directly) peeks the
 ClientHello for SNI and splices the bytes, so the client and the home server negotiate the key
 exchange end to end. Forward TCP/443 at layer 4 only (port mapping, NAT, or a TCP-mode load
-balancer), which takes no part in the key exchange. Do not put a TLS-terminating proxy in front
+balancer), which takes no part in the key exchange. Whether that public exchange is hybrid
+post-quantum depends on the client and the home server, not on the relay. Do not put a TLS-terminating proxy in front
 of `relayd`: it would break SNI routing and decrypt traffic the relay is meant never to see.
 
 Both carriers (TLS/TCP and QUIC on `9443`) leave Go's `CurvePreferences` unset, so they
