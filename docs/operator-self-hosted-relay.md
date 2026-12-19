@@ -133,6 +133,28 @@ can opt into those fields with `--redact-connection-logs=false` or
 `RELAYD_REDACT_CONNECTION_LOGS=false`. Logs must not include tunnel token bytes or relayed payload
 bytes.
 
+### Post-quantum Key Exchange
+
+Nothing terminates public TLS in front of `relayd`. The public listener (`:8443`, published on
+TCP/443 by the Compose file and the systemd unit) peeks the ClientHello for SNI and splices the
+bytes, so the client and the home server negotiate the key exchange end to end. Forward TCP/443
+at layer 4 only (port mapping, NAT, or a TCP-mode load balancer); a TLS-terminating proxy in
+front of `relayd` would break SNI routing and expose plaintext. If you put any TLS terminator in
+the path anyway, it must offer the hybrid `X25519MLKEM768` key exchange.
+
+Both carriers (TLS/TCP and QUIC on `9443`) leave Go's `CurvePreferences` unset, so they
+negotiate `X25519MLKEM768`. Recorded carrier traffic therefore resists later decryption by a
+quantum computer. `TestCarrierTLSNegotiatesHybridPostQuantumKeyExchange` checks this for both
+carriers, including the pinned quic-go release. Do not set `GODEBUG=tlsmlkem=0` in the relay's
+environment.
+
+Hosted relay tokens are signed with Ed25519 (`relaytoken`). A quantum computer could forge such
+signatures, but past tokens cannot be decrypted, and their short lifetimes limit the exposure.
+The move to a post-quantum signature is tracked with the other Beamfall signature migrations in
+CORE-4592. Until then, rotate the signing key with a new `kid`: the verifier selects keys by
+`kid`, so old and new keys can overlap during cutover. Self-hosted relays default to HMAC tokens
+(`RELAYD_TOKEN_MODE=hmac`), which a quantum computer does not break.
+
 ### Log Retention
 
 The published operational-log retention window for this deployment is **24 hours**

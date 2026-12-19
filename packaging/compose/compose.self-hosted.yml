@@ -17,6 +17,10 @@ services:
         max-file: "3"
     ports:
       # Public clients should reach external TCP/443; relayd listens on :8443 in-container.
+      # No TLS terminator sits in front: relayd routes by SNI and passes TLS through, so the
+      # client and home server negotiate the (hybrid post-quantum) key exchange end to end.
+      # Forward this port at layer 4 only — see "Post-quantum Key Exchange" in
+      # docs/operator-self-hosted-relay.md.
       - "${RELAYD_PUBLIC_PORT:-443}:8443"
       # Docker's iptables/DNAT integration bypasses host firewalls (ufw, firewalld) for
       # published ports, so a bare host:port mapping here would expose the carrier port to

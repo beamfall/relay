@@ -73,6 +73,10 @@ func TestBuildCarrierTLSConfig(t *testing.T) {
 		if cfg.MinVersion != tls.VersionTLS13 {
 			t.Fatalf("MinVersion = %x, want TLS 1.3", cfg.MinVersion)
 		}
+		// Pinning curves would drop the default hybrid X25519MLKEM768 key exchange.
+		if len(cfg.CurvePreferences) != 0 {
+			t.Fatalf("CurvePreferences = %v, want empty so crypto/tls offers hybrid post-quantum key exchange", cfg.CurvePreferences)
+		}
 	})
 
 	t.Run("insecure flag disables verification", func(t *testing.T) {
