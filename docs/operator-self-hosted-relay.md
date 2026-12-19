@@ -148,11 +148,14 @@ quantum computer. `TestCarrierTLSNegotiatesHybridPostQuantumKeyExchange` checks 
 carriers, including the pinned quic-go release. Do not set `GODEBUG=tlsmlkem=0` in the relay's
 environment.
 
-Hosted relay tokens are signed with Ed25519 (`relaytoken`). A quantum computer could forge such
-signatures, but past tokens cannot be decrypted, and their short lifetimes limit the exposure.
+Hosted relay tokens are signed with Ed25519 (`relaytoken`). A signature hides nothing, so
+recorded tokens give an attacker nothing to decrypt later. A quantum computer that recovers the
+signing key could, however, mint fresh tokens with any timestamps and nonce for as long as the
+relay trusts that key; the 24-hour token lifetime limits replay of captured tokens, not forgery.
 The move to a post-quantum signature is tracked with the other Beamfall signature migrations in
-CORE-4592. Until then, rotate the signing key with a new `kid`: the verifier selects keys by
-`kid`, so old and new keys can overlap during cutover. Self-hosted relays default to HMAC tokens
+CORE-4592. Until then, rotate the signing key on a schedule: the verifier selects keys by `kid`,
+so a new key can overlap the old one during a planned cutover. Remove a key you suspect is
+compromised from the relay's trusted set at once; waiting for tokens to expire does not help. Self-hosted relays default to HMAC tokens
 (`RELAYD_TOKEN_MODE=hmac`), which a quantum computer does not break.
 
 ### Log Retention
