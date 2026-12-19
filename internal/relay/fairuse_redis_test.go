@@ -481,7 +481,12 @@ func TestFairUseEvictionAndShutdownOwnWorkers(t *testing.T) {
 		limiter.store = store
 		outboxPath := testFairUseOutboxPath(t)
 		limiter.outbox = openTestFairUseOutbox(t, outboxPath)
-		limiter.finalFlushTimeout = 25 * time.Millisecond
+		// With an outbox, a failed final flush spools at once instead of
+		// waiting, so this deadline does not lengthen the test. It must outlast
+		// the outbox fsyncs, though: close() skips the replay that makes each
+		// tunnel's second attempt once the shared deadline has passed, and
+		// 25ms was too short under gate load.
+		limiter.finalFlushTimeout = 5 * time.Second
 		usages := []*tunnelUsage{
 			limiter.tunnel("outage-a"),
 			limiter.tunnel("outage-b"),
