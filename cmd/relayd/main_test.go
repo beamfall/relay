@@ -177,6 +177,18 @@ func TestMaxPublicConnsEnvDefault(t *testing.T) {
 	}
 }
 
+// TestBuildRelayConfigKeepsDefaultKeyExchanges guards the carrier's hybrid
+// X25519MLKEM768 key exchange: pinning CurvePreferences would drop it.
+func TestBuildRelayConfigKeepsDefaultKeyExchanges(t *testing.T) {
+	cfg := buildRelayConfig(relaydFlags{})
+	if cfg.CarrierTLSConfig.MinVersion != tls.VersionTLS13 {
+		t.Fatalf("carrier MinVersion = %x, want TLS 1.3", cfg.CarrierTLSConfig.MinVersion)
+	}
+	if len(cfg.CarrierTLSConfig.CurvePreferences) != 0 {
+		t.Fatalf("carrier CurvePreferences = %v, want empty", cfg.CarrierTLSConfig.CurvePreferences)
+	}
+}
+
 // TestBuildRelayConfigRunLoopFields verifies that run-loop-critical fields
 // (shutdown grace, rate limits, fair-use config) survive the flag→Config mapping
 // without truncation or silent zero-out.

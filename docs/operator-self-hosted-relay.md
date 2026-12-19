@@ -133,6 +133,32 @@ can opt into those fields with `--redact-connection-logs=false` or
 `RELAYD_REDACT_CONNECTION_LOGS=false`. Logs must not include tunnel token bytes or relayed payload
 bytes.
 
+### Post-quantum Key Exchange
+
+Nothing terminates public TLS in front of `relayd`. The public listener (TCP/443: the Compose
+file maps it to `:8443` in the container, and the systemd unit binds `:443` directly) peeks the
+ClientHello for SNI and splices the bytes, so the client and the home server negotiate the key
+exchange end to end. Forward TCP/443 at layer 4 only (port mapping, NAT, or a TCP-mode load
+balancer), which takes no part in the key exchange. Whether that public exchange is hybrid
+post-quantum depends on the client and the home server, not on the relay. Do not put a TLS-terminating proxy in front
+of `relayd`: it would break SNI routing and decrypt traffic the relay is meant never to see.
+
+Both carriers (TLS/TCP and QUIC on `9443`) leave Go's `CurvePreferences` unset, so they
+negotiate `X25519MLKEM768`. Recorded carrier traffic therefore resists later decryption by a
+quantum computer. `TestCarrierTLSNegotiatesHybridPostQuantumKeyExchange` checks this for both
+carriers, including the pinned quic-go release. Do not set `GODEBUG=tlsmlkem=0` in the relay's
+environment.
+
+Hosted relay tokens are signed with Ed25519 (`relaytoken`). A signature hides nothing, so
+recorded tokens give an attacker nothing to decrypt later. A quantum computer that recovers the
+signing key could, however, mint fresh tokens with any timestamps and nonce for as long as the
+relay trusts that key; the 24-hour token lifetime limits replay of captured tokens, not forgery.
+The move to a post-quantum signature is tracked with the other Beamfall signature migrations in
+CORE-4592. Until then, rotate the signing key on a schedule: the verifier selects keys by `kid`,
+so a new key can overlap the old one during a planned cutover. Remove a key you suspect is
+compromised from the relay's trusted set at once; waiting for tokens to expire does not help. Self-hosted relays default to HMAC tokens
+(`RELAYD_TOKEN_MODE=hmac`), which a quantum computer does not break.
+
 ### Log Retention
 
 The published operational-log retention window for this deployment is **24 hours**
