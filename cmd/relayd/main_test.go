@@ -177,9 +177,6 @@ func TestMaxPublicConnsEnvDefault(t *testing.T) {
 	}
 }
 
-// TestBuildRelayConfigRunLoopFields verifies that run-loop-critical fields
-// (shutdown grace, rate limits, fair-use config) survive the flag→Config mapping
-// without truncation or silent zero-out.
 // TestBuildRelayConfigKeepsDefaultKeyExchanges guards the carrier's hybrid
 // X25519MLKEM768 key exchange: pinning CurvePreferences would drop it.
 func TestBuildRelayConfigKeepsDefaultKeyExchanges(t *testing.T) {
@@ -192,6 +189,9 @@ func TestBuildRelayConfigKeepsDefaultKeyExchanges(t *testing.T) {
 	}
 }
 
+// TestBuildRelayConfigRunLoopFields verifies that run-loop-critical fields
+// (shutdown grace, rate limits, fair-use config) survive the flag→Config mapping
+// without truncation or silent zero-out.
 func TestBuildRelayConfigRunLoopFields(t *testing.T) {
 	grace := 45 * time.Second
 	expiredDrain := 20 * time.Second

@@ -42,8 +42,8 @@ func carrierClientTLSConfig(t *testing.T, cert tls.Certificate) *tls.Config {
 // TestCarrierTLSNegotiatesHybridPostQuantumKeyExchange proves both carriers
 // agree on the hybrid X25519MLKEM768 key exchange, so carrier traffic recorded
 // today cannot be decrypted later with a quantum computer. The QUIC case runs
-// through the relay's own listener and pins the quic-go release in go.mod: a
-// version that stops passing crypto/tls's defaults through fails here.
+// through the relay's own listener, so a quic-go upgrade that stops passing
+// crypto/tls's default key exchanges through fails here.
 func TestCarrierTLSNegotiatesHybridPostQuantumKeyExchange(t *testing.T) {
 	cert := backoffTestCert(t)
 
