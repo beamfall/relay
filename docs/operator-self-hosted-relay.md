@@ -118,8 +118,16 @@ pin through the relay**, not ACME-through-relay issuance:
 4. Remote native clients connect to `https://home.relay.example`; the relay routes by SNI and stays
    byte-blind, while Core terminates TLS with the already-pinned self-signed identity.
 
-ACME remains useful for browser-trusted direct public domains, but it is not required for the CGNAT
-native-client relay path. See `docs/relay-cgnat-bootstrap.md` for the audit evidence that made the
+The self-signed identity is enough to pair and to make API calls. **Android also needs a publicly
+trusted certificate on the relay hostname**: it checks artwork, playback and downloads against the
+system trust store as well as the pin, so with only the self-signed identity the library loads but
+artwork, playback and downloads fail (CORE-4997). Browsers and Chromecast need one too. Obtain a
+full chain for the exact relay hostname, issued for the public key of the server's self-signed
+identity so the enrolled pin still matches, and pass it to Core with `--relay-tls-bundle` beside
+`--relay-public-host` and `--relay-endpoint`. A relay found through the Beamfall directory always
+requires this certificate. Never turn off certificate or pin checks to work around it.
+
+ACME through the relay is still not required to bootstrap the CGNAT path. See `docs/relay-cgnat-bootstrap.md` for the audit evidence that made the
 older ACME-through-relay bootstrap requirement moot.
 
 ## Privacy Posture
@@ -482,8 +490,9 @@ above), so the compose file does not expose it externally unless you explicitly 
 remedy documented there.
 
 Point DNS for each served hostname at the relay's public address. Native clients validate the home
-server's pinned self-signed identity through the relay; browser-trusted direct public domains still
-need the home server's ACME certificate and key. The relay carrier certificate is only for the
+server's pinned self-signed identity through the relay; Android media, browsers and Chromecast also
+need a publicly trusted certificate for that hostname (see "CGNAT Bootstrap" above). Browser-trusted
+direct public domains still need the home server's ACME certificate and key. The relay carrier certificate is only for the
 home-server-to-relay carrier connection.
 
 ### ECH and Relay DNS

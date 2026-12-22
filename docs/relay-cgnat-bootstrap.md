@@ -35,3 +35,8 @@ The canonical CGNAT path is therefore:
 
 Browser-trusted direct public-domain access still needs ACME or another browser-trusted certificate.
 That is a browser compatibility residual, not a blocker for the native-client CGNAT relay bootstrap.
+
+Android is a second residual (CORE-4997). Its API calls accept the pinned self-signed identity, but
+its artwork, playback and download requests also require a certificate the system trusts. Serve one
+on the relay hostname with Core's `--relay-tls-bundle`, issued for the same public key so the pin
+still matches. See "CGNAT Bootstrap" in `operator-self-hosted-relay.md`.
