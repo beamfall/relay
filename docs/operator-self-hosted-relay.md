@@ -119,9 +119,9 @@ pin through the relay**, not ACME-through-relay issuance:
    byte-blind, while Core terminates TLS with the already-pinned self-signed identity.
 
 The self-signed identity is enough to pair and to make API calls. **Android also needs a publicly
-trusted certificate on the relay hostname**: it checks artwork and playback against the system trust
-store as well as the pin, so with only the self-signed identity the library loads but artwork and
-playback fail (CORE-4997). Browsers and Chromecast need one too. Android does not switch to a relay
+trusted certificate on the relay hostname**: it checks artwork and most playback against the system
+trust store as well as the pin, so with only the self-signed identity the library loads but artwork
+and most playback fail (CORE-4997). Browsers and Chromecast need one too. Android does not switch to a relay
 found through the Beamfall directory without this certificate, and downloads through one need it.
 
 Pass the certificate to Core with `--relay-tls-bundle` beside `--relay-public-host` and
