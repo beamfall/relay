@@ -119,13 +119,21 @@ pin through the relay**, not ACME-through-relay issuance:
    byte-blind, while Core terminates TLS with the already-pinned self-signed identity.
 
 The self-signed identity is enough to pair and to make API calls. **Android also needs a publicly
-trusted certificate on the relay hostname**: it checks artwork, playback and downloads against the
-system trust store as well as the pin, so with only the self-signed identity the library loads but
-artwork, playback and downloads fail (CORE-4997). Browsers and Chromecast need one too. Obtain a
-full chain for the exact relay hostname, issued for the public key of the server's self-signed
-identity so the enrolled pin still matches, and pass it to Core with `--relay-tls-bundle` beside
-`--relay-public-host` and `--relay-endpoint`. A relay found through the Beamfall directory always
-requires this certificate. Never turn off certificate or pin checks to work around it.
+trusted certificate on the relay hostname**: it checks artwork and playback against the system trust
+store as well as the pin, so with only the self-signed identity the library loads but artwork and
+playback fail (CORE-4997). Browsers and Chromecast need one too. Android does not switch to a relay
+found through the Beamfall directory without this certificate, and downloads through one need it.
+
+Pass the certificate to Core with `--relay-tls-bundle` beside `--relay-public-host` and
+`--relay-endpoint`. Core refuses relay connections unless the file meets all of these:
+
+- It is a PEM full chain with certificates only, no private key.
+- The leaf is issued for the public key of the server's self-signed identity, so the enrolled pin
+  still matches.
+- The leaf names the exact relay hostname and nothing else: one DNS name, no wildcard, and a common
+  name that is empty or the same hostname.
+
+Never turn off certificate or pin checks to work around a refused certificate.
 
 ACME through the relay is still not required to bootstrap the CGNAT path. See `docs/relay-cgnat-bootstrap.md` for the audit evidence that made the
 older ACME-through-relay bootstrap requirement moot.
