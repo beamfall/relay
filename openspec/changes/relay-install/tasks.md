@@ -1,4 +1,4 @@
 ## 1. Installer
-- [ ] Verify and execute the optional agent.
-- [ ] Validate the approved DNS route and stage the host configuration.
-- [ ] Demonstrate refusal and success paths in tests.
+- [x] Verify and execute the optional agent.
+- [x] Validate the approved DNS route and stage the host configuration.
+- [x] Demonstrate refusal and success paths in tests.
