@@ -1,0 +1,2 @@
+- [x] Split live and draining carrier accounting and retire the oldest draining carrier.
+- [x] Cover renewal under long streams and the draining bound with tests.
