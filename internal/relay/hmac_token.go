@@ -133,7 +133,7 @@ func (v *HMACTokenVerifier) VerifyCarrierToken(ctx context.Context, token []byte
 		wantSurface = protocol.SurfacePassthrough
 	}
 	if surface != wantSurface {
-		return VerifiedCarrier{}, ErrUnauthorized
+		return VerifiedCarrier{}, refuse(refusalSurface, "")
 	}
 	hostnames, err := allowedHostnames(v.Hostnames, requestedHostnames)
 	if err != nil {
@@ -169,7 +169,7 @@ func (v *HMACTokenVerifier) verifyClaim(ctx context.Context, token []byte, hostn
 		return v.verifyV2(ctx, token, sorted)
 	}
 	if !v.AcceptLegacyV1 {
-		return time.Time{}, ErrUnauthorized
+		return time.Time{}, refuse(refusalLegacy, "")
 	}
 	return time.Time{}, verifyV1(v.Secret, token, sorted)
 }
@@ -181,7 +181,7 @@ func isHMACV2(token []byte) bool {
 func verifyV1(secret, token []byte, hostnames []string) error {
 	expected := mintV1(secret, hostnames)
 	if !hmac.Equal(token, expected) {
-		return ErrUnauthorized
+		return refuse(refusalSecret, "")
 	}
 	return nil
 }
@@ -189,7 +189,7 @@ func verifyV1(secret, token []byte, hostnames []string) error {
 func (v *HMACTokenVerifier) verifyV2(ctx context.Context, token []byte, hostnames []string) (time.Time, error) {
 	fields := strings.Split(string(token), ".")
 	if len(fields) != hmacTokenV2Parts {
-		return time.Time{}, ErrUnauthorized
+		return time.Time{}, refuse(refusalMalformed, "")
 	}
 	issuedAt, expiresAt, err := parseV2Times(fields[1], fields[2])
 	if err != nil {
@@ -197,21 +197,21 @@ func (v *HMACTokenVerifier) verifyV2(ctx context.Context, token []byte, hostname
 	}
 	nonce := fields[3]
 	if !validHMACNonce(nonce) {
-		return time.Time{}, fmt.Errorf("%w: bad nonce", ErrUnauthorized)
+		return time.Time{}, refuse(refusalMalformed, "bad nonce")
 	}
 	expectedMAC := macV2(v.Secret, hostnames, issuedAt, expiresAt, nonce)
 	if !hmac.Equal([]byte(fields[4]), []byte(expectedMAC)) {
-		return time.Time{}, ErrUnauthorized
+		return time.Time{}, refuse(refusalSecret, "")
 	}
 	now := v.now()
 	if now.Add(MaxIssuedAtSkew).Before(issuedAt) {
-		return time.Time{}, fmt.Errorf("%w: token not yet valid", ErrUnauthorized)
+		return time.Time{}, refuse(refusalNotYetValid, "token not yet valid")
 	}
 	if expiresAt.Sub(issuedAt) > MaxHMACTokenTTL {
-		return time.Time{}, fmt.Errorf("%w: token ttl exceeds %s", ErrUnauthorized, MaxHMACTokenTTL)
+		return time.Time{}, refuse(refusalTTL, "token ttl exceeds "+MaxHMACTokenTTL.String())
 	}
 	if !now.Before(expiresAt) {
-		return time.Time{}, fmt.Errorf("%w: token expired", ErrUnauthorized)
+		return time.Time{}, refuse(refusalExpired, "token expired")
 	}
 	if v.NonceStore == nil {
 		return time.Time{}, errors.New("hmac token replay authority is unavailable")
@@ -221,7 +221,7 @@ func (v *HMACTokenVerifier) verifyV2(ctx context.Context, token []byte, hostname
 		return time.Time{}, fmt.Errorf("admit hmac token nonce: %w", err)
 	}
 	if !admitted {
-		return time.Time{}, fmt.Errorf("%w: token replayed", ErrUnauthorized)
+		return time.Time{}, refuse(refusalReplayed, "token replayed")
 	}
 	return expiresAt, nil
 }
@@ -238,14 +238,14 @@ func validHMACNonce(nonce string) bool {
 func parseV2Times(issuedStr, expiresStr string) (issuedAt, expiresAt time.Time, err error) {
 	issuedUnix, errIssued := strconv.ParseInt(issuedStr, 10, 64)
 	if errIssued != nil {
-		return time.Time{}, time.Time{}, fmt.Errorf("%w: bad issued-at", ErrUnauthorized)
+		return time.Time{}, time.Time{}, refuse(refusalMalformed, "bad issued-at")
 	}
 	expiresUnix, errExpires := strconv.ParseInt(expiresStr, 10, 64)
 	if errExpires != nil {
-		return time.Time{}, time.Time{}, fmt.Errorf("%w: bad expires-at", ErrUnauthorized)
+		return time.Time{}, time.Time{}, refuse(refusalMalformed, "bad expires-at")
 	}
 	if expiresUnix <= issuedUnix {
-		return time.Time{}, time.Time{}, fmt.Errorf("%w: expires-at not after issued-at", ErrUnauthorized)
+		return time.Time{}, time.Time{}, refuse(refusalMalformed, "expires-at not after issued-at")
 	}
 	return time.Unix(issuedUnix, 0), time.Unix(expiresUnix, 0), nil
 }
@@ -386,12 +386,12 @@ func allowedHostnames(allowedHosts, requestedHostnames []string) ([]string, erro
 	for _, host := range requestedHostnames {
 		host = normalizeHost(host)
 		if _, ok := allowed[host]; !ok {
-			return nil, fmt.Errorf("%w: hostname %q not allowed", ErrUnauthorized, host)
+			return nil, refuse(refusalHostname, fmt.Sprintf("hostname %q not allowed", host))
 		}
 		hostnames = append(hostnames, host)
 	}
 	if len(hostnames) == 0 {
-		return nil, fmt.Errorf("%w: no hostnames requested", ErrUnauthorized)
+		return nil, refuse(refusalNoHostname, "no hostnames requested")
 	}
 	return hostnames, nil
 }

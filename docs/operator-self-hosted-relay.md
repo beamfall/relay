@@ -4,6 +4,10 @@ Beamfall Relay is a byte-blind SNI relay for operators who want a public relay t
 Clients connect to the relay public listener, the home server opens an outbound carrier, and
 the relay forwards encrypted bytes without terminating client TLS.
 
+To set up a relay, follow the [quickstart](quickstart.md): `beamfall-relay setup` creates the
+certificates, secrets and settings described here. This guide is the reference for running and
+tuning a relay, and for deployments that manage those files themselves.
+
 ## Flag and Environment Variable Reference
 
 Every flag `relayd` accepts, generated from `go run ./cmd/relayd --help` (and, for the two
@@ -28,23 +32,24 @@ missing row as a doc bug, not a flag to skip.
 | `--token-mode` | `RELAYD_TOKEN_MODE` | `hmac` | `hmac` (production default) or `static` (insecure, dev-only, requires `BEAMFALL_RELAY_DEV=1`) |
 | `--hmac-nonce-store` | `RELAYD_HMAC_NONCE_STORE` | `/var/lib/beamfall-relay/hmac-nonces.json` | hmac mode only: persistent replay-state file |
 | `--hmac-nonce-store-capacity` | `RELAYD_HMAC_NONCE_STORE_CAPACITY` | `259200` | hmac mode only: live replay nonces held before new carrier dials are refused (fail closed); accepted range `1`–`1000000`; see "Replay Nonce Store Sizing" |
-| `--hostnames` | `RELAYD_HOSTNAMES` | *(empty; required)* | comma-separated hostnames this relay accepts |
+| `--servers-file` | `RELAYD_SERVERS_FILE` | *(empty)* | JSON file listing each home server's hostname with its own secret, mode `0600`, as written by `beamfall-relay add-server`. Changes apply within seconds, without a restart. Replaces `--token-file` and `--hostnames` and cannot be combined with them; see "One Secret per Home" |
+| `--hostnames` | `RELAYD_HOSTNAMES` | *(empty; required with a shared token)* | comma-separated hostnames this relay accepts with the shared token |
 | `--max-public-conns` | `RELAYD_MAX_PUBLIC_CONNS` | `1024` | global concurrent public-connection cap; `0` uses the default |
 | `--max-public-conns-per-ip` | `RELAYD_MAX_PUBLIC_CONNS_PER_IP` | `64` | per-source-prefix (IPv4 /32, IPv6 /64) concurrent public-connection cap; `0` uses the default |
 | `--stream-memory-budget-bytes` | `RELAYD_STREAM_MEMORY_BUDGET_BYTES` | `335544320` (320 MiB) | memory relayed streams may buffer in total. The relay carries at most budget ÷ per-stream cost streams at once, across all homes, and refuses the rest; the cost is twice `--yamux-stream-window-bytes` (8 MiB at the default), or the 8 MiB QUIC stream window if larger and the QUIC carrier is on. 40 streams at the defaults. Keep the host memory limit at least 128 MiB above it; `0` uses the default |
 | `--client-write-stall-timeout` | `RELAYD_CLIENT_WRITE_STALL_TIMEOUT` | `5m` | close a stream whose public client accepts no bytes for this long while the relay holds data for it. A client that takes any bytes inside the period keeps its stream, so a slow or briefly paused player is not cut; `0` uses the default |
 | `--max-streams-per-ip-per-carrier` | `RELAYD_MAX_STREAMS_PER_IP_PER_CARRIER` | one quarter of `--stream-cap`, min 1 | per-source-prefix, per-carrier concurrent-stream cap; `0` uses the derived default |
-| `--public-peek-timeout` | *(flag-only)* | `3s` | how long the public listener waits to read a ClientHello before closing; `0` uses the default |
-| `--max-carrier-conns` | *(flag-only)* | `256` | max authenticated carrier sessions; a connection takes a slot only after its token verifies. Core rotates its carrier every two minutes and the old one stays until its streams drain, so size this for **twice** the number of home servers (the default fits about 128 carriers; the 40 streams of the default `--stream-memory-budget-bytes` are shared by all of them and are usually the limit you reach first). Over the cap an authenticated carrier is refused with `"over capacity"` and retries; `0` uses the default |
-| `--max-pending-carrier-conns` | *(flag-only)* | `64` | max carrier connections not yet authenticated (in handshake back-off or the handshake itself). When the budget is full a new connection is admitted and the oldest pending connection of the source holding the most is closed, so idle connections cannot keep a valid carrier out; a connection that sends no hello is closed after 5 s. `0` uses the default |
-| `--max-pending-carrier-conns-per-ip` | *(flag-only)* | `8` | per-source-prefix (IPv4 /32, IPv6 /64) cap on unauthenticated carrier connections, so one source cannot hold the whole pending budget; `0` uses the default |
-| `--rate-bytes-per-sec` | *(flag-only)* | `0` (disabled) | per-carrier byte rate limit |
-| `--rate-burst-bytes` | *(flag-only)* | rate value | per-carrier byte rate burst |
+| `--public-peek-timeout` | `RELAYD_PUBLIC_PEEK_TIMEOUT` | `3s` | how long the public listener waits to read a ClientHello before closing; `0` uses the default |
+| `--max-carrier-conns` | `RELAYD_MAX_CARRIER_CONNS` | `256` | max authenticated carrier sessions; a connection takes a slot only after its token verifies. Core rotates its carrier every two minutes and the old one stays until its streams drain, so size this for **twice** the number of home servers (the default fits about 128 carriers; the 40 streams of the default `--stream-memory-budget-bytes` are shared by all of them and are usually the limit you reach first). Over the cap an authenticated carrier is refused with `"over capacity"` and retries; `0` uses the default |
+| `--max-pending-carrier-conns` | `RELAYD_MAX_PENDING_CARRIER_CONNS` | `64` | max carrier connections not yet authenticated (in handshake back-off or the handshake itself). When the budget is full a new connection is admitted and the oldest pending connection of the source holding the most is closed, so idle connections cannot keep a valid carrier out; a connection that sends no hello is closed after 5 s. `0` uses the default |
+| `--max-pending-carrier-conns-per-ip` | `RELAYD_MAX_PENDING_CARRIER_CONNS_PER_IP` | `8` | per-source-prefix (IPv4 /32, IPv6 /64) cap on unauthenticated carrier connections, so one source cannot hold the whole pending budget; `0` uses the default |
+| `--rate-bytes-per-sec` | `RELAYD_RATE_BYTES_PER_SEC` | `0` (disabled) | per-carrier byte rate limit |
+| `--rate-burst-bytes` | `RELAYD_RATE_BURST_BYTES` | rate value | per-carrier byte rate burst |
 | `--stream-cap` | `RELAYD_STREAM_CAP` | `64` | per-carrier concurrent stream cap |
-| `--shutdown-grace` | *(flag-only)* | `30s` | on shutdown, wait this long for in-flight streams to drain before force-close; `0` = immediate |
-| `--expired-session-drain` | *(flag-only)* | `30s` | grace for streams on a superseded carrier to drain once it is past token expiry and no live same-identity carrier remains |
-| `--superseded-stream-max-age` | *(flag-only)* | `4h` | how long past its token expiry a superseded carrier may keep existing streams while a live same-identity carrier holds its hostnames; `0` restores the cut at `expires-at` plus `--expired-session-drain` |
-| `--yamux-stream-window-bytes` | *(flag-only)* | `0` (uses the 4 MiB built-in default) | v1 (TLS/TCP) carrier per-stream flow-control window; 0 or 262144 (256 KiB) to 4294967295 bytes, other values are refused at startup; the tunnel client's matching flag MUST agree. One stream moves about half a window per round trip (4 MiB ≈ 40 MB/s at 50 ms); a stalled reader can hold up to one window in a buffer of up to twice that size, which is what `--stream-memory-budget-bytes` counts per stream |
+| `--shutdown-grace` | `RELAYD_SHUTDOWN_GRACE` | `30s` | on shutdown, wait this long for in-flight streams to drain before force-close; `0` = immediate. With Docker Compose, keep `stop_grace_period` in `compose.yml` longer than this |
+| `--expired-session-drain` | `RELAYD_EXPIRED_SESSION_DRAIN` | `30s` | grace for streams on a superseded carrier to drain once it is past token expiry and no live same-identity carrier remains |
+| `--superseded-stream-max-age` | `RELAYD_SUPERSEDED_STREAM_MAX_AGE` | `4h` | how long past its token expiry a superseded carrier may keep existing streams while a live same-identity carrier holds its hostnames; `0` restores the cut at `expires-at` plus `--expired-session-drain` |
+| `--yamux-stream-window-bytes` | `RELAYD_YAMUX_STREAM_WINDOW_BYTES` | `0` (uses the 4 MiB built-in default) | v1 (TLS/TCP) carrier per-stream flow-control window; 0 or 262144 (256 KiB) to 4294967295 bytes, other values are refused at startup; the tunnel client's matching flag MUST agree. One stream moves about half a window per round trip (4 MiB ≈ 40 MB/s at 50 ms); a stalled reader can hold up to one window in a buffer of up to twice that size, which is what `--stream-memory-budget-bytes` counts per stream |
 | `--redact-connection-logs` | `RELAYD_REDACT_CONNECTION_LOGS` | `true` | omit public remote address, SNI hostname, and carrier id from connection logs |
 | `--fair-use-enabled` | `RELAYD_FAIR_USE_ENABLED` | `false` | enable rolling-window fair-use accounting and hard-limit throttling |
 | `--fair-use-window-days` | `RELAYD_FAIR_USE_WINDOW_DAYS` | `30` | fair-use rolling window in days |
@@ -240,6 +245,26 @@ Create these files with mode `0600`:
 - `carrier.key`: private key for `carrier.crt`.
 - `token`: shared self-hosted token accepted by `relayd` and presented by the tunnel client.
 
+`carrier.crt` must name the hostname or IP address that home servers dial, and each home needs the
+CA that signed it (`--relay-ca`) unless that CA is publicly trusted. `beamfall-relay setup` creates
+both. If you create an EC key with macOS `openssl`, add `-pkeyopt ec_param_enc:named_curve`;
+`relayd` cannot read the format macOS writes by default.
+
+### One Secret per Home
+
+A shared token (`--token-file`) lets its holder connect as **any** hostname in `--hostnames`. Use it
+only when one person runs every home behind the relay. Otherwise use `--servers-file`, which gives
+each hostname its own secret: a home can then connect only as itself, and you can replace or remove
+one home without touching the others.
+
+`beamfall-relay add-server`, `add-server --replace` and `remove-server` maintain the file, and
+`relayd` applies changes within seconds. A file it cannot read or parse is logged and the last good
+one stays in use. Replacing or removing a home's secret also closes the connection that used it,
+with every stream on it. Other homes are not affected.
+
+To move from a shared token, set up the servers file, give each home its connection file, then
+replace `RELAYD_TOKEN_FILE` and `RELAYD_HOSTNAMES` with `RELAYD_SERVERS_FILE` and restart.
+
 ### Host-side ownership for Docker Compose
 
 `relayd` runs as **uid 65532** (nonroot distroless), and plain `docker compose` bind-mounts each
@@ -349,7 +374,8 @@ A full store still fails closed: the dial is refused and the tunnel client recei
 relay records the refusal under its own reason, distinct from a bad token:
 
 - Log: the `carrier unauthorized` Warn line carries `code=nonce_store_full` (a bad or replayed
-  token logs `code=unauthorized`).
+  token logs `code=unauthorized`). Carrier refusals are logged at most once a minute for each reason,
+  so a port scan cannot fill the log; use the metrics for counts.
 - Metrics: `beamfall_relay_tunnel_dials_total{outcome="nonce_store_full"}` (a bad token counts under
   `outcome="unauthorized"`); `beamfall_relay_handshake_failures_total` counts both. The handshake
   trace span outcome is also `nonce_store_full`.
@@ -476,11 +502,16 @@ rm -f /tmp/beamfall-relay-channel-compose.yml
 
 Return to `BEAMFALL_RELAY_DIGEST` as soon as the verified digest is available.
 
-The Compose template keeps the admin listener on loopback inside the container. Check
+This template keeps the admin listener on loopback inside the container. Check
 readiness from the host with `docker compose -f packaging/compose/compose.self-hosted.yml
 exec -T relayd /usr/local/bin/relay-healthcheck`. To scrape metrics over the bridge,
 configure a private admin bind and a mounted metrics token in a Compose override. Publish
 the port on host loopback only if a host-side collector needs it.
+
+The files that `beamfall-relay setup --layout compose` writes differ: relayd's admin listener is
+reachable from the project's own network, so that `docker compose run --rm admin check` works even
+when relayd is down. `/metrics` there needs the token in `relay/admin-token`, and no admin port is
+published on the host.
 
 The image declares `/var/lib/beamfall-relay` as its state volume, and Compose attaches the named
 `relayd_state` volume so it persists across container replacement. It is initialized from the
@@ -594,8 +625,10 @@ alert fires.
 - `GET /healthz` returns `ok` when the admin listener is alive. This is a **liveness** probe
   only — a relay with zero connected carriers still returns `ok`. Don't use it to decide
   whether the relay is ready to carry traffic.
-- `GET /readyz` returns `ok` (200) when at least one carrier is connected and `not ready`
-  (503) otherwise. This is the **readiness** probe — point load balancer / orchestrator
+- `GET /readyz` returns `ok` (200) when at least one carrier is connected and every listener and the
+  fair-use store, if used, work. Otherwise it returns 503 and one reason:
+  `not ready: a listener has stopped`, `not ready: the fair-use store is unavailable`, or
+  `not ready: no home server is connected`. This is the **readiness** probe — point load balancer / orchestrator
   readiness checks here, not at `/healthz`.
 - `GET /metrics` exposes Prometheus text metrics:
   - `beamfall_relay_carriers_connected` — carriers with a live handshaked session (includes idle ones).
@@ -642,6 +675,18 @@ orchestrator can restart a relay that is simply waiting for its first carrier, w
 that carrier's connection further (a crash loop with no path to becoming ready). Point a
 liveness-only check at `/healthz` instead if your orchestrator distinguishes the two probe types.
 
+## UDP buffers
+
+At startup `relayd` may log `failed to sufficiently increase receive buffer size`. QUIC still works,
+but busy carriers can lose packets. To raise the limit on Linux, on the host for Docker too:
+
+```sh
+printf 'net.core.rmem_max=7500000\nnet.core.wmem_max=7500000\n' | sudo tee /etc/sysctl.d/60-beamfall-relay.conf
+sudo sysctl --system
+```
+
+Then restart `relayd`.
+
 ## Stream concurrency
 
 `--stream-cap` / `RELAYD_STREAM_CAP` (default 64) bounds the concurrent
@@ -655,6 +700,11 @@ concurrency cannot exceed the lower of the two caps. Raising the per-IP limit al
 not raise that carrier's stream concurrency; raise `--stream-cap` too when legitimate shared-NAT
 or CDN traffic needs more than 64 simultaneous streams, while retaining an appropriate per-IP
 flood ceiling.
+
+The memory budget is usually the lower limit: at the defaults the whole relay carries 40 streams,
+and one source address can hold 16 of them on each carrier. A stream ends when either side closes
+it, so an idle visitor holds a slot for as long as the home's server allows. Beamfall Core closes
+idle connections after 2 minutes. Behind `tunnel-client`, set an idle timeout on your own server.
 
 ## Public-listener flood posture (defense-in-depth)
 
@@ -827,6 +877,13 @@ total volume over time. Enabling only one leaves the other axis unbounded, so a 
 needs both. `relayd` emits a startup **warning** when it launches with neither control active
 (`no abuse controls enabled …`); treat that warning as a hard blocker for any multi-tenant
 deployment.
+
+Neither control stops one home's viewers from taking every stream. All homes share the relay's
+stream memory (40 streams at the defaults), but one home may hold up to `--stream-cap` of them (64
+at the default). Set `--stream-cap` well below the shared total, for example `16`. The limit for one
+viewer address then falls to a quarter of that, so set `--max-streams-per-ip-per-carrier` as well if
+a household needs more than 4 streams at once. You can raise `--stream-memory-budget-bytes` instead
+if the host has the memory.
 
 Hosted multi-instance deployments must set `RELAYD_FAIR_USE_STORE=redis` and point every relay
 at the same Redis deployment. The shared backend uses Redis server time, atomic rolling-window

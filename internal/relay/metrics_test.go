@@ -66,6 +66,7 @@ func TestReadyzRequiresServingPassthroughTopology(t *testing.T) {
 		passthroughCarriers int64
 		cacheCarriers       int64
 		want                int
+		wantBody            string
 	}{
 		{
 			name:           "cache-only",
@@ -74,6 +75,7 @@ func TestReadyzRequiresServingPassthroughTopology(t *testing.T) {
 			carrierServing: true,
 			cacheCarriers:  1,
 			want:           http.StatusServiceUnavailable,
+			wantBody:       notReadyNoHome,
 		},
 		{
 			name:           "carrier-down",
@@ -81,6 +83,7 @@ func TestReadyzRequiresServingPassthroughTopology(t *testing.T) {
 			publicServing:  true,
 			carrierServing: true,
 			want:           http.StatusServiceUnavailable,
+			wantBody:       notReadyNoHome,
 		},
 		{
 			name:                "partial-start",
@@ -88,6 +91,7 @@ func TestReadyzRequiresServingPassthroughTopology(t *testing.T) {
 			publicServing:       true,
 			passthroughCarriers: 1,
 			want:                http.StatusServiceUnavailable,
+			wantBody:            notReadyListener,
 		},
 		{
 			name:                "serving-topology",
@@ -96,6 +100,7 @@ func TestReadyzRequiresServingPassthroughTopology(t *testing.T) {
 			carrierServing:      true,
 			passthroughCarriers: 1,
 			want:                http.StatusOK,
+			wantBody:            "ok",
 		},
 	}
 
@@ -121,12 +126,8 @@ func TestReadyzRequiresServingPassthroughTopology(t *testing.T) {
 			if rr.Code != tt.want {
 				t.Fatalf("readyz status = %d, want %d", rr.Code, tt.want)
 			}
-			body := rr.Body.String()
-			if tt.want == http.StatusOK && body != "ok\n" {
-				t.Fatalf("readyz body = %q, want %q", body, "ok\n")
-			}
-			if tt.want != http.StatusOK && body != "not ready\n" {
-				t.Fatalf("readyz body = %q, want %q", body, "not ready\n")
+			if body := rr.Body.String(); body != tt.wantBody+"\n" {
+				t.Fatalf("readyz body = %q, want %q", body, tt.wantBody)
 			}
 		})
 	}

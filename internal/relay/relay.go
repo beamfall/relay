@@ -40,8 +40,8 @@ type quicListener interface {
 const (
 	acceptRetryInitialDelay = 5 * time.Millisecond
 	acceptRetryMaxDelay     = time.Second
-	// publicRejectLogSampleInterval bounds how often handlePublicConn logs a
-	// repeated "public rejected" Warn for the same reason, mirroring
+	// publicRejectLogSampleInterval bounds how often the relay logs a repeated
+	// "public rejected" or refused-carrier Warn for the same reason, mirroring
 	// FairUseConfig's default LogSampleInterval (fairuse.go) so a scan/flood
 	// hitting one rejection reason cannot spam the log at one line per
 	// connection.
@@ -140,6 +140,9 @@ type Config struct {
 	// pending budget. Over it accepts are closed immediately. <=0 uses a
 	// default (8).
 	MaxPendingCarrierConnsPerSource int
+	// CarrierCertificateNotAfter reports the expiry of the carrier certificate
+	// in use, for metrics. Optional.
+	CarrierCertificateNotAfter func() time.Time
 	// CarrierHandshakeTimeout bounds how long the server waits for the first
 	// carrier frame and its token verification. <=0 uses a default.
 	CarrierHandshakeTimeout time.Duration
@@ -218,6 +221,8 @@ type Server struct {
 	readiness              *relayReadinessState
 	publicSlots            chan struct{} // semaphore bounding concurrent public conns
 	carrierAdmissions      chan struct{} // semaphore bounding unauthenticated (pending) carrier conns
+	quicHandshakes         chan struct{} // bounds unfinished QUIC handshakes in total
+	quicHandshakesPerIP    *perIPLimiter // bounds unfinished QUIC handshakes per IPv4 /32 or IPv6 /64
 	carrierPendingPerIP    *perIPLimiter // bounds pending carrier conns per IPv4 /32 or IPv6 /64
 	pendingMu              sync.Mutex    // guards pendingCarriers and pendingSeq
 	pendingCarriers        map[*pendingCarrier]struct{}
@@ -245,6 +250,7 @@ type Server struct {
 	reachProbes            *reachProber // nil when DisableReachProbe is set
 	tracer                 trace.Tracer // metadata-only mint→relay span (ADR-0146 §7); no-op unless operator opts in
 	publicRejectLog        *publicRejectSampler
+	carrierRejectLog       *publicRejectSampler
 }
 
 // publicRejectSampler rate-limits repeated "public rejected" Warn logs per
@@ -375,26 +381,10 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 		return nil, fmt.Errorf("listen carrier: %w", err)
 	}
 
-	var quicListener quicListener
-	if cfg.QUICAddr != "" {
-		quicTLSConfig := cfg.CarrierTLSConfig.Clone()
-		if len(quicTLSConfig.NextProtos) == 0 {
-			quicTLSConfig.NextProtos = []string{"beamfall-relay-carrier/1"}
-		}
-		quicListener, err = listenQUICCarrier(cfg.QUICAddr, quicTLSConfig)
-		if err != nil {
-			publicListener.Close() //nolint:errcheck // best-effort cleanup after QUIC listen failure.
-			carrierTCP.Close()     //nolint:errcheck // best-effort cleanup after QUIC listen failure.
-			fairUse.close()
-			return nil, fmt.Errorf("listen quic carrier: %w", err)
-		}
-	}
-
-	readiness := &relayReadinessState{}
+	readiness := &relayReadinessState{quicRequired: cfg.QUICAddr != ""}
 	s := &Server{
 		publicListener:         publicListener,
 		carrierListener:        tls.NewListener(protocol.UnsentBacklogListener(carrierTCP), cfg.CarrierTLSConfig),
-		quicListener:           quicListener,
 		registry:               newRegistry(),
 		cacheKeys:              newCacheKeyRegistry(),
 		cacheCarriers:          newCacheCarrierRegistry(),
@@ -409,6 +399,8 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 		publicSlots:            make(chan struct{}, cfg.MaxPublicConns),
 		carrierAdmissions:      make(chan struct{}, cfg.MaxPendingCarrierConns),
 		carrierPendingPerIP:    newPerIPLimiter(cfg.MaxPendingCarrierConnsPerSource),
+		quicHandshakes:         make(chan struct{}, quicHandshakeBudgetFactor*cfg.MaxPendingCarrierConns),
+		quicHandshakesPerIP:    newPerIPLimiter(cfg.MaxPendingCarrierConnsPerSource),
 		carrierSlots:           make(chan struct{}, cfg.MaxCarrierConns),
 		publicPerIP:            newPerIPLimiter(cfg.MaxPublicConnsPerIP),
 		publicPerCarrier:       newSourceCarrierLimiter(cfg.MaxStreamsPerIPPerCarrier),
@@ -424,8 +416,23 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 		yamuxStreamWindowBytes: cfg.YamuxStreamWindowBytes,
 		cacheCarrierEnabled:    cfg.CacheCarrierEnabled,
 		publicRejectLog:        newPublicRejectSampler(publicRejectLogSampleInterval, time.Now),
+		carrierRejectLog:       newPublicRejectSampler(publicRejectLogSampleInterval, time.Now),
+	}
+	if cfg.QUICAddr != "" {
+		quicTLSConfig := cfg.CarrierTLSConfig.Clone()
+		if len(quicTLSConfig.NextProtos) == 0 {
+			quicTLSConfig.NextProtos = []string{"beamfall-relay-carrier/1"}
+		}
+		s.quicListener, err = listenQUICCarrier(cfg.QUICAddr, quicTLSConfig, s.admitQUICHandshake)
+		if err != nil {
+			publicListener.Close() //nolint:errcheck // best-effort cleanup after QUIC listen failure.
+			carrierTCP.Close()     //nolint:errcheck // best-effort cleanup after QUIC listen failure.
+			fairUse.close()
+			return nil, fmt.Errorf("listen quic carrier: %w", err)
+		}
 	}
 	s.metrics.carrierReadiness = readiness
+	s.metrics.certificateNotAfter = cfg.CarrierCertificateNotAfter
 	tp := cfg.TracerProvider
 	if tp == nil {
 		// Default-off, local-first (Invariant #5, ADR-0146 §3): a no-op provider
@@ -860,6 +867,10 @@ func (s *Server) reserveCarrierSlot(rw protocol.FrameReadWriter) (func(), bool) 
 		return func() { <-s.carrierSlots }, true
 	default:
 		s.metrics.carrierOverCap.Add(1)
+		s.metrics.recordRefusal(refusalOverCapacity)
+		if s.carrierRejectLog.shouldLog(refusalOverCapacity) {
+			s.logger.Warn("carrier refused", "reason", refusalOverCapacity, "max_carrier_conns", cap(s.carrierSlots))
+		}
 		_ = protocol.WriteFrame(rw, protocol.Frame{Type: protocol.FrameError, Error: "over capacity"})
 		return nil, false
 	}
@@ -914,6 +925,13 @@ func (s *Server) handleCarrierConn(ctx, pendingCtx context.Context, conn net.Con
 // once its handshake stream completes the Hello/Ack exchange.
 func (s *Server) acceptQUICCarriers(ctx context.Context) {
 	defer s.wg.Done()
+	if s.readiness != nil {
+		if !s.readiness.listenerStarted(readinessQUICServing) {
+			return
+		}
+		defer s.readiness.listenerStopped(readinessQUICServing)
+	}
+	failing := false
 	var retryDelay time.Duration
 	for {
 		conn, err := s.quicListener.Accept(ctx)
@@ -921,11 +939,25 @@ func (s *Server) acceptQUICCarriers(ctx context.Context) {
 			var retry bool
 			retryDelay, retry = s.waitAcceptRetry(ctx, "quic_carrier", err, retryDelay)
 			if !retry {
+				if ctx.Err() == nil {
+					s.logger.Error("quic carrier listener stopped; homes can use the TLS/TCP carrier until the relay restarts")
+				}
 				return
+			}
+			if retryDelay >= acceptRetryMaxDelay && !failing && s.readiness != nil {
+				// A dead UDP socket makes Accept return the same error forever.
+				failing = true
+				s.readiness.listenerStopped(readinessQUICServing)
+				s.logger.Error("quic carrier listener keeps failing; relay is not ready")
 			}
 			continue
 		}
 		retryDelay = 0
+		finishQUICHandshake(conn)
+		if failing {
+			failing = false
+			s.readiness.listenerStarted(readinessQUICServing)
+		}
 		// Share the TCP pending budgets so neither transport can build an
 		// unbounded queue of unauthenticated goroutines or connections.
 		pendingCtx, stopPending := context.WithCancel(ctx)
@@ -1030,7 +1062,7 @@ func (l *quicCarrierListener) Close() error {
 // cannot receive packets: a spoofed flood costs one small stateless reply per
 // packet, as a SYN does on the TLS/TCP carrier. It adds one round trip to
 // carrier setup.
-func listenQUICCarrier(addr string, tlsConfig *tls.Config) (quicListener, error) {
+func listenQUICCarrier(addr string, tlsConfig *tls.Config, admit func(context.Context, *quic.ClientInfo) (context.Context, error)) (quicListener, error) {
 	udpAddr, err := net.ResolveUDPAddr("udp", addr)
 	if err != nil {
 		return nil, err
@@ -1042,6 +1074,7 @@ func listenQUICCarrier(addr string, tlsConfig *tls.Config) (quicListener, error)
 	transport := &quic.Transport{
 		Conn:                socket,
 		VerifySourceAddress: func(net.Addr) bool { return true },
+		ConnContext:         admit,
 	}
 	listener, err := transport.Listen(tlsConfig, protocol.QUICConfig())
 	if err != nil {
@@ -1062,7 +1095,7 @@ func (s *Server) handleQUICCarrierConn(ctx, pendingCtx context.Context, conn *qu
 	if err != nil {
 		s.metrics.handshakeFailures.Add(1)
 		s.handshakeThrottle.recordFailure(conn.RemoteAddr())
-		s.logHandshakeReadFailure("quic carrier handshake stream failed", conn.RemoteAddr(), err)
+		s.logCarrierReadFailure("quic carrier handshake stream failed", conn.RemoteAddr(), err)
 		return
 	}
 	// Bound the Hello/Ack frame exchange (both reads and writes): AcceptStream
@@ -1117,7 +1150,7 @@ func (s *Server) carrierHandshake(ctx context.Context, rw protocol.FrameReadWrit
 		setHandshakeOutcome(span, dialOutcomeError)
 		s.metrics.recordDial(dialOutcomeError)
 		s.metrics.handshakeFailures.Add(1)
-		s.logHandshakeReadFailure("carrier handshake failed", remote, err)
+		s.logCarrierReadFailure("carrier handshake failed", remote, err)
 		return VerifiedCarrier{}, false
 	}
 	if frame.Type != protocol.FrameHello || frame.Hello == nil || frame.Hello.Version != protocol.Version {
@@ -1143,9 +1176,12 @@ func (s *Server) carrierHandshake(ctx context.Context, rw protocol.FrameReadWrit
 			setHandshakeOutcome(span, dialOutcomeInvalid)
 			s.metrics.recordDial(dialOutcomeInvalid)
 			s.metrics.handshakeFailures.Add(1)
-			if s.redactConnLogs {
+			switch {
+			case !s.carrierRejectLog.shouldLog("cache disabled"):
+				// The handshake failure counter still counts it.
+			case s.redactConnLogs:
 				s.logger.Warn("cache carrier surface refused", "reason", "disabled")
-			} else {
+			default:
 				s.logger.Warn("cache carrier surface refused", "remote", remote, "reason", "disabled")
 			}
 			_ = protocol.WriteFrame(rw, protocol.Frame{Type: protocol.FrameError, Error: "invalid hello"})
@@ -1179,7 +1215,7 @@ func (s *Server) carrierHandshake(ctx context.Context, rw protocol.FrameReadWrit
 	}
 	if err == nil && !verified.ExpiresAt.IsZero() && !time.Now().Before(verified.ExpiresAt) {
 		// Durable nonce admission may have completed after token expiry.
-		err = ErrUnauthorized
+		err = refuse(refusalExpired, "token expired during admission")
 	}
 	if err != nil {
 		outcome := carrierDialOutcome(err)
@@ -1190,11 +1226,15 @@ func (s *Server) carrierHandshake(ctx context.Context, rw protocol.FrameReadWrit
 		}
 		s.metrics.handshakeFailures.Add(1)
 		_ = protocol.WriteFrame(rw, protocol.Frame{Type: protocol.FrameError, Error: "unauthorized"})
-		code := carrierAuthorizationFailureCode(err)
-		if s.redactConnLogs {
-			s.logger.Warn("carrier unauthorized", "code", code)
-		} else {
-			s.logger.Warn("carrier unauthorized", "remote", remote, "code", code)
+		code, reason := carrierAuthorizationFailureCode(err), carrierRefusalReason(err)
+		s.metrics.recordRefusal(reason)
+		switch {
+		case !s.carrierRejectLog.shouldLog(reason):
+			// The refusals counter still counts it.
+		case s.redactConnLogs:
+			s.logger.Warn("carrier unauthorized", "code", code, "reason", reason)
+		default:
+			s.logger.Warn("carrier unauthorized", "remote", remote, "code", code, "reason", reason)
 		}
 		return VerifiedCarrier{}, false
 	}
@@ -1216,30 +1256,43 @@ func (s *Server) carrierHandshake(ctx context.Context, rw protocol.FrameReadWrit
 	return verified, true
 }
 
-// A transport error can contain the peer's endpoint or text supplied by the
-// peer. Log only a bounded category, even in metadata mode.
-func (s *Server) logHandshakeReadFailure(message string, remote net.Addr, err error) {
-	code := "read_error"
-	switch {
-	case errors.Is(err, context.Canceled):
-		code = "context_canceled"
-	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, os.ErrDeadlineExceeded):
-		code = "deadline_exceeded"
-	case errors.Is(err, protocol.ErrFrameTooLarge):
-		code = "frame_too_large"
-	case errors.Is(err, sni.ErrTooLarge), errors.Is(err, sni.ErrTooManyRecords):
-		code = "client_hello_over_limit"
-	case errors.Is(err, sni.ErrNoSNI):
-		code = "sni_missing"
-	case errors.Is(err, sni.ErrNotTLS), errors.Is(err, sni.ErrUnsupportedTLS), errors.Is(err, sni.ErrShortHello):
-		code = "malformed_client_hello"
-	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
-		code = "incomplete_frame"
+// logCarrierReadFailure logs one failure of each kind per sample interval, so an
+// internet-wide scan of the carrier port cannot flood the log.
+func (s *Server) logCarrierReadFailure(message string, remote net.Addr, err error) {
+	if s.carrierRejectLog.shouldLog(message + " " + handshakeFailureCode(err)) {
+		s.logHandshakeReadFailure(message, remote, err)
 	}
+}
+
+func (s *Server) logHandshakeReadFailure(message string, remote net.Addr, err error) {
+	code := handshakeFailureCode(err)
 	if s.redactConnLogs {
 		s.logger.Warn(message, "code", code)
 	} else {
 		s.logger.Warn(message, "remote", remote, "code", code)
+	}
+}
+
+// A transport error can contain the peer's endpoint or text supplied by the
+// peer. Log only a bounded category, even in metadata mode.
+func handshakeFailureCode(err error) string {
+	switch {
+	case errors.Is(err, context.Canceled):
+		return "context_canceled"
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, os.ErrDeadlineExceeded):
+		return "deadline_exceeded"
+	case errors.Is(err, protocol.ErrFrameTooLarge):
+		return "frame_too_large"
+	case errors.Is(err, sni.ErrTooLarge), errors.Is(err, sni.ErrTooManyRecords):
+		return "client_hello_over_limit"
+	case errors.Is(err, sni.ErrNoSNI):
+		return "sni_missing"
+	case errors.Is(err, sni.ErrNotTLS), errors.Is(err, sni.ErrUnsupportedTLS), errors.Is(err, sni.ErrShortHello):
+		return "malformed_client_hello"
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		return "incomplete_frame"
+	default:
+		return "read_error"
 	}
 }
 
@@ -1319,7 +1372,9 @@ func setHandshakeOutcome(span trace.Span, outcome string) {
 // frame over the handshake stream rw, and blocks until the session ends. It is
 // shared by the TCP/yamux and QUIC carrier paths once each has produced a
 // protocol.Session.
-func (s *Server) serveCarrierSession(ctx context.Context, rw protocol.FrameReadWriter, session protocol.Session, verified VerifiedCarrier) {
+func (s *Server) serveCarrierSession(ctx context.Context, rw protocol.FrameReadWriter, ungated protocol.Session, verified VerifiedCarrier) {
+	session := newAckGatedSession(ungated)
+	defer session.release()
 	if verified.Surface == protocol.SurfaceCache {
 		if !s.cacheCarrierEnabled {
 			_ = s.writeAckFrame(rw, protocol.Frame{Type: protocol.FrameError, Error: "invalid hello"})
@@ -1338,6 +1393,7 @@ func (s *Server) serveCarrierSession(ctx context.Context, rw protocol.FrameReadW
 		tunnelsActive: &s.metrics.tunnelsActive,
 		drained:       make(chan struct{}),
 		expiresAt:     verified.ExpiresAt,
+		revoked:       verified.Revoked,
 	}
 	if s.fairUse != nil {
 		// Resolve the per-carrier usage entry once at connect time. The byte hot path
@@ -1348,6 +1404,11 @@ func (s *Server) serveCarrierSession(ctx context.Context, rw protocol.FrameReadW
 		defer carrier.usage.detachCarrier()
 	}
 	accepted, refused := s.registry.register(carrier, verified.Hostnames)
+	if len(accepted) == 0 && isRevoked(verified.Revoked) {
+		s.registry.unregister(carrier)
+		s.refuseRevokedCarrier(rw, session, verified)
+		return
+	}
 	if len(refused) > 0 {
 		if s.redactConnLogs {
 			s.logger.Warn("carrier host conflict", "reason", "already_claimed_by_live_carrier")
@@ -1365,6 +1426,7 @@ func (s *Server) serveCarrierSession(ctx context.Context, rw protocol.FrameReadW
 		return
 	}
 	finishHandshakeStream(rw)
+	session.release()
 	// The carrier is public-route ready only after registration produced at
 	// least one route and the Ack completed. A connected carrier whose every
 	// requested hostname conflicted cannot satisfy readiness.
@@ -1391,9 +1453,10 @@ func (s *Server) serveCarrierSession(ctx context.Context, rw protocol.FrameReadW
 	s.awaitCarrierEnd(ctx, session, verified, carrier)
 }
 
-func (s *Server) serveCacheCarrierSession(ctx context.Context, rw protocol.FrameReadWriter, session protocol.Session, verified VerifiedCarrier) {
-	if s.cacheCarriers != nil {
-		s.cacheCarriers.register(verified.ID, session)
+func (s *Server) serveCacheCarrierSession(ctx context.Context, rw protocol.FrameReadWriter, session *ackGatedSession, verified VerifiedCarrier) {
+	if s.cacheCarriers != nil && !s.cacheCarriers.register(verified.ID, session, verified.Revoked) {
+		s.refuseRevokedCarrier(rw, session, verified)
+		return
 	}
 	if err := s.writeAckFrame(rw, protocol.Frame{Type: protocol.FrameAck, Ack: &protocol.Ack{
 		Version:              protocol.Version,
@@ -1409,6 +1472,7 @@ func (s *Server) serveCacheCarrierSession(ctx context.Context, rw protocol.Frame
 		return
 	}
 	finishHandshakeStream(rw)
+	session.release()
 	s.metrics.nonServingCarriersConnected.Add(1)
 	defer func() {
 		s.metrics.nonServingCarriersConnected.Add(-1)
@@ -1528,17 +1592,25 @@ func newCacheCarrierRegistry() *cacheCarrierRegistry {
 	return &cacheCarrierRegistry{sessions: make(map[string]protocol.Session)}
 }
 
-func (r *cacheCarrierRegistry) register(carrierID string, session protocol.Session) {
+// register makes session the carrier's cache session and closes the previous one.
+// It returns false, leaving the current carrier in place, for a credential that
+// is already revoked.
+func (r *cacheCarrierRegistry) register(carrierID string, session protocol.Session, revoked <-chan struct{}) bool {
 	if r == nil || carrierID == "" || session == nil {
-		return
+		return true
 	}
 	r.mu.Lock()
+	if isRevoked(revoked) {
+		r.mu.Unlock()
+		return false
+	}
 	prev := r.sessions[carrierID]
 	r.sessions[carrierID] = session
 	r.mu.Unlock()
 	if prev != nil && prev != session {
 		_ = prev.Close()
 	}
+	return true
 }
 
 func (r *cacheCarrierRegistry) unregister(carrierID string, session protocol.Session) {
@@ -1572,6 +1644,11 @@ func (r *cacheCarrierRegistry) get(carrierID string) protocol.Session {
 // StaticTokenVerifier's shared-secret carriers) leaves the token timer disabled.
 // Either kind of carrier can still close after a replacement drains it.
 func (s *Server) awaitCarrierEnd(ctx context.Context, session protocol.Session, verified VerifiedCarrier, carrier *carrier) {
+	if verified.Revoked != nil {
+		// Every wait below ends when the session closes, including the hold for
+		// superseded streams, so revocation only has to close it.
+		go s.closeWhenRevoked(session, verified)
+	}
 	var expiry <-chan time.Time
 	if !verified.ExpiresAt.IsZero() {
 		timer := time.NewTimer(time.Until(verified.ExpiresAt))
@@ -1599,6 +1676,42 @@ func (s *Server) awaitCarrierEnd(ctx context.Context, session protocol.Session, 
 		}
 		_ = session.Close()
 		<-session.CloseChan()
+	}
+}
+
+func (s *Server) closeWhenRevoked(session protocol.Session, verified VerifiedCarrier) {
+	select {
+	case <-session.CloseChan():
+	case <-verified.Revoked:
+		s.logRevoked(verified)
+		_ = session.Close()
+	}
+}
+
+// refuseRevokedCarrier ends a carrier whose credential was replaced between its
+// verification and its registration.
+func (s *Server) refuseRevokedCarrier(rw protocol.FrameReadWriter, session protocol.Session, verified VerifiedCarrier) {
+	s.logRevoked(verified)
+	_ = s.writeAckFrame(rw, protocol.Frame{Type: protocol.FrameError, Error: "unauthorized"})
+	_ = session.Close()
+}
+
+func (s *Server) logRevoked(verified VerifiedCarrier) {
+	if s.redactConnLogs {
+		s.logger.Info("carrier credential revoked, tearing down session")
+	} else {
+		s.logger.Info("carrier credential revoked, tearing down session", "id", verified.ID)
+	}
+}
+
+// isRevoked reports whether a credential was replaced or removed; a nil channel
+// belongs to a credential that cannot be.
+func isRevoked(revoked <-chan struct{}) bool {
+	select {
+	case <-revoked:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -2043,6 +2156,8 @@ type carrier struct {
 	drainOnce     sync.Once
 	// expiresAt is the verified token expiry; zero means no token deadline.
 	expiresAt time.Time
+	// revoked closes when the credential is replaced; nil means it cannot be.
+	revoked <-chan struct{}
 }
 
 var errCarrierDraining = errors.New("carrier draining")
@@ -2206,6 +2321,11 @@ func newRegistry() *registry {
 func (r *registry) register(c *carrier, hostnames []string) (accepted, refused []string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	// Checked under the lock that assigns routes, so a revoked credential cannot
+	// take the route back from the carrier that replaced it.
+	if isRevoked(c.revoked) {
+		return nil, nil
+	}
 	accepted = make([]string, 0, len(hostnames))
 	for _, host := range hostnames {
 		host = normalizeHost(host)

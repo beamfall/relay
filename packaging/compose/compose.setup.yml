@@ -1,0 +1,69 @@
+# Written by `beamfall-relay setup --layout compose`. The image and published
+# ports are in .env; relayd's settings are in relay/relayd.env.
+#
+# Start or upgrade:  docker compose up -d
+# Manage homes:      docker compose run --rm admin add-server home.example.com
+# Find problems:     docker compose run --rm admin check
+services:
+  relayd:
+    image: "${BEAMFALL_RELAY_IMAGE:?set the relay image in .env}"
+    restart: unless-stopped
+    # relayd drains visitors for up to RELAYD_SHUTDOWN_GRACE (30s) when stopped.
+    # Keep this longer if you raise that setting.
+    stop_grace_period: 40s
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    env_file:
+      - ./relay/relayd.env
+    # Docker publishes these on every interface, ahead of ufw and firewalld rules.
+    # Forward the public port at layer 4 only: relayd routes TLS without decrypting it.
+    ports:
+      - "${RELAY_PUBLIC_PORT:-443}:8443"
+      - "${RELAY_CARRIER_PORT:-9443}:9443"
+      - "${RELAY_CARRIER_PORT:-9443}:9443/udp"
+    # Keep at least RELAYD_STREAM_MEMORY_BUDGET_BYTES (320 MiB) plus 128 MiB.
+    mem_limit: 512m
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    # These cap disk use, not age. For the published 24-hour window use a logging
+    # driver with age-based expiry (docs/operator-self-hosted-relay.md).
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    # The directory is mounted, not single files: a replaced file would otherwise
+    # stay invisible to the container until it is recreated.
+    volumes:
+      - ./relay:/etc/beamfall-relay:ro
+      - relayd_state:/var/lib/beamfall-relay
+
+  # Runs the beamfall-relay command against this installation; never starts by itself.
+  admin:
+    image: "${BEAMFALL_RELAY_IMAGE:?set the relay image in .env}"
+    profiles:
+      - admin
+    entrypoint: ["/usr/local/bin/beamfall-relay"]
+    # Root inside the container only: it owns the CA key and hands files to relayd's uid.
+    user: "0:0"
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      disable: true
+    volumes:
+      - .:/etc/beamfall-relay
+
+volumes:
+  relayd_state:

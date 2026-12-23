@@ -230,11 +230,11 @@ func TestCacheCarrierSupersedesPreviousSession(t *testing.T) {
 	first := newCloseTrackingSession()
 	second := newCloseTrackingSession()
 
-	reg.register("carrier-1", first)
+	reg.register("carrier-1", first, nil)
 	if first.IsClosed() {
 		t.Fatal("first cache carrier session closed on initial register")
 	}
-	reg.register("carrier-1", second)
+	reg.register("carrier-1", second, nil)
 	if !first.IsClosed() {
 		t.Fatal("superseded cache carrier session was not closed")
 	}
