@@ -85,7 +85,7 @@ func TestCarrierTLSNegotiatesHybridPostQuantumKeyExchange(t *testing.T) {
 		// Server.Start sets this ALPN on the carrier config before listening.
 		serverTLS := carrierServerTLSConfig(cert)
 		serverTLS.NextProtos = []string{"beamfall-relay-carrier/1"}
-		ln, err := listenQUICCarrier("127.0.0.1:0", serverTLS)
+		ln, err := listenQUICCarrier("127.0.0.1:0", serverTLS, nil)
 		if err != nil {
 			t.Fatalf("listen quic carrier: %v", err)
 		}

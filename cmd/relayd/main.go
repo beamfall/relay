@@ -30,70 +30,41 @@ func main() {
 			os.Exit(runCacheSupervisor(os.Args[2:]))
 		}
 	}
-	fairUseEnabledDefault, err := config.BoolEnvOrDefault(os.Getenv("RELAYD_FAIR_USE_ENABLED"), false)
-	if err != nil {
-		log.Fatalf("load fair-use enabled default: %v", err)
-	}
-	fairUseWindowDaysDefault, err := config.IntEnvOrDefault(os.Getenv("RELAYD_FAIR_USE_WINDOW_DAYS"), 30)
-	if err != nil {
-		log.Fatalf("load fair-use window default: %v", err)
-	}
-	fairUseSoftLimitDefault, err := config.Int64EnvOrDefault(os.Getenv("RELAYD_FAIR_USE_SOFT_LIMIT_BYTES"), 0)
-	if err != nil {
-		log.Fatalf("load fair-use soft limit default: %v", err)
-	}
-	fairUseHardLimitDefault, err := config.Int64EnvOrDefault(os.Getenv("RELAYD_FAIR_USE_HARD_LIMIT_BYTES"), 0)
-	if err != nil {
-		log.Fatalf("load fair-use hard limit default: %v", err)
-	}
-	fairUseThrottledMaxConnsDefault, err := config.IntEnvOrDefault(os.Getenv("RELAYD_FAIR_USE_THROTTLED_MAX_CONNS"), 4)
-	if err != nil {
-		log.Fatalf("load fair-use throttled max conns default: %v", err)
-	}
-	fairUseLeaseTTLDefault, err := config.DurationEnvOrDefault(os.Getenv("RELAYD_FAIR_USE_LEASE_TTL"), relay.DefaultFairUseLeaseTTL)
-	if err != nil {
-		log.Fatalf("load fair-use lease TTL default: %v", err)
-	}
-	fairUseFenceMarginDefault, err := config.DurationEnvOrDefault(os.Getenv("RELAYD_FAIR_USE_FENCE_MARGIN"), relay.DefaultFairUseFenceMargin)
-	if err != nil {
-		log.Fatalf("load fair-use fence margin default: %v", err)
-	}
-	maxPublicConnsDefault, err := config.IntEnvOrDefault(os.Getenv("RELAYD_MAX_PUBLIC_CONNS"), 1024)
-	if err != nil {
-		log.Fatalf("load max public conns default: %v", err)
-	}
-	maxPublicConnsPerIPDefault, err := config.IntEnvOrDefault(os.Getenv("RELAYD_MAX_PUBLIC_CONNS_PER_IP"), 64)
-	if err != nil {
-		log.Fatalf("load max public conns per IP default: %v", err)
-	}
-	maxStreamsPerCarrierIPDefault, err := config.IntEnvOrDefault(os.Getenv("RELAYD_MAX_STREAMS_PER_IP_PER_CARRIER"), 0)
-	if err != nil {
-		log.Fatalf("load max streams per IP per carrier default: %v", err)
-	}
-	clientWriteStallTimeoutDefault, err := config.DurationEnvOrDefault(os.Getenv("RELAYD_CLIENT_WRITE_STALL_TIMEOUT"), relay.DefaultClientWriteStallTimeout)
-	if err != nil {
-		log.Fatalf("load client write stall timeout default: %v", err)
-	}
-	streamMemoryBudgetDefault, err := config.Int64EnvOrDefault(os.Getenv("RELAYD_STREAM_MEMORY_BUDGET_BYTES"), relay.DefaultStreamMemoryBudgetBytes)
-	if err != nil {
-		log.Fatalf("load stream memory budget default: %v", err)
-	}
+	var problems startupProblems
+	fairUseEnabledDefault := fromEnv(&problems, "RELAYD_FAIR_USE_ENABLED", config.BoolEnvOrDefault, false)
+	fairUseWindowDaysDefault := fromEnv(&problems, "RELAYD_FAIR_USE_WINDOW_DAYS", config.IntEnvOrDefault, 30)
+	fairUseSoftLimitDefault := fromEnv(&problems, "RELAYD_FAIR_USE_SOFT_LIMIT_BYTES", config.Int64EnvOrDefault, 0)
+	fairUseHardLimitDefault := fromEnv(&problems, "RELAYD_FAIR_USE_HARD_LIMIT_BYTES", config.Int64EnvOrDefault, 0)
+	fairUseThrottledMaxConnsDefault := fromEnv(&problems, "RELAYD_FAIR_USE_THROTTLED_MAX_CONNS", config.IntEnvOrDefault, 4)
+	fairUseLeaseTTLDefault := fromEnv(&problems, "RELAYD_FAIR_USE_LEASE_TTL", config.DurationEnvOrDefault, relay.DefaultFairUseLeaseTTL)
+	fairUseFenceMarginDefault := fromEnv(&problems, "RELAYD_FAIR_USE_FENCE_MARGIN", config.DurationEnvOrDefault, relay.DefaultFairUseFenceMargin)
+	maxPublicConnsDefault := fromEnv(&problems, "RELAYD_MAX_PUBLIC_CONNS", config.IntEnvOrDefault, 1024)
+	maxPublicConnsPerIPDefault := fromEnv(&problems, "RELAYD_MAX_PUBLIC_CONNS_PER_IP", config.IntEnvOrDefault, 64)
+	maxStreamsPerCarrierIPDefault := fromEnv(&problems, "RELAYD_MAX_STREAMS_PER_IP_PER_CARRIER", config.IntEnvOrDefault, 0)
+	clientWriteStallTimeoutDefault := fromEnv(&problems, "RELAYD_CLIENT_WRITE_STALL_TIMEOUT", config.DurationEnvOrDefault, relay.DefaultClientWriteStallTimeout)
+	streamMemoryBudgetDefault := fromEnv(&problems, "RELAYD_STREAM_MEMORY_BUDGET_BYTES", config.Int64EnvOrDefault, relay.DefaultStreamMemoryBudgetBytes)
 	streamCap, err := registerStreamCapFlag(flag.CommandLine, os.Getenv("RELAYD_STREAM_CAP"))
 	if err != nil {
-		log.Fatalf("load stream cap default: %v", err)
+		problems.addEnv("RELAYD_STREAM_CAP", "must be a whole number")
+		streamCap, _ = registerStreamCapFlag(flag.CommandLine, "")
 	}
 	hmacNonceStoreCapacity, err := registerHMACNonceStoreCapacityFlag(flag.CommandLine, os.Getenv("RELAYD_HMAC_NONCE_STORE_CAPACITY"))
 	if err != nil {
-		log.Fatalf("load hmac nonce store capacity default: %v", err)
+		problems.addEnv("RELAYD_HMAC_NONCE_STORE_CAPACITY", "must be a whole number")
+		hmacNonceStoreCapacity, _ = registerHMACNonceStoreCapacityFlag(flag.CommandLine, "")
 	}
-	redactConnectionLogsDefault, err := config.BoolEnvOrDefault(os.Getenv("RELAYD_REDACT_CONNECTION_LOGS"), true)
-	if err != nil {
-		log.Fatalf("load connection-log redaction default: %v", err)
-	}
-	adminAllowPublicDefault, err := config.BoolEnvOrDefault(os.Getenv("RELAYD_ADMIN_ALLOW_PUBLIC"), false)
-	if err != nil {
-		log.Fatalf("load admin-allow-public default: %v", err)
-	}
+	redactConnectionLogsDefault := fromEnv(&problems, "RELAYD_REDACT_CONNECTION_LOGS", config.BoolEnvOrDefault, true)
+	adminAllowPublicDefault := fromEnv(&problems, "RELAYD_ADMIN_ALLOW_PUBLIC", config.BoolEnvOrDefault, false)
+	publicPeekTimeoutDefault := fromEnv(&problems, "RELAYD_PUBLIC_PEEK_TIMEOUT", config.DurationEnvOrDefault, 3*time.Second)
+	maxCarrierConnsDefault := fromEnv(&problems, "RELAYD_MAX_CARRIER_CONNS", config.IntEnvOrDefault, relay.DefaultMaxCarrierConns)
+	maxPendingCarrierConnsDefault := fromEnv(&problems, "RELAYD_MAX_PENDING_CARRIER_CONNS", config.IntEnvOrDefault, relay.DefaultMaxPendingCarrierConns)
+	maxPendingCarrierConnsPerIPDefault := fromEnv(&problems, "RELAYD_MAX_PENDING_CARRIER_CONNS_PER_IP", config.IntEnvOrDefault, relay.DefaultMaxPendingCarrierConnsPerSource)
+	rateBytesPerSecDefault := fromEnv(&problems, "RELAYD_RATE_BYTES_PER_SEC", config.Int64EnvOrDefault, int64(0))
+	rateBurstBytesDefault := fromEnv(&problems, "RELAYD_RATE_BURST_BYTES", config.Int64EnvOrDefault, int64(0))
+	shutdownGraceDefault := fromEnv(&problems, "RELAYD_SHUTDOWN_GRACE", config.DurationEnvOrDefault, 30*time.Second)
+	expiredSessionDrainDefault := fromEnv(&problems, "RELAYD_EXPIRED_SESSION_DRAIN", config.DurationEnvOrDefault, 30*time.Second)
+	supersededStreamMaxAgeDefault := fromEnv(&problems, "RELAYD_SUPERSEDED_STREAM_MAX_AGE", config.DurationEnvOrDefault, 4*time.Hour)
+	yamuxStreamWindowBytesDefault := fromEnv(&problems, "RELAYD_YAMUX_STREAM_WINDOW_BYTES", config.IntEnvOrDefault, 0)
 
 	var (
 		publicAddr               = flag.String("public-addr", config.EnvOrDefault(os.Getenv("RELAYD_PUBLIC_ADDR"), ":8443"), "public TLS passthrough listener address")
@@ -107,16 +78,17 @@ func main() {
 		tokenFile                = flag.String("token-file", os.Getenv("RELAYD_TOKEN_FILE"), "carrier token/secret file for self-hosted/test deployments (see --token-mode)")
 		tokenMode                = flag.String("token-mode", config.EnvOrDefault(os.Getenv("RELAYD_TOKEN_MODE"), defaultTokenMode), "carrier token verification mode: 'hmac' (production default; the token file/env value is a shared SECRET and carriers present expiring, replay-resistant v2 tunnel tokens) or 'static' (insecure development only; requires BEAMFALL_RELAY_DEV=1)")
 		hmacNonceStorePath       = flag.String("hmac-nonce-store", config.EnvOrDefault(os.Getenv("RELAYD_HMAC_NONCE_STORE"), defaultHMACNonceStorePath), "hmac token mode only: persistent replay-state file. All relay instances must use the same path on storage with POSIX lock/atomic-rename semantics; startup fails closed if it cannot be initialized")
-		hostnames                = flag.String("hostnames", os.Getenv("RELAYD_HOSTNAMES"), "comma-separated hostnames this relay accepts")
+		hostnames                = flag.String("hostnames", os.Getenv("RELAYD_HOSTNAMES"), "comma-separated hostnames this relay accepts with the shared token; use --servers-file instead when homes should not be able to act for each other")
+		serversFile              = flag.String("servers-file", os.Getenv("RELAYD_SERVERS_FILE"), "file listing each home server's hostname with its own secret, as written by beamfall-relay add-server; changes apply without a restart. Replaces the shared token and --hostnames")
 		maxPublicConns           = flag.Int("max-public-conns", maxPublicConnsDefault, "max concurrently-handled public connections; over the cap accepts are closed; 0 uses the default")
 		maxPublicConnsPerIP      = flag.Int("max-public-conns-per-ip", maxPublicConnsPerIPDefault, "max concurrently-handled public connections from one IPv4 /32 or IPv6 /64 (defense-in-depth against partial-record floods); over the cap accepts are closed; 0 uses the default")
 		maxStreamsPerCarrierIP   = flag.Int("max-streams-per-ip-per-carrier", maxStreamsPerCarrierIPDefault, "max concurrent streams from one IPv4 /32 or IPv6 /64 to one carrier; 0 uses one quarter of --stream-cap (minimum 1)")
-		publicPeekTimeout        = flag.Duration("public-peek-timeout", 3*time.Second, "how long the public listener waits to read a client's TLS ClientHello for SNI-blind routing before closing the connection; shorter shrinks the partial-record flood window; 0 uses the default")
-		maxCarrierConns          = flag.Int("max-carrier-conns", relay.DefaultMaxCarrierConns, "max authenticated carrier sessions; size for twice the number of home servers (carrier rotation briefly holds two each); over the cap an authenticated carrier is refused with \"over capacity\"; 0 uses the default")
-		maxPendingCarrierConns   = flag.Int("max-pending-carrier-conns", relay.DefaultMaxPendingCarrierConns, "max carrier connections that have not yet authenticated (in backoff or handshake); when full a new connection replaces the oldest pending one of the source holding the most; 0 uses the default")
-		maxPendingCarrierPerIP   = flag.Int("max-pending-carrier-conns-per-ip", relay.DefaultMaxPendingCarrierConnsPerSource, "max unauthenticated carrier connections from one IPv4 /32 or IPv6 /64; over the cap accepts are closed; 0 uses the default")
-		rateBytes                = flag.Int64("rate-bytes-per-sec", 0, "per-carrier byte rate limit; 0 disables")
-		rateBurst                = flag.Int64("rate-burst-bytes", 0, "per-carrier byte rate burst; defaults to rate")
+		publicPeekTimeout        = flag.Duration("public-peek-timeout", publicPeekTimeoutDefault, "how long the public listener waits to read a client's TLS ClientHello for SNI-blind routing before closing the connection; shorter shrinks the partial-record flood window; 0 uses the default")
+		maxCarrierConns          = flag.Int("max-carrier-conns", maxCarrierConnsDefault, "max authenticated carrier sessions; size for twice the number of home servers (carrier rotation briefly holds two each); over the cap an authenticated carrier is refused with \"over capacity\"; 0 uses the default")
+		maxPendingCarrierConns   = flag.Int("max-pending-carrier-conns", maxPendingCarrierConnsDefault, "max carrier connections that have not yet authenticated (in backoff or handshake); when full a new connection replaces the oldest pending one of the source holding the most; 0 uses the default")
+		maxPendingCarrierPerIP   = flag.Int("max-pending-carrier-conns-per-ip", maxPendingCarrierConnsPerIPDefault, "max unauthenticated carrier connections from one IPv4 /32 or IPv6 /64; over the cap accepts are closed; 0 uses the default")
+		rateBytes                = flag.Int64("rate-bytes-per-sec", rateBytesPerSecDefault, "per-carrier byte rate limit; 0 disables")
+		rateBurst                = flag.Int64("rate-burst-bytes", rateBurstBytesDefault, "per-carrier byte rate burst; defaults to rate")
 		fairUseEnabled           = flag.Bool("fair-use-enabled", fairUseEnabledDefault, "enable rolling-window fair-use accounting and hard-limit throttling")
 		fairUseWindowDays        = flag.Int("fair-use-window-days", fairUseWindowDaysDefault, "fair-use rolling window in days")
 		fairUseSoftLimitBytes    = flag.Int64("fair-use-soft-limit-bytes", fairUseSoftLimitDefault, "fair-use soft limit in bytes; 0 disables soft crossings")
@@ -127,54 +99,44 @@ func main() {
 		fairUseOutboxPath        = flag.String("fair-use-outbox", config.EnvOrDefault(os.Getenv("RELAYD_FAIR_USE_OUTBOX"), defaultFairUseOutboxPath), "redis fair-use mode only: private durable final-delta outbox; startup fails closed unless existing records replay before listeners bind")
 		fairUseLeaseTTL          = flag.Duration("fair-use-lease-ttl", fairUseLeaseTTLDefault, "redis fair-use mode only: stream lease TTL; live streams survive a Redis outage shorter than lease TTL minus fence margin minus 10s (70s at the defaults)")
 		fairUseFenceMargin       = flag.Duration("fair-use-fence-margin", fairUseFenceMarginDefault, "redis fair-use mode only: the relay closes a stream this long before its unconfirmed lease can expire in Redis")
-		shutdownGrace            = flag.Duration("shutdown-grace", 30*time.Second, "on shutdown, stop accepting new public connections then wait this long for in-flight streams to drain before force-close; 0 = immediate")
-		expiredSessionDrain      = flag.Duration("expired-session-drain", 30*time.Second, "additional grace after token expiry for streams on a superseded carrier to drain; unsuperseded carriers still close at expiry")
-		supersededStreamMaxAge   = flag.Duration("superseded-stream-max-age", 4*time.Hour, "how long past its token expiry a superseded carrier may keep existing streams while a live same-identity carrier holds its hostnames; 0 restores the expired-session-drain cut")
+		shutdownGrace            = flag.Duration("shutdown-grace", shutdownGraceDefault, "on shutdown, stop accepting new public connections then wait this long for in-flight streams to drain before force-close; 0 = immediate")
+		expiredSessionDrain      = flag.Duration("expired-session-drain", expiredSessionDrainDefault, "additional grace after token expiry for streams on a superseded carrier to drain; unsuperseded carriers still close at expiry")
+		supersededStreamMaxAge   = flag.Duration("superseded-stream-max-age", supersededStreamMaxAgeDefault, "how long past its token expiry a superseded carrier may keep existing streams while a live same-identity carrier holds its hostnames; 0 restores the expired-session-drain cut")
 		redactConnectionLogs     = flag.Bool("redact-connection-logs", redactConnectionLogsDefault, "omit public remote address, SNI hostname, and carrier id from connection logs")
-		yamuxStreamWindowBytes   = flag.Int("yamux-stream-window-bytes", 0, "v1 (TLS/TCP) carrier per-stream flow-control window in bytes; 0 uses the 4 MiB default. The tunnel client's --yamux-stream-window-bytes MUST match.")
+		yamuxStreamWindowBytes   = flag.Int("yamux-stream-window-bytes", yamuxStreamWindowBytesDefault, "v1 (TLS/TCP) carrier per-stream flow-control window in bytes; 0 uses the 4 MiB default. The tunnel client's --yamux-stream-window-bytes MUST match.")
 		clientWriteStallTimeout  = flag.Duration("client-write-stall-timeout", clientWriteStallTimeoutDefault, "close a stream whose public client accepts no bytes for this long while the relay holds data for it; a client that takes any bytes inside the period keeps its stream; 0 uses the 5m default")
 		streamMemoryBudgetBytes  = flag.Int64("stream-memory-budget-bytes", streamMemoryBudgetDefault, "memory relayed streams may buffer in total; the relay carries at most this divided by one stream's worst-case buffer (twice the yamux stream window, or the 8 MiB QUIC stream window if larger) and refuses streams beyond it; keep the host memory limit at least 128 MiB above it; 0 uses the 320 MiB default")
 	)
 	flag.Parse()
 
 	if err := protocol.ValidateYamuxStreamWindowBytes(int64(*yamuxStreamWindowBytes)); err != nil {
-		log.Fatalf("configure carrier multiplexer: %v", err)
-	}
-	if err := validateTokenMode(*tokenMode, os.Getenv(config.DevModeEnv)); err != nil {
-		log.Fatalf("configure carrier token mode: %v", err)
-	}
-	token, err := config.SecretFromEnvOrFile(os.Getenv("RELAYD_TOKEN"), *tokenFile)
-	if err != nil {
-		log.Fatalf("load token: %v", err)
-	}
-	// Fail fast on a weak shared carrier token before any listener binds, so a
-	// brute-forceable secret can never reach the carrier-auth path.
-	if err := relay.ValidateTokenStrength(token); err != nil {
-		log.Fatalf("carrier token rejected: %v", err)
+		problems.addEnv("RELAYD_YAMUX_STREAM_WINDOW_BYTES", err.Error())
 	}
 	logger := slog.Default()
-	if limit, set := applyMemoryLimit(*streamMemoryBudgetBytes, os.Getenv("GOMEMLIMIT")); set {
-		logger.Info("go memory limit set from the stream memory budget", "bytes", limit)
-	}
-	certReloader, err := config.NewCertificateReloader(*certFile, *keyFile, logger)
-	if err != nil {
-		log.Fatalf("load carrier TLS certificate: %v", err)
-	}
+	certReloader := loadCarrierCertificate(&problems, *certFile, *keyFile, logger)
 	// Resolve the /metrics bearer credential from env or file (same secret
 	// handling as the carrier token — never argv/ps). Unset is fine for a
 	// loopback admin bind — the default deployment — so the load is optional;
 	// relay.Start fails closed on a non-loopback bind with no credential.
 	adminMetricsToken, err := config.OptionalSecretFromEnvOrFile(os.Getenv("RELAYD_ADMIN_METRICS_TOKEN"), *adminMetricsTokenFile)
 	if err != nil {
-		log.Fatalf("load admin metrics token: %v", err)
+		problems.addEnv("RELAYD_ADMIN_METRICS_TOKEN_FILE", err.Error())
 	}
-	hosts := config.SplitCSV(*hostnames)
-	if len(hosts) == 0 {
-		log.Fatal("at least one hostname is required")
+	credentials := loadCredentials(&problems, credentialSettings{
+		tokenMode:          *tokenMode,
+		devMode:            os.Getenv(config.DevModeEnv),
+		token:              os.Getenv("RELAYD_TOKEN"),
+		tokenFile:          *tokenFile,
+		hostnames:          config.SplitCSV(*hostnames),
+		serversFile:        *serversFile,
+		nonceStorePath:     *hmacNonceStorePath,
+		nonceStoreCapacity: *hmacNonceStoreCapacity,
+	})
+	if err := problems.err(); err != nil {
+		log.Fatal(err)
 	}
-	tokenVerifier, err := buildTokenVerifier(*tokenMode, token, hosts, *hmacNonceStorePath, *hmacNonceStoreCapacity)
-	if err != nil {
-		log.Fatalf("configure carrier token verifier: %v", err)
+	if limit, set := applyMemoryLimit(*streamMemoryBudgetBytes, os.Getenv("GOMEMLIMIT")); set {
+		logger.Info("go memory limit set from the stream memory budget", "bytes", limit)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -182,16 +144,23 @@ func main() {
 	signal.Notify(reloadSignals, syscall.SIGHUP)
 	defer signal.Stop(reloadSignals)
 	go certReloader.Watch(ctx, time.Minute, reloadSignals)
+	if credentials.servers != nil {
+		serversSignals := make(chan os.Signal, 1)
+		signal.Notify(serversSignals, syscall.SIGHUP)
+		defer signal.Stop(serversSignals)
+		go credentials.servers.watch(ctx, serversPollInterval, serversSignals, logger)
+	}
 	server, err := relay.Start(ctx, buildRelayConfig(relaydFlags{
 		publicAddr:               *publicAddr,
 		tokenMode:                *tokenMode,
-		tokenVerifier:            tokenVerifier,
+		tokenVerifier:            credentials.verifier,
 		carrierAddr:              *carrierAddr,
 		quicAddr:                 resolveQUICAddr(*quicAddr, *carrierAddr),
 		adminAddr:                *adminAddr,
 		adminAllowPublic:         *adminAllowPublic,
 		adminMetricsToken:        string(adminMetricsToken),
 		getCertificate:           certReloader.GetCertificate,
+		certificateNotAfter:      certReloader.NotAfter,
 		streamCap:                *streamCap,
 		maxPublicConns:           *maxPublicConns,
 		maxPublicConnsPerIP:      *maxPublicConnsPerIP,
@@ -505,6 +474,7 @@ type relaydFlags struct {
 	adminAllowPublic         bool
 	adminMetricsToken        string
 	getCertificate           func(*tls.ClientHelloInfo) (*tls.Certificate, error)
+	certificateNotAfter      func() time.Time
 	streamCap                int
 	maxPublicConns           int
 	maxPublicConnsPerIP      int
@@ -618,6 +588,7 @@ func buildRelayConfig(f relaydFlags) relay.Config {
 			GetCertificate: f.getCertificate,
 			MinVersion:     tls.VersionTLS13,
 		},
+		CarrierCertificateNotAfter:      f.certificateNotAfter,
 		TokenVerifier:                   f.tokenVerifier,
 		StreamCap:                       f.streamCap,
 		MaxPublicConns:                  f.maxPublicConns,

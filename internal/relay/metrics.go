@@ -80,6 +80,7 @@ const (
 	readinessPublicServing
 	readinessCarrierServing
 	readinessStopping
+	readinessQUICServing
 
 	readinessMandatoryServing = readinessPublicServing | readinessCarrierServing
 )
@@ -91,6 +92,9 @@ const (
 // after route registration and Ack succeed.
 type relayReadinessState struct {
 	lifecycle atomic.Uint32
+	// quicRequired is set before the state is shared, when a QUIC carrier
+	// listener is configured.
+	quicRequired bool
 }
 
 func (s *relayReadinessState) ready() bool {
@@ -99,6 +103,9 @@ func (s *relayReadinessState) ready() bool {
 	}
 	state := s.lifecycle.Load()
 	required := readinessConfigured | readinessMandatoryServing
+	if s.quicRequired {
+		required |= readinessQUICServing
+	}
 	return state&readinessStopping == 0 && state&required == required
 }
 
@@ -179,7 +186,11 @@ type metrics struct {
 	// handshake site. Nil until the registry is built (tests that never call
 	// newMetricsRegistry still exercise the atomics).
 	tunnelDials     *prometheus.CounterVec
-	tunnelSetupSecs prometheus.Histogram
+	carrierRefusals *prometheus.CounterVec
+	// certificateNotAfter reports the carrier certificate's expiry; nil omits
+	// the gauge.
+	certificateNotAfter func() time.Time
+	tunnelSetupSecs     prometheus.Histogram
 
 	// Established-stream latency (CORE-2246): the time each forwarded chunk
 	// spends in the relay, and how much that time changes from one chunk to the
@@ -213,6 +224,13 @@ func (m *metrics) initSLIs() {
 		Name: "beamfall_relay_tunnel_dials_total",
 		Help: "Carrier tunnel dial (handshake) attempts by outcome (success/unauthorized/nonce_store_full/invalid/error).",
 	}, []string{"outcome"})
+	m.carrierRefusals = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "beamfall_relay_carrier_refusals_total",
+		Help: "Carriers refused after a well-formed hello, by operator-side reason. The peer is never told the reason.",
+	}, []string{"reason"})
+	for _, reason := range refusalReasons {
+		m.carrierRefusals.WithLabelValues(reason)
+	}
 	m.tunnelSetupSecs = prometheus.NewHistogram(prometheus.HistogramOpts{
 		Name:    "beamfall_relay_tunnel_setup_seconds",
 		Help:    "Carrier tunnel setup latency: first handshake frame read to verified+acked, in seconds.",
@@ -283,6 +301,12 @@ func (t *forwardTimer) observe() {
 func (m *metrics) recordDial(outcome string) {
 	if m.tunnelDials != nil {
 		m.tunnelDials.WithLabelValues(outcome).Inc()
+	}
+}
+
+func (m *metrics) recordRefusal(reason string) {
+	if m.carrierRefusals != nil {
+		m.carrierRefusals.WithLabelValues(reason).Inc()
 	}
 }
 
@@ -375,6 +399,12 @@ func (m *metrics) newMetricsRegistry() *prometheus.Registry {
 		"Bounded operational-log retention window in seconds (ADR-0103).",
 		func() int64 { return int64(OperationalLogRetentionWindow / time.Second) })
 
+	if m.certificateNotAfter != nil {
+		gaugeInt("beamfall_relay_carrier_certificate_not_after_seconds",
+			"Expiry of the carrier TLS certificate now in use, as a Unix time in seconds.",
+			func() int64 { return m.certificateNotAfter().Unix() })
+	}
+
 	if m.fairUse != nil {
 		gaugeInt("beamfall_relay_fairuse_window_bytes",
 			"Bytes accounted in the current rolling fair-use window.",
@@ -426,7 +456,7 @@ func (m *metrics) newMetricsRegistry() *prometheus.Registry {
 		}
 	}
 
-	reg.MustRegister(m.tunnelDials, m.tunnelSetupSecs, m.streamForwardSecs, m.streamForwardJitter)
+	reg.MustRegister(m.tunnelDials, m.carrierRefusals, m.tunnelSetupSecs, m.streamForwardSecs, m.streamForwardJitter)
 	return reg
 }
 

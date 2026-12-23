@@ -2,6 +2,7 @@ package relay
 
 import (
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -80,7 +81,8 @@ func TestMetricsLabelsAreBoundedOnly(t *testing.T) {
 	// violation.
 	// `direction` (CORE-2246) is the established-stream histograms' two-valued
 	// forwarding direction, to_carrier or to_client.
-	allowedLabelKeys := map[string]bool{"outcome": true, "le": true, "direction": true}
+	// `reason` (CORE-1390) is why a carrier was refused, one of refusalReasons.
+	allowedLabelKeys := map[string]bool{"outcome": true, "le": true, "direction": true, "reason": true}
 
 	assertBoundedLabels := func(t *testing.T, m *metrics) {
 		t.Helper()
@@ -94,7 +96,10 @@ func TestMetricsLabelsAreBoundedOnly(t *testing.T) {
 			}
 			labels := line[open+1 : strings.IndexByte(line, '}')]
 			for _, pair := range strings.Split(labels, ",") {
-				key := strings.TrimSpace(strings.SplitN(pair, "=", 2)[0])
+				key, value, _ := strings.Cut(strings.TrimSpace(pair), "=")
+				if key == "reason" && !slices.Contains(refusalReasons, strings.Trim(value, `"`)) {
+					t.Fatalf("carrier refusal reason %s is not in the fixed set", value)
+				}
 				if key != "" && !allowedLabelKeys[key] {
 					t.Fatalf("ADR-0146 §9 violation: unexpected label key %q in line %q", key, line)
 				}

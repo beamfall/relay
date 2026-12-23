@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -23,7 +24,17 @@ type CertificateReloader struct {
 	mu          sync.Mutex
 	certState   os.FileInfo
 	keyState    os.FileInfo
+	notAfter    atomic.Int64 // Unix seconds
+	lastWarned  time.Time
 }
+
+const (
+	certificateExpiryWarning  = 14 * 24 * time.Hour
+	certificateWarnInterval   = 24 * time.Hour
+	keyReadableByOthers       = 0o077
+	namedCurveHint            = "the key may store its curve as explicit parameters, as macOS openssl does by default; recreate it with -pkeyopt ec_param_enc:named_curve"
+	explicitCurveParseFailure = "invalid ECDSA parameters"
+)
 
 // NewCertificateReloader loads the initial certificate before any listener can
 // bind. Later reload failures leave this initial or most recently loaded pair
@@ -32,7 +43,7 @@ func NewCertificateReloader(certFile, keyFile string, logger *slog.Logger) (*Cer
 	if logger == nil {
 		logger = slog.Default()
 	}
-	certificate, certState, keyState, _, err := loadCertificatePair(certFile, keyFile)
+	certificate, certState, keyState, notAfter, err := loadCertificatePair(certFile, keyFile)
 	if err != nil {
 		return nil, err
 	}
@@ -44,7 +55,33 @@ func NewCertificateReloader(certFile, keyFile string, logger *slog.Logger) (*Cer
 		keyState:  keyState,
 	}
 	reloader.certificate.Store(certificate)
+	reloader.notAfter.Store(notAfter.Unix())
+	logger.Info("carrier TLS certificate loaded", "not_after", notAfter.UTC().Format(time.RFC3339))
+	reloader.warnKeyMode()
+	reloader.warnExpiry(time.Now())
 	return reloader, nil
+}
+
+// NotAfter is the expiry of the certificate in use.
+func (r *CertificateReloader) NotAfter() time.Time { return time.Unix(r.notAfter.Load(), 0) }
+
+// warnKeyMode warns instead of refusing: some deployments grant a group read
+// access to the key on purpose.
+func (r *CertificateReloader) warnKeyMode() {
+	if mode := r.keyState.Mode().Perm(); mode&keyReadableByOthers != 0 {
+		r.logger.Warn("carrier TLS key is accessible to other users; set it to 0600", "mode", fmt.Sprintf("%#o", mode))
+	}
+}
+
+// warnExpiry warns at most daily while the certificate is close to expiry.
+func (r *CertificateReloader) warnExpiry(now time.Time) {
+	remaining := r.NotAfter().Sub(now)
+	if remaining > certificateExpiryWarning || (!r.lastWarned.IsZero() && now.Sub(r.lastWarned) < certificateWarnInterval) {
+		return
+	}
+	r.lastWarned = now
+	r.logger.Warn("carrier TLS certificate is expired or close to expiry; homes cannot connect once it expires",
+		"not_after", r.NotAfter().UTC().Format(time.RFC3339))
 }
 
 // GetCertificate returns the current immutable pair for each new TLS
@@ -101,6 +138,7 @@ func (r *CertificateReloader) reload(reason string, onlyIfChanged bool) (bool, e
 			return false, err
 		}
 		if sameCertificateFile(certState, r.certState) && sameCertificateFile(keyState, r.keyState) {
+			r.warnExpiry(time.Now())
 			return false, nil
 		}
 	}
@@ -113,7 +151,11 @@ func (r *CertificateReloader) reload(reason string, onlyIfChanged bool) (bool, e
 	r.certificate.Store(certificate)
 	r.certState = certState
 	r.keyState = keyState
+	r.notAfter.Store(notAfter.Unix())
+	r.lastWarned = time.Time{}
 	r.logger.Info("carrier TLS certificate reloaded", "reason", reason, "not_after", notAfter.UTC().Format(time.RFC3339))
+	r.warnKeyMode()
+	r.warnExpiry(time.Now())
 	return true, nil
 }
 
@@ -128,6 +170,9 @@ func loadCertificatePair(certFile, keyFile string) (*tls.Certificate, os.FileInf
 	}
 	certificate, err := tls.LoadX509KeyPair(certFile, keyFile)
 	if err != nil {
+		if strings.Contains(err.Error(), explicitCurveParseFailure) {
+			return nil, nil, nil, time.Time{}, fmt.Errorf("load TLS key pair: %w (%s)", err, namedCurveHint)
+		}
 		return nil, nil, nil, time.Time{}, fmt.Errorf("load TLS key pair: %w", err)
 	}
 	certAfter, keyAfter, err := statCertificatePair(certFile, keyFile)
