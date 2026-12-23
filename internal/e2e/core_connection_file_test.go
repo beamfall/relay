@@ -24,7 +24,7 @@ func TestCoreConnectsFromConnectionFile(t *testing.T) {
 	}
 	core := requireExecutableEnv(t, "BEAMFALL_CORE_BIN")
 	if err := exec.Command(core, "relay", "--help").Run(); err != nil {
-		t.Skip("this Core version has no relay command")
+		t.Fatalf("BEAMFALL_CORE_BIN has no relay command; use a Core version that has it: %v", err)
 	}
 	relayd, _ := buildPrograms(t)
 	installation, publicPort, relayLog := startOperatorRelay(t, relayd)

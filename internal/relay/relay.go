@@ -868,7 +868,9 @@ func (s *Server) reserveCarrierSlot(rw protocol.FrameReadWriter) (func(), bool) 
 	default:
 		s.metrics.carrierOverCap.Add(1)
 		s.metrics.recordRefusal(refusalOverCapacity)
-		s.logger.Warn("carrier refused", "reason", refusalOverCapacity, "max_carrier_conns", cap(s.carrierSlots))
+		if s.carrierRejectLog.shouldLog(refusalOverCapacity) {
+			s.logger.Warn("carrier refused", "reason", refusalOverCapacity, "max_carrier_conns", cap(s.carrierSlots))
+		}
 		_ = protocol.WriteFrame(rw, protocol.Frame{Type: protocol.FrameError, Error: "over capacity"})
 		return nil, false
 	}
@@ -1174,9 +1176,12 @@ func (s *Server) carrierHandshake(ctx context.Context, rw protocol.FrameReadWrit
 			setHandshakeOutcome(span, dialOutcomeInvalid)
 			s.metrics.recordDial(dialOutcomeInvalid)
 			s.metrics.handshakeFailures.Add(1)
-			if s.redactConnLogs {
+			switch {
+			case !s.carrierRejectLog.shouldLog("cache disabled"):
+				// The handshake failure counter still counts it.
+			case s.redactConnLogs:
 				s.logger.Warn("cache carrier surface refused", "reason", "disabled")
-			} else {
+			default:
 				s.logger.Warn("cache carrier surface refused", "remote", remote, "reason", "disabled")
 			}
 			_ = protocol.WriteFrame(rw, protocol.Frame{Type: protocol.FrameError, Error: "invalid hello"})

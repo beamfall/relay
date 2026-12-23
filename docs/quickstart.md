@@ -143,5 +143,5 @@ Back up the `operator` directory in the installation: it holds the CA key. Witho
 the relay up again and give every home a new connection file.
 
 Several people's homes can share one relay, because each has its own secret. Before you offer that,
-set traffic limits: see
+set traffic limits and a stream limit for each home: see
 [Hosted / multi-tenant deployments](operator-self-hosted-relay.md#hosted--multi-tenant-deployments).

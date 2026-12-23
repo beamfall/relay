@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/beamfall/relay/internal/protocol"
 )
 
 // TestRejectSamplingSuppressesRepeatedCallsWithinInterval exercises
@@ -97,11 +99,21 @@ func TestCarrierRefusalSamplingUnderFlood(t *testing.T) {
 			remote := &net.TCPAddr{IP: net.IPv4(203, 0, 113, byte(i)), Port: 1000}
 			s.carrierHandshake(t.Context(), &rwPair{r: helloFrame(t, []byte("wrong"), []string{"a.relay.test"}), w: &bytes.Buffer{}}, remote)
 			s.carrierHandshake(t.Context(), &rwPair{r: &bytes.Buffer{}, w: &bytes.Buffer{}}, remote)
+			var cacheHello bytes.Buffer
+			if err := protocol.WriteFrame(&cacheHello, protocol.Frame{Type: protocol.FrameHello, Hello: &protocol.Hello{
+				Version: protocol.Version, Token: []byte("wrong"), Hostnames: []string{"a.relay.test"}, Surface: protocol.SurfaceCache,
+				CacheProtocolVersion: protocol.CacheProtocolVersion, CacheVerificationKey: make([]byte, protocol.MinCacheVerificationBytes),
+			}}); err != nil {
+				t.Fatal(err)
+			}
+			s.carrierHandshake(t.Context(), &rwPair{r: &cacheHello, w: &bytes.Buffer{}}, remote)
+			// No slots exist, so every reservation is over capacity.
+			s.reserveCarrierSlot(&rwPair{r: &bytes.Buffer{}, w: &bytes.Buffer{}})
 		}
 	}
 	want := func(lines int) {
 		t.Helper()
-		for _, message := range []string{"carrier unauthorized", "carrier handshake failed"} {
+		for _, message := range []string{"carrier unauthorized", "carrier handshake failed", "cache carrier surface refused", "carrier refused"} {
 			if got := strings.Count(logs.String(), message); got != lines {
 				t.Errorf("%q logged %d times, want %d", message, got, lines)
 			}
@@ -109,8 +121,8 @@ func TestCarrierRefusalSamplingUnderFlood(t *testing.T) {
 	}
 	refuse(25)
 	want(1)
-	if got := s.metrics.handshakeFailures.Load(); got != 50 {
-		t.Errorf("counted %d failures, want 50", got)
+	if got := s.metrics.handshakeFailures.Load(); got != 75 {
+		t.Errorf("counted %d failures, want 75", got)
 	}
 	clock.Advance(time.Minute)
 	refuse(1)

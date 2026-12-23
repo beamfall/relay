@@ -878,6 +878,13 @@ needs both. `relayd` emits a startup **warning** when it launches with neither c
 (`no abuse controls enabled …`); treat that warning as a hard blocker for any multi-tenant
 deployment.
 
+Neither control stops one home's viewers from taking every stream. All homes share the relay's
+stream memory (40 streams at the defaults), but one home may hold up to `--stream-cap` of them (64
+at the default). Set `--stream-cap` well below the shared total, for example `16`. The limit for one
+viewer address then falls to a quarter of that, so set `--max-streams-per-ip-per-carrier` as well if
+a household needs more than 4 streams at once. You can raise `--stream-memory-budget-bytes` instead
+if the host has the memory.
+
 Hosted multi-instance deployments must set `RELAYD_FAIR_USE_STORE=redis` and point every relay
 at the same Redis deployment. The shared backend uses Redis server time, atomic rolling-window
 increments, and fleet-wide stream reservations. The normal hosted cap remains three streams per
