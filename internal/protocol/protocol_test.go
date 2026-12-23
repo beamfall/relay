@@ -2,6 +2,11 @@ package protocol
 
 import (
 	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"regexp"
 	"testing"
 )
 
@@ -42,6 +47,29 @@ func TestHelloSurfaceDefaultsToPassthrough(t *testing.T) {
 	}
 	if surface != SurfacePassthrough {
 		t.Fatalf("surface = %q, want %q", surface, SurfacePassthrough)
+	}
+}
+
+func TestCacheKeySchemaMatchesHelloSurface(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join(filepath.Dir(vectorsPath(t)), "schema.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var schema struct {
+		Definitions map[string]struct {
+			Properties map[string]struct{ Pattern string }
+		}
+	}
+	if err := json.Unmarshal(raw, &schema); err != nil {
+		t.Fatal(err)
+	}
+	pattern := regexp.MustCompile(schema.Definitions["Hello"].Properties["cache_verification_key"].Pattern)
+	for n := MinCacheVerificationBytes - 3; n <= MinCacheVerificationBytes+5; n++ {
+		key := bytes.Repeat([]byte{0xff}, n)
+		_, err := HelloSurface(&Hello{Surface: SurfaceCache, CacheProtocolVersion: CacheProtocolVersion, CacheVerificationKey: key})
+		if pattern.MatchString(base64.StdEncoding.EncodeToString(key)) != (err == nil) {
+			t.Errorf("schema and hello disagree for %d-byte key", n)
+		}
 	}
 }
 

@@ -719,7 +719,7 @@ func (c *Client) accept(ctx context.Context, session protocol.Session) error {
 		case slots <- struct{}{}:
 		default:
 			c.logger.Warn("tunnel stream cap reached")
-			_ = stream.Close()
+			protocol.AbortStream(stream)
 			continue
 		}
 		streams.begin()
@@ -752,19 +752,21 @@ var tunnelCopyBufPool = sync.Pool{
 }
 
 func (c *Client) handleStream(ctx context.Context, stream net.Conn, streams *sessionStreams) {
-	defer stream.Close() //nolint:errcheck // stream cleanup after bidirectional copy.
 	dialer := net.Dialer{Timeout: defaultBackendDialTimeout}
 	backend, err := dialer.DialContext(ctx, "tcp", c.cfg.BackendAddr)
 	if err != nil {
 		c.logger.Warn("tunnel backend dial failed", "err", err)
+		protocol.AbortStream(stream)
 		streams.finish(nil)
 		return
 	}
 	defer backend.Close() //nolint:errcheck // backend cleanup after bidirectional copy.
 	defer streams.finish(backend)
 	if !streams.attachBackend(backend) {
+		protocol.AbortStream(stream)
 		return
 	}
+	defer stream.Close() //nolint:errcheck // stream cleanup after bidirectional copy.
 	done := make(chan error, 2)
 	copyDir := func(dst, src net.Conn) {
 		bufPtr := tunnelCopyBufPool.Get().(*[]byte)

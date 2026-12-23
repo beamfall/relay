@@ -85,7 +85,7 @@ func TestPersistedFilesCarryOnlySingleTunnelRecordsAndExpire(t *testing.T) {
 	}
 
 	// The nonce store keeps only opaque nonce -> expiry, and sweeps every
-	// entry once its expiry passes.
+	// entry once its expiry has passed on all supported replica clocks.
 	noncePath := filepath.Join(t.TempDir(), "hmac-nonces.json")
 	store, err := NewFileHMACNonceStore(noncePath)
 	if err != nil {
@@ -98,7 +98,8 @@ func TestPersistedFilesCarryOnlySingleTunnelRecordsAndExpire(t *testing.T) {
 			t.Fatalf("admit %s = %v, %v", nonce, ok, err)
 		}
 	}
-	if ok, err := store.Admit(ctx, "00000000000000000000000000000003", now.Add(3*time.Minute), now.Add(2*time.Minute)); err != nil || !ok {
+	later := now.Add(time.Minute + nonceRetentionSkew)
+	if ok, err := store.Admit(ctx, "00000000000000000000000000000003", later.Add(time.Minute), later); err != nil || !ok {
 		t.Fatalf("admit after expiry = %v, %v", ok, err)
 	}
 	state, err := store.readState()

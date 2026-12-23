@@ -164,7 +164,16 @@ func TestFileHMACNonceStoreExpiresPersistedNonce(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reopen store: %v", err)
 	}
-	if admitted, err := reopened.Admit(context.Background(), nonce, now.Add(3*time.Minute), now.Add(2*time.Minute)); err != nil || !admitted {
+	exp := now.Add(time.Minute)
+	fast := exp.Add(2*MaxIssuedAtSkew - time.Millisecond)
+	if ok, err := reopened.Admit(t.Context(), strings.Repeat("12", hmacNonceBytes), fast.Add(time.Minute), fast); err != nil || !ok {
+		t.Fatalf("fast replica sweep: %v, %v", ok, err)
+	}
+	if ok, err := store.Admit(t.Context(), nonce, exp, fast.Add(-2*MaxIssuedAtSkew)); err != nil || ok {
+		t.Fatalf("slow replica replay: %v, %v", ok, err)
+	}
+	later := exp.Add(2 * MaxIssuedAtSkew)
+	if admitted, err := reopened.Admit(t.Context(), nonce, later.Add(time.Minute), later); err != nil || !admitted {
 		t.Fatalf("post-expiry admit = %t, %v; want true, nil", admitted, err)
 	}
 }

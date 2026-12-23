@@ -86,7 +86,7 @@ func TestHostedPubkeysReloaderReloadsAndPreservesOnBadFile(t *testing.T) {
 	}
 
 	path := filepath.Join(t.TempDir(), "pubkeys.json")
-	writeKeys := func(m map[string]ed25519.PublicKey) {
+	writeKeys := func(path string, m map[string]ed25519.PublicKey) {
 		t.Helper()
 		enc := make(map[string]string, len(m))
 		for k, v := range m {
@@ -101,7 +101,11 @@ func TestHostedPubkeysReloaderReloadsAndPreservesOnBadFile(t *testing.T) {
 		}
 	}
 
-	writeKeys(map[string]ed25519.PublicKey{"k1": pub1})
+	writeKeys(path, map[string]ed25519.PublicKey{"k1": pub1})
+	initial, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
 	hv := &relay.HostedTokenVerifier{Issuer: hostedIssuer, Audience: hostedAudience, Purpose: hostedPurpose}
 	reloader, err := newHostedPubkeysReloader(path, hv, nil)
 	if err != nil {
@@ -122,13 +126,27 @@ func TestHostedPubkeysReloaderReloadsAndPreservesOnBadFile(t *testing.T) {
 		t.Fatal("corrupt reload wiped k1")
 	}
 
-	// Valid update replaces k1 with k2 on mtime poll.
-	time.Sleep(10 * time.Millisecond)
-	writeKeys(map[string]ed25519.PublicKey{"k2": pub2})
-	if err := reloader.ReloadIfChanged("mtime poll"); err != nil {
+	// Replace atomically with the same file size and modification time.
+	next := path + ".next"
+	writeKeys(next, map[string]ed25519.PublicKey{"k2": pub2})
+	if err := os.Chtimes(next, initial.ModTime(), initial.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(next, path); err != nil {
+		t.Fatal(err)
+	}
+	if err := reloader.ReloadIfChanged("keyset poll"); err != nil {
 		t.Fatalf("ReloadIfChanged: %v", err)
 	}
 	if _, ok := hv.PublicKeys["k2"]; !ok {
 		t.Fatal("reloaded key k2 missing")
+	}
+	// In-place rotation can preserve inode, key ID, size and mtime too.
+	writeKeys(path, map[string]ed25519.PublicKey{"k2": pub1})
+	if err := os.Chtimes(path, initial.ModTime(), initial.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if err := reloader.ReloadIfChanged("keyset poll"); err != nil || !hv.PublicKeys["k2"].Equal(pub1) {
+		t.Fatalf("missed in-place rotation: %v", err)
 	}
 }

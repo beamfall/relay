@@ -39,7 +39,7 @@ func NewRedisHMACNonceStore(ctx context.Context, redisURL string) (*RedisHMACNon
 	}, nil
 }
 
-// Admit atomically records nonce until expiresAt using SET NX EX.
+// Admit atomically records nonce through the latest replica expiry using SET NX EX.
 func (s *RedisHMACNonceStore) Admit(ctx context.Context, nonce string, expiresAt, now time.Time) (bool, error) {
 	if s == nil || s.client == nil {
 		return false, errors.New("redis nonce store is not initialized")
@@ -51,6 +51,7 @@ func (s *RedisHMACNonceStore) Admit(ctx context.Context, nonce string, expiresAt
 	if ttl <= 0 {
 		return false, nil
 	}
+	ttl += nonceRetentionSkew
 	// Round up to whole seconds so SET EX never truncates early or sends <=0.
 	if rem := ttl % time.Second; rem != 0 {
 		ttl += time.Second - rem

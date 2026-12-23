@@ -180,13 +180,15 @@ func TestCarrierPushRejectsOversizedSegment(t *testing.T) {
 		t.Fatalf("new store: %v", err)
 	}
 	var buf bytes.Buffer
-	(CarrierHandler{Store: store}).handlePush(context.Background(), &buf, &protocol.CachePush{
+	if err := (CarrierHandler{Store: store}).handlePush(context.Background(), &buf, &protocol.CachePush{
 		SegmentSetID: "segset",
 		Segment:      "huge.m4s",
 		ContentType:  "video/mp4",
 		ExpiresAt:    time.Now().Add(time.Hour),
 		Bytes:        MaxSegmentBytes + 1,
-	})
+	}); err != nil {
+		t.Fatal(err)
+	}
 	frame, err := protocol.ReadFrame(&buf)
 	if err != nil {
 		t.Fatalf("read ack frame: %v", err)
@@ -239,13 +241,15 @@ func TestCarrierPushTruncatedBodyRejectedCleanly(t *testing.T) {
 	}
 	var rw bytes.Buffer
 	rw.WriteString("short")
-	(CarrierHandler{Store: store}).handlePush(context.Background(), &rw, &protocol.CachePush{
+	if err := (CarrierHandler{Store: store}).handlePush(context.Background(), &rw, &protocol.CachePush{
 		SegmentSetID: "segset",
 		Segment:      "0001.m4s",
 		ContentType:  "video/mp4",
 		ExpiresAt:    time.Now().Add(time.Hour),
 		Bytes:        64,
-	})
+	}); err != nil {
+		t.Fatal(err)
+	}
 	frame, err := protocol.ReadFrame(&rw)
 	if err != nil {
 		t.Fatalf("read ack frame: %v", err)

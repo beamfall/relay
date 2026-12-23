@@ -36,9 +36,16 @@ func TestRedisHMACNonceStoreAdmitReplayAndExpiry(t *testing.T) {
 		t.Fatalf("expired Admit = (%v, %v), want (false, nil)", admitted, err)
 	}
 
-	// Fast-forward miniredis past TTL; key expires and is re-admissible.
-	backend.FastForward(3 * time.Second)
-	admitted, err = store.Admit(context.Background(), "abc123", exp.Add(5*time.Second), now.Add(3*time.Second))
+	// The admitting clock leads another replica by the full supported spread.
+	elapsed := exp.Sub(now) + 2*MaxIssuedAtSkew - time.Millisecond
+	backend.FastForward(elapsed)
+	slowNow := now.Add(elapsed - 2*MaxIssuedAtSkew)
+	if ok, err := store.Admit(t.Context(), "abc123", exp, slowNow); err != nil || ok {
+		t.Fatalf("slow replica replay = (%v, %v)", ok, err)
+	}
+	backend.FastForward(time.Millisecond)
+	later := now.Add(elapsed + time.Millisecond)
+	admitted, err = store.Admit(t.Context(), "abc123", later.Add(time.Minute), later)
 	if err != nil || !admitted {
 		t.Fatalf("post-expiry Admit = (%v, %v), want (true, nil)", admitted, err)
 	}

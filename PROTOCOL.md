@@ -412,8 +412,9 @@ error frame (the reason stays inside the relay; the vectors name it in `reason`)
 1. At least one hostname is requested, and every requested hostname, normalized, is in the
    relay's configured `--hostnames` set, normalized (`host_not_allowed`).
 2. The token has the `v2.` prefix and exactly five fields.
-3. `issued_at` and `expires_at` parse as base-10 64-bit integers and `expires_at > issued_at`.
-4. `nonce` is 32 hex characters.
+3. `issued_at` and `expires_at` are canonical nonnegative decimal int64 values (no sign or
+   redundant leading zeros) and `expires_at > issued_at`.
+4. `nonce` is 32 lowercase hex characters.
 5. `mac` equals the MAC recomputed over the requested hostnames, compared in constant time
    (`bad_mac`).
 6. `now + 60 >= issued_at`. The relay accepts an `issued_at` up to 60 seconds ahead of its own
@@ -424,8 +425,10 @@ error frame (the reason stays inside the relay; the vectors name it in `reason`)
 8. `now < expires_at`. A token is valid while the relay clock is on the half-open interval
    `[issued_at - 60, expires_at)` (`expired`).
 9. The relay's persistent nonce store (`--hmac-nonce-store`) admits the nonce. Each nonce is
-   admitted once; the store keeps it until its `expires_at`, keeps it across relayd restarts, and
-   must be shared by every relay instance that serves the same hostnames. A nonce already
+   admitted once. The store retains it across restarts through `expires_at + 120` seconds
+   to cover the spread between two replica clocks each skewed by up to 60 seconds. This
+   does not extend token validity. Every instance serving the same hostnames must share
+   the store. A nonce already
    admitted is rejected (`replayed_nonce`), and so is every token while the store is failing.
 
 On success the relay registers the normalized requested hostnames in hello order and acks them.

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"strings"
 	"sync"
@@ -61,8 +62,8 @@ type hostedPubkeysReloader struct {
 	verifier *relay.HostedTokenVerifier
 	logger   *slog.Logger
 
-	mu    sync.Mutex
-	state os.FileInfo
+	mu   sync.Mutex
+	keys map[string]ed25519.PublicKey
 }
 
 func newHostedPubkeysReloader(path string, verifier *relay.HostedTokenVerifier, logger *slog.Logger) (*hostedPubkeysReloader, error) {
@@ -76,15 +77,11 @@ func newHostedPubkeysReloader(path string, verifier *relay.HostedTokenVerifier, 
 	if err := verifier.SetPublicKeys(keys); err != nil {
 		return nil, err
 	}
-	info, err := os.Stat(path)
-	if err != nil {
-		return nil, err
-	}
 	return &hostedPubkeysReloader{
 		path:     path,
 		verifier: verifier,
 		logger:   logger,
-		state:    info,
+		keys:     keys,
 	}, nil
 }
 
@@ -101,24 +98,21 @@ func (r *hostedPubkeysReloader) ReloadIfChanged(reason string) error {
 }
 
 func (r *hostedPubkeysReloader) reloadLocked(reason string, onlyIfChanged bool) error {
-	info, err := os.Stat(r.path)
-	if err != nil {
-		r.logger.Warn("hosted pubkeys reload failed", "reason", reason, "err", err)
-		return err
-	}
-	if onlyIfChanged && r.state != nil && info.Size() == r.state.Size() && info.ModTime().Equal(r.state.ModTime()) {
-		return nil
-	}
+	// Compare the actual key snapshot installed in the verifier. A separate
+	// stat can observe a different generation or miss a preserved timestamp.
 	keys, err := loadHostedPubkeysFile(r.path)
 	if err != nil {
 		r.logger.Warn("hosted pubkeys reload failed", "reason", reason, "err", err)
 		return err
 	}
+	if onlyIfChanged && maps.EqualFunc(keys, r.keys, func(a, b ed25519.PublicKey) bool { return a.Equal(b) }) {
+		return nil
+	}
 	if err := r.verifier.SetPublicKeys(keys); err != nil {
 		r.logger.Warn("hosted pubkeys reload failed", "reason", reason, "err", err)
 		return err
 	}
-	r.state = info
+	r.keys = keys
 	r.logger.Info("hosted pubkeys reloaded", "reason", reason, "keys", len(keys))
 	return nil
 }
@@ -138,7 +132,7 @@ func (r *hostedPubkeysReloader) Watch(ctx context.Context, interval time.Duratio
 				_ = r.Reload(sig.String())
 			}
 		case <-ticker.C:
-			_ = r.ReloadIfChanged("mtime poll")
+			_ = r.ReloadIfChanged("keyset poll")
 		}
 	}
 }

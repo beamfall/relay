@@ -61,7 +61,7 @@ type PushGovernor struct {
 }
 
 type pushBucket struct {
-	mu     sync.Mutex
+	turn   chan struct{}
 	tokens float64
 	last   time.Time
 	seen   time.Time
@@ -99,8 +99,17 @@ func (g *PushGovernor) Wait(ctx context.Context, tenant string, bytes int64) err
 		return nil
 	}
 	b := g.bucket(tenant)
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	// Serialize reservations for one tenant, but let queued streams leave
+	// independently when their own budgets expire.
+	select {
+	case b.turn <- struct{}{}:
+		defer func() { <-b.turn }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	now := g.now()
 	if b.last.IsZero() {
 		b.last = now
@@ -115,9 +124,13 @@ func (g *PushGovernor) Wait(ctx context.Context, tenant string, bytes int64) err
 	}
 	missing := float64(bytes) - b.tokens
 	wait := time.Duration(missing / float64(g.rate) * float64(time.Second))
+	if err := g.sleep(ctx, wait); err != nil {
+		return err
+	}
+	// A canceled wait must not leave future token debt.
 	b.tokens = 0
 	b.last = now.Add(wait)
-	return g.sleep(ctx, wait)
+	return nil
 }
 
 func (g *PushGovernor) acquire(ctx context.Context) error {
@@ -173,7 +186,7 @@ func (g *PushGovernor) bucket(tenant string) *pushBucket {
 		}
 		delete(g.buckets, oldestKey)
 	}
-	b := &pushBucket{seen: now}
+	b := &pushBucket{seen: now, turn: make(chan struct{}, 1)}
 	g.buckets[tenant] = b
 	return b
 }
@@ -246,10 +259,12 @@ func (h CarrierHandler) Serve(ctx context.Context, session protocol.Session) err
 }
 
 func (h CarrierHandler) handle(ctx context.Context, conn net.Conn) {
-	defer conn.Close() //nolint:errcheck // stream cleanup.
+	stop := context.AfterFunc(ctx, func() { protocol.AbortStream(conn) })
+	defer stop()
 	_ = conn.SetReadDeadline(time.Now().Add(h.frameReadTimeout()))
 	frame, err := protocol.ReadFrame(conn)
 	if err != nil {
+		protocol.AbortStream(conn)
 		return
 	}
 	// Include inventory and early rejection writes in the stream budget.
@@ -259,90 +274,95 @@ func (h CarrierHandler) handle(ctx context.Context, conn net.Conn) {
 	_ = conn.SetDeadline(deadline)
 	switch frame.Type {
 	case protocol.FrameCachePush:
-		h.handlePush(ctx, conn, frame.CachePush)
+		err = h.handlePush(ctx, conn, frame.CachePush)
 	case protocol.FrameCacheInventoryRequest:
-		h.handleInventory(conn, frame.CacheInventoryRequest)
+		err = h.handleInventory(conn, frame.CacheInventoryRequest)
 	case protocol.FrameCachePullRequest:
-		h.handlePull(ctx, conn, frame.CachePullRequest)
+		err = h.handlePull(ctx, conn, frame.CachePullRequest)
+	default:
+		protocol.AbortStream(conn)
+		return
+	}
+	if err != nil || ctx.Err() != nil || !time.Now().Before(deadline) {
+		protocol.AbortStream(conn)
+	} else {
+		_ = conn.Close()
 	}
 }
 
-func (h CarrierHandler) handlePush(ctx context.Context, rw io.ReadWriter, push *protocol.CachePush) {
+func (h CarrierHandler) handlePush(ctx context.Context, rw io.ReadWriter, push *protocol.CachePush) error {
 	if h.Store == nil {
-		_ = writeCacheAck(rw, PushAck{Status: "rejected", Error: "cache_error"})
-		return
+		return writeCacheAck(rw, PushAck{Status: "rejected", Error: "cache_error"})
 	}
 	if push == nil {
-		_ = writeCacheAck(rw, PushAck{Status: "rejected", Error: "invalid_push"})
-		return
+		return writeCacheAck(rw, PushAck{Status: "rejected", Error: "invalid_push"})
 	}
 	maxSeg := min(h.Store.TenantCapBytes, MaxSegmentBytes)
 	if push.Bytes < 0 || push.Bytes > maxSeg {
 		ack := h.ack(push.SegmentSetID, "rejected", ErrQuotaExceeded.Error())
-		_ = writeCacheAck(rw, ack)
-		return
+		return writeCacheAck(rw, ack)
 	}
 	if err := h.Governor.Wait(ctx, push.SegmentSetID, push.Bytes); err != nil {
-		// Drain the still-unread body before acking: closing on the deferred
+		// Drain the still-unread body before acking: closing on
 		// conn.Close() with unread bytes pending can RST the connection and
 		// lose this ack, wedging the peer's Push instead of returning
 		// "rate_limited" cleanly. Bound the drain with a short read deadline
 		// and skip draining if shutting down.
-		if ctx.Err() == nil {
-			if d, ok := rw.(interface{ SetReadDeadline(time.Time) error }); ok {
-				_ = d.SetReadDeadline(time.Now().Add(rejectedPushDrainTimeout))
-			}
-			_, _ = io.Copy(io.Discard, io.LimitReader(rw, push.Bytes))
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
-		_ = writeCacheAck(rw, PushAck{Status: "rejected", Error: "rate_limited"})
-		return
+		if d, ok := rw.(interface{ SetReadDeadline(time.Time) error }); ok {
+			deadline := time.Now().Add(rejectedPushDrainTimeout)
+			if end, ok := ctx.Deadline(); ok && end.Before(deadline) {
+				deadline = end
+			}
+			_ = d.SetReadDeadline(deadline)
+		}
+		if _, err := io.CopyN(io.Discard, rw, push.Bytes); err != nil {
+			return err
+		}
+		return writeCacheAck(rw, PushAck{Status: "rejected", Error: "rate_limited"})
 	}
 	err := h.Store.PutStream(
 		push.SegmentSetID, push.Segment, push.ContentType, push.ExpiresAt,
 		push.Bytes, io.LimitReader(rw, push.Bytes),
 	)
 	if errors.Is(err, errShortPushBody) {
-		_ = writeCacheAck(rw, PushAck{Status: "rejected", Error: "invalid_push"})
-		return
+		return writeCacheAck(rw, PushAck{Status: "rejected", Error: "invalid_push"})
 	}
 	if errors.Is(err, ErrQuotaExceeded) {
-		_ = writeCacheAck(rw, h.ack(push.SegmentSetID, "rejected", ErrQuotaExceeded.Error()))
-		return
+		return writeCacheAck(rw, h.ack(push.SegmentSetID, "rejected", ErrQuotaExceeded.Error()))
 	}
 	if err != nil {
-		_ = writeCacheAck(rw, PushAck{Status: "rejected", Error: "cache_error"})
-		return
+		return writeCacheAck(rw, PushAck{Status: "rejected", Error: "cache_error"})
 	}
-	_ = writeCacheAck(rw, h.ack(push.SegmentSetID, "stored", ""))
+	return writeCacheAck(rw, h.ack(push.SegmentSetID, "stored", ""))
 }
 
-func (h CarrierHandler) handleInventory(rw io.Writer, req *protocol.CacheInventoryRequest) {
+func (h CarrierHandler) handleInventory(rw io.Writer, req *protocol.CacheInventoryRequest) error {
 	if req == nil || h.Store == nil {
-		return
+		return errors.New("invalid cache inventory request")
 	}
 	inv, err := h.Store.Inventory(req.SegmentSetID)
 	if err != nil {
-		return
+		return err
 	}
-	_ = protocol.WriteFrame(rw, protocol.Frame{
+	return protocol.WriteFrame(rw, protocol.Frame{
 		Type:           protocol.FrameCacheInventory,
 		CacheInventory: toProtocolInventory(inv),
 	})
 }
 
-func (h CarrierHandler) handlePull(ctx context.Context, rw io.ReadWriter, req *protocol.CachePullRequest) {
+func (h CarrierHandler) handlePull(ctx context.Context, rw io.ReadWriter, req *protocol.CachePullRequest) error {
 	if req == nil || h.Pull == nil {
-		_ = writeCachePullResponse(rw, protocol.CachePullResponse{Status: "rejected", Error: "pull_unavailable"})
-		return
+		return writeCachePullResponse(rw, protocol.CachePullResponse{Status: "rejected", Error: "pull_unavailable"})
 	}
 	entry, ok, err := h.Pull(ctx, PullRequest{SegmentSetID: req.SegmentSetID, Segment: req.Segment})
 	if err != nil {
-		_ = writeCachePullResponse(rw, protocol.CachePullResponse{Status: "rejected", Error: "pull_error"})
-		return
+		return writeCachePullResponse(rw, protocol.CachePullResponse{Status: "rejected", Error: "pull_error"})
 	}
 	if !ok {
-		_ = writeCachePullResponse(rw, protocol.CachePullResponse{Status: "not_found"})
-		return
+		return writeCachePullResponse(rw, protocol.CachePullResponse{Status: "not_found"})
 	}
 	if err := writeCachePullResponse(rw, protocol.CachePullResponse{
 		Status:      "found",
@@ -350,9 +370,10 @@ func (h CarrierHandler) handlePull(ctx context.Context, rw io.ReadWriter, req *p
 		ExpiresAt:   entry.ExpiresAt,
 		Bytes:       int64(len(entry.Bytes)),
 	}); err != nil {
-		return
+		return err
 	}
-	_, _ = rw.Write(entry.Bytes)
+	_, err = rw.Write(entry.Bytes)
+	return err
 }
 
 func (h CarrierHandler) ack(segmentSetID, status, code string) PushAck {
@@ -367,15 +388,42 @@ type CarrierClient struct {
 	Session protocol.Session
 }
 
-func (c CarrierClient) Push(ctx context.Context, req PushRequest) (PushAck, error) {
+// open bounds both directions of each request. QUIC Close only sends FIN;
+// on cancellation or failure also reset the receive side to release credit.
+func (c CarrierClient) open(ctx context.Context) (net.Conn, func(error), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	if c.Session == nil {
-		return PushAck{}, errors.New("cache carrier session is required")
+		return nil, nil, errors.New("cache carrier session is required")
 	}
 	stream, err := c.Session.Open()
 	if err != nil {
+		return nil, nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, defaultStreamIOTimeout)
+	deadline, _ := ctx.Deadline()
+	_ = stream.SetDeadline(deadline)
+	stop := context.AfterFunc(ctx, func() { protocol.AbortStream(stream) })
+	return stream, func(opErr error) {
+		defer cancel()
+		if !stop() {
+			return // the cancellation callback owns teardown
+		}
+		if opErr != nil || ctx.Err() != nil {
+			protocol.AbortStream(stream)
+		} else {
+			_ = stream.Close()
+		}
+	}, nil
+}
+
+func (c CarrierClient) Push(ctx context.Context, req PushRequest) (ack PushAck, err error) {
+	stream, finish, err := c.open(ctx)
+	if err != nil {
 		return PushAck{}, err
 	}
-	defer stream.Close() //nolint:errcheck // stream cleanup.
+	defer func() { finish(err) }()
 	if err := protocol.WriteFrame(stream, protocol.Frame{
 		Type: protocol.FrameCachePush,
 		CachePush: &protocol.CachePush{
@@ -391,7 +439,7 @@ func (c CarrierClient) Push(ctx context.Context, req PushRequest) (PushAck, erro
 	if _, err := stream.Write(req.Body); err != nil {
 		return PushAck{}, err
 	}
-	frame, err := readFrameContext(ctx, stream)
+	frame, err := protocol.ReadFrame(stream)
 	if err != nil {
 		return PushAck{}, err
 	}
@@ -401,22 +449,19 @@ func (c CarrierClient) Push(ctx context.Context, req PushRequest) (PushAck, erro
 	return fromProtocolAck(frame.CacheAck), nil
 }
 
-func (c CarrierClient) Inventory(ctx context.Context, segmentSetID string) (Inventory, error) {
-	if c.Session == nil {
-		return Inventory{}, errors.New("cache carrier session is required")
-	}
-	stream, err := c.Session.Open()
+func (c CarrierClient) Inventory(ctx context.Context, segmentSetID string) (inv Inventory, err error) {
+	stream, finish, err := c.open(ctx)
 	if err != nil {
 		return Inventory{}, err
 	}
-	defer stream.Close() //nolint:errcheck // stream cleanup.
+	defer func() { finish(err) }()
 	if err := protocol.WriteFrame(stream, protocol.Frame{
 		Type:                  protocol.FrameCacheInventoryRequest,
 		CacheInventoryRequest: &protocol.CacheInventoryRequest{SegmentSetID: segmentSetID},
 	}); err != nil {
 		return Inventory{}, err
 	}
-	frame, err := readFrameContext(ctx, stream)
+	frame, err := protocol.ReadFrame(stream)
 	if err != nil {
 		return Inventory{}, err
 	}
@@ -426,22 +471,12 @@ func (c CarrierClient) Inventory(ctx context.Context, segmentSetID string) (Inve
 	return fromProtocolInventory(frame.CacheInventory), nil
 }
 
-func (c CarrierClient) Pull(ctx context.Context, req PullRequest) (Entry, bool, error) {
-	if c.Session == nil {
-		return Entry{}, false, errors.New("cache carrier session is required")
-	}
-	stream, err := c.Session.Open()
+func (c CarrierClient) Pull(ctx context.Context, req PullRequest) (entry Entry, found bool, err error) {
+	stream, finish, err := c.open(ctx)
 	if err != nil {
 		return Entry{}, false, err
 	}
-	defer stream.Close() //nolint:errcheck // stream cleanup.
-	// Bound the request write and response header as well as the body.
-	ctx, cancel := context.WithTimeout(ctx, defaultStreamIOTimeout)
-	defer cancel()
-	deadline, _ := ctx.Deadline()
-	_ = stream.SetDeadline(deadline)
-	stop := context.AfterFunc(ctx, func() { _ = stream.Close() })
-	defer stop()
+	defer func() { finish(err) }()
 	if err := protocol.WriteFrame(stream, protocol.Frame{
 		Type:             protocol.FrameCachePullRequest,
 		CachePullRequest: &protocol.CachePullRequest{SegmentSetID: req.SegmentSetID, Segment: req.Segment},
@@ -471,20 +506,6 @@ func (c CarrierClient) Pull(ctx context.Context, req PullRequest) (Entry, bool, 
 		return Entry{}, false, errors.New("invalid cache pull body")
 	}
 	return Entry{Bytes: body, ContentType: resp.ContentType, ExpiresAt: resp.ExpiresAt}, true, nil
-}
-
-func readFrameContext(ctx context.Context, conn net.Conn) (protocol.Frame, error) {
-	done := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = conn.Close()
-		case <-done:
-		}
-	}()
-	frame, err := protocol.ReadFrame(conn)
-	close(done)
-	return frame, err
 }
 
 func writeCacheAck(w io.Writer, ack PushAck) error {

@@ -140,7 +140,7 @@ func TestFileHMACNonceStoreLoweredCapacityRefusesUntilExpiry(t *testing.T) {
 		t.Fatalf("over-capacity admission = %t, %v; want false, ErrNonceStoreFull not ErrUnauthorized", admitted, err)
 	}
 
-	later := now.Add(2*time.Minute + time.Second)
+	later := now.Add(2*time.Minute + nonceRetentionSkew + time.Second)
 	if admitted, err := small.Admit(context.Background(), next, later.Add(time.Hour), later); !admitted || err != nil {
 		t.Fatalf("admission after expiry = %t, %v; want true, nil", admitted, err)
 	}

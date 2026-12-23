@@ -2062,7 +2062,7 @@ func (s *Server) splice(ctx context.Context, carrier *carrier, upstream net.Conn
 				s.metrics.bytesRelayed.Add(written)
 			}
 			if !carrier.settleBytes(reserved, written) {
-				_ = upstream.Close()
+				protocol.AbortStream(upstream)
 				_ = client.Close()
 			}
 		})
@@ -2275,7 +2275,7 @@ func (c *carrier) open() (net.Conn, func(), error) {
 			reservation.release()
 			return nil, func() {}, err
 		}
-		reservation.start(func() { _ = stream.Close() })
+		reservation.start(func() { protocol.AbortStream(stream) })
 		return stream, func() {
 			reservation.release()
 			c.release()

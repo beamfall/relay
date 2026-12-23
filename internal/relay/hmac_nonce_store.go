@@ -94,6 +94,10 @@ func (s *FileHMACNonceStore) initialize() error {
 	return s.writeState(state)
 }
 
+// A fast replica can lead a slow one by twice the permitted clock skew.
+// Extend only replay retention; admission still checks the signed expiry.
+const nonceRetentionSkew = 2 * MaxIssuedAtSkew
+
 // Admit implements HMACNonceStore. The lock covers the read, expiry sweep, and
 // atomic replacement, so concurrent processes cannot both admit the same nonce.
 func (s *FileHMACNonceStore) Admit(ctx context.Context, nonce string, expiresAt, now time.Time) (bool, error) {
@@ -122,7 +126,7 @@ func (s *FileHMACNonceStore) Admit(ctx context.Context, nonce string, expiresAt,
 		return false, err
 	}
 	defer s.observe(state.Nonces)
-	nowUnixNano := now.UnixNano()
+	nowUnixNano := now.Add(-nonceRetentionSkew).UnixNano()
 	for key, expiryUnixNano := range state.Nonces {
 		if expiryUnixNano <= nowUnixNano {
 			delete(state.Nonces, key)
@@ -157,7 +161,7 @@ func (s *FileHMACNonceStore) observe(nonces map[string]int64) {
 func (s *FileHMACNonceStore) fill(now time.Time) nonceStoreFill {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	nowUnixNano := now.UnixNano()
+	nowUnixNano := now.Add(-nonceRetentionSkew).UnixNano()
 	live := 0
 	for _, expiryUnixNano := range s.observed {
 		if expiryUnixNano > nowUnixNano {

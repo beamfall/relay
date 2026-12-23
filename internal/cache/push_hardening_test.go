@@ -2,12 +2,149 @@ package cache
 
 import (
 	"context"
+	"crypto/tls"
+	"errors"
 	"net"
 	"testing"
 	"time"
 
 	"github.com/beamfall/relay/internal/protocol"
+	"github.com/quic-go/quic-go"
 )
+
+func TestPushGovernorQueuedHandlerExpiresBehindSleepingTenant(t *testing.T) {
+	g := NewPushGovernor(1, 1, 0)
+	sleeping := make(chan struct{})
+	g.sleep = func(ctx context.Context, _ time.Duration) error {
+		close(sleeping)
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	first := make(chan error, 1)
+	go func() { first <- g.Wait(ctx, "tenant", 2) }()
+	<-sleeping
+
+	store, err := NewStore(t.TempDir(), testKey, 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := CarrierHandler{Store: store, Governor: g, StreamIOTimeout: 50 * time.Millisecond}
+	client, server := net.Pipe()
+	defer client.Close() //nolint:errcheck // test cleanup.
+	done := make(chan struct{})
+	go func() {
+		h.handle(t.Context(), server)
+		close(done)
+	}()
+	if err := protocol.WriteFrame(client, protocol.Frame{Type: protocol.FrameCachePush,
+		CachePush: &protocol.CachePush{SegmentSetID: "tenant", Segment: "item", Bytes: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("queued handler outlived its budget behind another wait")
+	}
+	cancel()
+	if err := <-first; !errors.Is(err, context.Canceled) {
+		t.Fatalf("sleeping wait: %v", err)
+	}
+	// The canceled request never consumed its reservation.
+	if err := g.Wait(t.Context(), "tenant", 1); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCarrierQUICCancellationResetsReceive(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	cfg := &tls.Config{Certificates: []tls.Certificate{testCertificate(t)}, MinVersion: tls.VersionTLS13, NextProtos: []string{"cache-test"}}
+	listener, err := quic.ListenAddr("127.0.0.1:0", cfg, protocol.QUICConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close() //nolint:errcheck // test cleanup.
+	conn, err := quic.DialAddr(ctx, listener.Addr().String(), &tls.Config{
+		InsecureSkipVerify: true, //nolint:gosec // isolated loopback test certificate.
+		MinVersion:         tls.VersionTLS13, NextProtos: cfg.NextProtos,
+	}, protocol.QUICConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.CloseWithError(0, "") //nolint:errcheck // test cleanup.
+	peer, err := listener.Accept(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := CarrierClient{Session: protocol.NewQUICSession(conn)}
+	t.Run("handler frame timeout", func(t *testing.T) {
+		stream, err := peer.OpenStreamSync(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := stream.Write([]byte{0}); err != nil {
+			t.Fatal(err)
+		}
+		incoming, err := client.Session.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		(CarrierHandler{FrameReadTimeout: 50 * time.Millisecond}).handle(ctx, incoming)
+		select {
+		case <-stream.Context().Done():
+		case <-time.After(time.Second):
+			t.Fatal("peer can still send after header timeout")
+		}
+	})
+	for _, op := range []string{"pull", "push", "inventory"} {
+		t.Run(op, func(t *testing.T) {
+			request, stop := context.WithCancel(ctx)
+			defer stop()
+			result := make(chan error, 1)
+			go func() {
+				var err error
+				switch op {
+				case "pull":
+					_, _, err = client.Pull(request, PullRequest{})
+				case "push":
+					_, err = client.Push(request, PushRequest{})
+				case "inventory":
+					_, err = client.Inventory(request, "set")
+				}
+				result <- err
+			}()
+			stream, err := peer.AcceptStream(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := protocol.ReadFrame(stream); err != nil {
+				t.Fatal(err)
+			}
+			if op == "pull" {
+				if err := writeCachePullResponse(stream, protocol.CachePullResponse{Status: "found", Bytes: 1}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			stop()
+			select {
+			case err := <-result:
+				if err == nil {
+					t.Fatal("canceled operation succeeded")
+				}
+			case <-time.After(time.Second):
+				t.Fatal("caller stuck after cancellation")
+			}
+			// The peer's write context ends on STOP_SENDING, not on FIN.
+			select {
+			case <-stream.Context().Done():
+			case <-time.After(time.Second):
+				t.Fatal("peer can still send after canceled request")
+			}
+		})
+	}
+}
 
 func TestPushGovernorBucketEvictionTTLAndCap(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)

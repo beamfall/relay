@@ -27,15 +27,13 @@ const (
 	MaxIssuedAtSkew = 60 * time.Second
 
 	// MaxHostedTokenTTL is the longest signed lifetime (expires_at - issued_at) a
-	// hosted token may carry. Every admitted nonce is held until its token
-	// expires, so the ceiling bounds how long one token occupies the durable
-	// nonce store (capped at the store's configured capacity).
+	// hosted token may carry. Shared nonce stores additionally retain replay
+	// protection through nonceRetentionSkew after signed expiry.
 	MaxHostedTokenTTL = 5 * time.Minute
 )
 
-// Replay nonce store sizing. Every admitted nonce occupies one store entry
-// until its token expires, so live entries are bounded by token lifetime x
-// distinct-token mint rate. A store that reaches its capacity refuses every new
+// Replay nonce store sizing. Live entries are bounded by the retention
+// window times the mint rate. A store that reaches its capacity refuses every new
 // admission with ErrNonceStoreFull (fail closed, RV-RELAY-007) until entries
 // expire. Retain the historical file store capacity independently of token TTL.
 const (

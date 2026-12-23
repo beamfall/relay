@@ -30,7 +30,7 @@ missing row as a doc bug, not a flag to skip.
 | `--carrier-key` | `RELAYD_CARRIER_KEY` | *(empty; required)* | carrier TLS key file |
 | `--token-file` | `RELAYD_TOKEN_FILE` (value form: `RELAYD_TOKEN`) | *(empty)* | carrier token/secret file for self-hosted/test deployments (see `--token-mode`) |
 | `--token-mode` | `RELAYD_TOKEN_MODE` | `hmac` | `hmac` (production default), `hosted` (Ed25519 tokens from `beamfall-cloud`; requires `--hosted-pubkeys-file`), or `static` (insecure, dev-only, requires `BEAMFALL_RELAY_DEV=1`) |
-| `--hosted-pubkeys-file` | `RELAYD_HOSTED_PUBKEYS_FILE` | *(empty)* | hosted mode only: JSON map of `key_id` to base64 Ed25519 public key (reloaded on `SIGHUP` and 1m mtime poll) |
+| `--hosted-pubkeys-file` | `RELAYD_HOSTED_PUBKEYS_FILE` | *(empty)* | hosted mode only: JSON map of `key_id` to base64 Ed25519 public key (reloaded on `SIGHUP`; key contents checked every minute) |
 | Environment only | `RELAYD_HOSTED_REDIS_URL` | *(empty; required in hosted mode)* | Redis URL for shared single-use token admission; use `rediss://` across hosts |
 | `--disable-reach-probe` | `RELAYD_DISABLE_REACH_PROBE` | `false` | disable the `SurfaceReachProbe` dial-back capability |
 | `--hmac-nonce-store` | `RELAYD_HMAC_NONCE_STORE` | `/var/lib/beamfall-relay/hmac-nonces.json` | hmac mode only: persistent replay-state file |
@@ -362,20 +362,24 @@ state loss, pause admission until all previously issued tokens have expired.
 
 Deploy trace-free Cloud minting first. Allow existing tokens to expire before upgrading
 Relay: the verifier rejects the retired trace claim. A failed key reload retains the last
-valid key set.
+valid key set. Publish complete key sets by atomic rename. Polling compares decoded keys
+even when the replacement preserves file size and modification time.
 
 ### Replay Nonce Store Sizing
 
-The self-hosted HMAC file store holds every admitted nonce until its token expires. Once it holds
+Redis and the self-hosted HMAC file store retain replay protection for two minutes beyond
+signed expiry. This covers two replicas each up to 60 seconds off in opposite directions.
+Token acceptance still ends at signed expiry on each replica. Once the file store holds
 `--hmac-nonce-store-capacity` (`RELAYD_HMAC_NONCE_STORE_CAPACITY`) live nonces it refuses every
 new carrier dial until entries expire. Every carrier dial mints a fresh token, so the store fills
-at the fleet-wide dial rate and drains as tokens expire.
+at the fleet-wide dial rate and drains as the retention window ends.
 
 - **Default `259200`** retains the historical sizing window of 86,400 seconds ×
   **2 distinct valid tokens/s** across all instances × **150%** headroom.
-- `relayd --token-mode hmac` tokens live at most `5m`, so the same default holds a sustained
-  259,200 / 300 s = 864 carrier dials/s across all instances before it fills.
-- To resize: capacity = longest token TTL in seconds × peak fleet-wide dials/s × 1.5. Startup fails
+- Budget up to 480 seconds per admission: 300 seconds of token lifetime, 60 seconds of
+  issued-at leeway and 120 seconds for replica skew. That gives 259,200 / 480 = 540
+  carrier dials/s across all instances before the default fills.
+- To resize: capacity = retention seconds × peak fleet-wide dials/s × 1.5. Startup fails
   outside `1`–`1000000`. Set the same value on every instance sharing `--hmac-nonce-store`.
 - The file store rewrites its whole state file on every admission (about 56 bytes per live entry),
   so a large, busy store costs proportionally more I/O per dial. Deployments sustaining hundreds of
