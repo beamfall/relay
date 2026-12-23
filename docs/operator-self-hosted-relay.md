@@ -31,6 +31,7 @@ missing row as a doc bug, not a flag to skip.
 | `--token-file` | `RELAYD_TOKEN_FILE` (value form: `RELAYD_TOKEN`) | *(empty)* | carrier token/secret file for self-hosted/test deployments (see `--token-mode`) |
 | `--token-mode` | `RELAYD_TOKEN_MODE` | `hmac` | `hmac` (production default), `hosted` (Ed25519 tokens from `beamfall-cloud`; requires `--hosted-pubkeys-file`), or `static` (insecure, dev-only, requires `BEAMFALL_RELAY_DEV=1`) |
 | `--hosted-pubkeys-file` | `RELAYD_HOSTED_PUBKEYS_FILE` | *(empty)* | hosted mode only: JSON map of `key_id` to base64 Ed25519 public key (reloaded on `SIGHUP` and 1m mtime poll) |
+| Environment only | `RELAYD_HOSTED_REDIS_URL` | *(empty; required in hosted mode)* | Redis URL for shared single-use token admission; use `rediss://` across hosts |
 | `--disable-reach-probe` | `RELAYD_DISABLE_REACH_PROBE` | `false` | disable the `SurfaceReachProbe` dial-back capability |
 | `--hmac-nonce-store` | `RELAYD_HMAC_NONCE_STORE` | `/var/lib/beamfall-relay/hmac-nonces.json` | hmac mode only: persistent replay-state file |
 | `--hmac-nonce-store-capacity` | `RELAYD_HMAC_NONCE_STORE_CAPACITY` | `259200` | hmac mode only: live replay nonces held before new carrier dials are refused (fail closed); accepted range `1`–`1000000`; see "Replay Nonce Store Sizing" |
@@ -176,7 +177,7 @@ environment.
 Hosted relay tokens are signed with Ed25519 (`relaytoken`). A signature hides nothing, so
 recorded tokens give an attacker nothing to decrypt later. A quantum computer that recovers the
 signing key could, however, mint fresh tokens with any timestamps and nonce for as long as the
-relay trusts that key; the 24-hour token lifetime limits replay of captured tokens, not forgery.
+relay trusts that key. The five-minute token lifetime limits the window for replay.
 The move to a post-quantum signature is tracked with the other Beamfall signature migrations in
 CORE-4592. Until then, rotate the signing key on a schedule: the verifier selects keys by `kid`,
 so a new key can overlap the old one during a planned cutover. Remove a key you suspect is
@@ -351,17 +352,27 @@ hmac` runs strict-v2 with legacy acceptance off. In development-only `static` mo
 `BEAMFALL_RELAY_DEV=1`), treat the shared token as the only guard and keep the carrier port
 firewalled (below).
 
+### Hosted replay protection
+
+Set `--token-mode hosted`, `--hosted-pubkeys-file` and `RELAYD_HOSTED_REDIS_URL` on every
+instance. Use the same Redis database across the fleet, with persistence and `noeviction`.
+The fair-use Redis setting is independent. Startup requires a successful Redis ping.
+Each dial requires an atomic `SET NX` with expiry; Redis errors refuse the dial. After
+state loss, pause admission until all previously issued tokens have expired.
+
+Deploy trace-free Cloud minting first. Allow existing tokens to expire before upgrading
+Relay: the verifier rejects the retired trace claim. A failed key reload retains the last
+valid key set.
+
 ### Replay Nonce Store Sizing
 
-The replay nonce store holds every admitted nonce until its token expires. Once it holds
+The self-hosted HMAC file store holds every admitted nonce until its token expires. Once it holds
 `--hmac-nonce-store-capacity` (`RELAYD_HMAC_NONCE_STORE_CAPACITY`) live nonces it refuses every
 new carrier dial until entries expire. Every carrier dial mints a fresh token, so the store fills
 at the fleet-wide dial rate and drains as tokens expire.
 
-- **Default `259200`** = the 24h `MaxHostedTokenTTL` (86,400 s, the longest signed lifetime any
-  carrier token may carry) × a stated peak mint rate of **2 distinct valid tokens/s** summed across
-  every instance sharing the store × **150%** headroom. With 24h tokens the default saturates at a
-  sustained 3 tokens/s.
+- **Default `259200`** retains the historical sizing window of 86,400 seconds ×
+  **2 distinct valid tokens/s** across all instances × **150%** headroom.
 - `relayd --token-mode hmac` tokens live at most `5m`, so the same default holds a sustained
   259,200 / 300 s = 864 carrier dials/s across all instances before it fills.
 - To resize: capacity = longest token TTL in seconds × peak fleet-wide dials/s × 1.5. Startup fails

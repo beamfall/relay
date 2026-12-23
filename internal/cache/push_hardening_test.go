@@ -3,7 +3,6 @@ package cache
 import (
 	"context"
 	"net"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -73,7 +72,8 @@ func TestCarrierHandlerBoundsConcurrentStreamsAndFrameReadTimeout(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	sess := &fakePullSession{acceptCh: make(chan net.Conn, 4), closed: make(chan struct{})}
+	sess := &fakePullSession{acceptCh: make(chan net.Conn), closed: make(chan struct{})}
+	defer sess.Close() //nolint:errcheck // unblock Accept on shutdown.
 	h := CarrierHandler{
 		Store:            store,
 		MaxStreams:       1,
@@ -91,15 +91,34 @@ func TestCarrierHandlerBoundsConcurrentStreamsAndFrameReadTimeout(t *testing.T) 
 	// Second connection cannot be accepted until first times out.
 	c2, s2 := net.Pipe()
 	defer c2.Close() //nolint:errcheck // test cleanup.
-	var accepted atomic.Bool
-	go func() {
-		sess.acceptCh <- s2
-		accepted.Store(true)
-	}()
-
-	time.Sleep(150 * time.Millisecond)
-	if !accepted.Load() {
+	select {
+	case sess.acceptCh <- s2:
+		t.Fatal("accepted a second stream while the first held the only slot")
+	case <-time.After(20 * time.Millisecond):
+	}
+	select {
+	case sess.acceptCh <- s2:
+	case <-time.After(time.Second):
 		t.Fatal("second stream not accepted after FrameReadTimeout reaped stalled first stream")
+	}
+}
+
+func TestCarrierHandlerBoundsStalledRejectionWrite(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close() //nolint:errcheck // test cleanup.
+	done := make(chan struct{})
+	go func() {
+		(CarrierHandler{StreamIOTimeout: 50 * time.Millisecond}).handle(t.Context(), server)
+		close(done)
+	}()
+	if err := protocol.WriteFrame(client, protocol.Frame{Type: protocol.FrameCachePush, CachePush: &protocol.CachePush{}}); err != nil {
+		t.Fatal(err)
+	}
+	// No store: the handler writes a rejection to a peer that never reads it.
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("stalled rejection retained a handler slot")
 	}
 }
 

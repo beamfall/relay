@@ -22,8 +22,10 @@ func slotTestServer(cap int) *Server {
 
 func TestCarrierSlotCapPerID(t *testing.T) {
 	s := slotTestServer(2)
-	if !s.acquireCarrierSlot("a") || !s.acquireCarrierSlot("a") {
-		t.Fatal("first two slots for id a refused")
+	for i := range 2 {
+		if !s.acquireCarrierSlot("a") {
+			t.Fatalf("slot %d for id a refused", i+1)
+		}
 	}
 	if s.acquireCarrierSlot("a") {
 		t.Fatal("third slot for id a admitted past cap 2")

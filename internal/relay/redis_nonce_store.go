@@ -27,6 +27,7 @@ func NewRedisHMACNonceStore(ctx context.Context, redisURL string) (*RedisHMACNon
 	if err != nil {
 		return nil, fmt.Errorf("parse redis nonce store URL: %w", err)
 	}
+	opts.ContextTimeoutEnabled = true
 	client := redis.NewClient(opts)
 	if err := client.Ping(ctx).Err(); err != nil {
 		_ = client.Close()

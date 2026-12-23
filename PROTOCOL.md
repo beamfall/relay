@@ -5,8 +5,8 @@ surfaces:
 
 - public listener: accepts client TLS connections, peeks only the ClientHello SNI hostname,
   then forwards the original bytes into a tunnel stream.
-- carrier listener: accepts authenticated outbound home-server carriers over TLS 1.3, then
-  upgrades the connection to yamux.
+- carrier listener: accepts authenticated outbound home-server carriers over QUIC or
+  TLS 1.3/TCP with yamux.
 - cache carrier: a second authenticated home-server carrier connection for the Media Cache
   surface. It is opt-in and separately versioned; passthrough deployments do not need it.
 - reachability probe: a one-shot authenticated request on the carrier listener asking the relay
@@ -28,6 +28,9 @@ The relay sends an error frame and immediately closes the connection when:
   (IPv4 /32, IPv6 /64); over those caps the relay closes the connection without a frame.
 - The token verified but the relay already holds its maximum number of authenticated carrier
   sessions — reason `"over capacity"`. Unauthenticated connections never hold these slots.
+- A verified identity already has four live passthrough carriers (the default cap) —
+  reason `"carrier slot cap reached"`. A registration that acquires no hostnames receives
+  `"no hostnames accepted"` and releases its slot.
 
 Error frame schema:
 
@@ -105,8 +108,9 @@ length-prefixed JSON frame. Frame encoding: 4-byte big-endian `uint32` body leng
   token's internal structure. The relay never logs the token. relayd's default verifier
   (`--token-mode hmac`) expects a v2 carrier token; see "Carrier token v2" below. The hosted
   verifier (`internal/relay.HostedTokenVerifier`) applies the same 60-second `issued_at` leeway
-  and rejects a token whose signed lifetime (`expires_at - issued_at`) exceeds 24 hours
-  (`MaxHostedTokenTTL`).
+  and rejects a token whose signed lifetime (`expires_at - issued_at`) exceeds five minutes
+  (`MaxHostedTokenTTL`). Hosted claims exclude trace identifiers. Canonical verification
+  rejects tokens containing the retired `trace_correlation_id` field.
 - **`hostnames`**: one or more FQDNs to register. No port, no scheme, no wildcards. Each
   must match a hostname the relay is configured to accept.
 - **`surface`**: optional discriminator. Empty/absent and `"passthrough"` are the legacy

@@ -79,7 +79,7 @@ func main() {
 		tokenFile                = flag.String("token-file", os.Getenv("RELAYD_TOKEN_FILE"), "carrier token/secret file for self-hosted/test deployments (see --token-mode)")
 		tokenMode                = flag.String("token-mode", config.EnvOrDefault(os.Getenv("RELAYD_TOKEN_MODE"), defaultTokenMode), "carrier token verification mode: 'hmac' (production default; the token file/env value is a shared SECRET and carriers present expiring, replay-resistant v2 tunnel tokens), 'hosted' (Ed25519 tokens minted by beamfall-cloud; requires --hosted-pubkeys-file), or 'static' (insecure development only; requires BEAMFALL_RELAY_DEV=1)")
 		hostedPubkeysFile        = flag.String("hosted-pubkeys-file", os.Getenv("RELAYD_HOSTED_PUBKEYS_FILE"), "hosted token mode only: JSON map of key_id to base64 Ed25519 public key (reloaded on SIGHUP and mtime poll)")
-		hmacNonceStorePath       = flag.String("hmac-nonce-store", config.EnvOrDefault(os.Getenv("RELAYD_HMAC_NONCE_STORE"), defaultHMACNonceStorePath), "hmac/hosted token mode: persistent replay-state file. All relay instances must use the same path on storage with POSIX lock/atomic-rename semantics; startup fails closed if it cannot be initialized")
+		hmacNonceStorePath       = flag.String("hmac-nonce-store", config.EnvOrDefault(os.Getenv("RELAYD_HMAC_NONCE_STORE"), defaultHMACNonceStorePath), "hmac token mode: persistent replay-state file. All relay instances must use the same path on storage with POSIX lock/atomic-rename semantics; hosted mode requires RELAYD_HOSTED_REDIS_URL instead")
 		disableReachProbe        = flag.Bool("disable-reach-probe", disableReachProbeDefault, "disable the SurfaceReachProbe dial-back capability")
 		hostnames                = flag.String("hostnames", os.Getenv("RELAYD_HOSTNAMES"), "comma-separated hostnames this relay accepts with the shared token; use --servers-file instead when homes should not be able to act for each other")
 		serversFile              = flag.String("servers-file", os.Getenv("RELAYD_SERVERS_FILE"), "file listing each home server's hostname with its own secret, as written by beamfall-relay add-server; changes apply without a restart. Replaces the shared token and --hostnames")
@@ -131,12 +131,16 @@ func main() {
 		token:              os.Getenv("RELAYD_TOKEN"),
 		tokenFile:          *tokenFile,
 		hostedPubkeysFile:  *hostedPubkeysFile,
+		hostedRedisURL:     os.Getenv("RELAYD_HOSTED_REDIS_URL"),
 		hostnames:          config.SplitCSV(*hostnames),
 		serversFile:        *serversFile,
 		nonceStorePath:     *hmacNonceStorePath,
 		nonceStoreCapacity: *hmacNonceStoreCapacity,
 		logger:             logger,
 	})
+	if credentials.hostedStore != nil {
+		defer credentials.hostedStore.Close() //nolint:errcheck // shutdown
+	}
 	checkListeners(&problems, *publicAddr, *carrierAddr, resolveQUICAddr(*quicAddr, *carrierAddr), *adminAddr,
 		*adminAllowPublic, len(adminMetricsToken) != 0 || *adminMetricsTokenFile != "")
 	if err := (relay.FairUseConfig{
@@ -243,7 +247,7 @@ func registerHMACNonceStoreCapacityFlag(fs *flag.FlagSet, envValue string) (*int
 	if err != nil {
 		return nil, err
 	}
-	usage := fmt.Sprintf("hmac token mode only: live replay nonces the store holds before new carrier dials are refused (fail closed, log code and dial outcome nonce_store_full); the default %d is the 24h max token TTL x %d tokens/s x 150%% headroom; every instance sharing --hmac-nonce-store should use the same value", relay.DefaultNonceStoreCapacity, relay.NonceStoreSizingPeakMintRate)
+	usage := fmt.Sprintf("hmac token mode only: live replay nonces the store holds before new carrier dials are refused (fail closed, log code and dial outcome nonce_store_full); the default %d uses a historical 24h sizing window x %d tokens/s x 150%% headroom; every instance sharing --hmac-nonce-store should use the same value", relay.DefaultNonceStoreCapacity, relay.NonceStoreSizingPeakMintRate)
 	return fs.Int("hmac-nonce-store-capacity", defaultValue, usage), nil
 }
 

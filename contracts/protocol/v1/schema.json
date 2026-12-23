@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "https://beamfall.dev/relay/protocol/v1/schema.json",
-  "title": "Beamfall Relay Carrier Handshake Frame (v1)",
+  "title": "Beamfall Relay Carrier Frame (v1)",
   "description": "Wire schema for the relay carrier handshake protocol (ADR-0018, ADR-0122). Length-prefixed JSON: 4-byte big-endian uint32 length followed by this JSON object. Max frame size 65536 bytes. Both the relay server and the carrier client (AGPL-3.0-only, this repository) must conform to this schema.",
   "type": "object",
   "required": [
@@ -65,6 +65,18 @@
       "description": "Present when type='reach_probe_result'. Absent (omitempty) otherwise."
     }
   },
+  "oneOf": [
+    { "properties": { "type": { "const": "hello" } }, "required": ["hello"] },
+    { "properties": { "type": { "const": "ack" } }, "required": ["ack"] },
+    { "properties": { "type": { "const": "error" } }, "required": ["error"] },
+    { "properties": { "type": { "const": "cache_push" } }, "required": ["cache_push"] },
+    { "properties": { "type": { "const": "cache_ack" } }, "required": ["cache_ack"] },
+    { "properties": { "type": { "const": "cache_inventory_request" } }, "required": ["cache_inventory_request"] },
+    { "properties": { "type": { "const": "cache_inventory" } }, "required": ["cache_inventory"] },
+    { "properties": { "type": { "const": "cache_pull_request" } }, "required": ["cache_pull_request"] },
+    { "properties": { "type": { "const": "cache_pull_response" } }, "required": ["cache_pull_response"] },
+    { "properties": { "type": { "const": "reach_probe_result" } }, "required": ["reach_probe_result"] }
+  ],
   "definitions": {
     "Hello": {
       "type": "object",
@@ -95,6 +107,7 @@
         "surface": {
           "type": "string",
           "enum": [
+            "",
             "passthrough",
             "cache",
             "reach_probe"
@@ -103,10 +116,12 @@
         },
         "cache_protocol_version": {
           "type": "integer",
+          "const": 1,
           "description": "Cache protocol version; sent on the cache surface."
         },
         "cache_verification_key": {
           "type": "string",
+          "minLength": 44,
           "contentEncoding": "base64",
           "description": "Cache verification key (base64 of at least 32 bytes); cache surface only."
         },
@@ -115,6 +130,22 @@
           "description": "Dial-back target; required for surface='reach_probe'."
         }
       },
+      "oneOf": [
+        {
+          "properties": { "surface": { "enum": ["", "passthrough"] } },
+          "not": { "anyOf": [{ "required": ["cache_protocol_version"] }, { "required": ["cache_verification_key"] }, { "required": ["reach_probe"] }] }
+        },
+        {
+          "properties": { "surface": { "const": "cache" } },
+          "required": ["surface", "cache_protocol_version", "cache_verification_key"],
+          "not": { "required": ["reach_probe"] }
+        },
+        {
+          "properties": { "surface": { "const": "reach_probe" } },
+          "required": ["surface", "reach_probe"],
+          "not": { "anyOf": [{ "required": ["cache_protocol_version"] }, { "required": ["cache_verification_key"] }] }
+        }
+      ],
       "additionalProperties": false
     },
     "Ack": {
@@ -144,8 +175,7 @@
           "type": "string",
           "enum": [
             "passthrough",
-            "cache",
-            "reach_probe"
+            "cache"
           ],
           "description": "Echoed carrier surface. Absent (omitempty) for passthrough."
         },

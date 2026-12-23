@@ -26,17 +26,16 @@ func TestHostedTokenVerifierAcceptsCloudMintedToken(t *testing.T) {
 	key := hostedTestKey()
 	now := hostedTestNow()
 	token := signHostedTestToken(t, key, hostedRelayClaims{
-		Type:               hostedRelayTokenType,
-		Issuer:             "beamfall-cloud",
-		Audience:           "beamfall-relay",
-		KeyID:              "relay-2026-06",
-		ServerID:           "srv_1",
-		Hostnames:          []string{"home.relay.test"},
-		Purpose:            "tunnel-connect",
-		TraceCorrelationID: "0123456789abcdef0123456789abcdef",
-		IssuedAt:           now,
-		ExpiresAt:          now.Add(2 * time.Minute),
-		Nonce:              "nonce-1",
+		Type:      hostedRelayTokenType,
+		Issuer:    "beamfall-cloud",
+		Audience:  "beamfall-relay",
+		KeyID:     "relay-2026-06",
+		ServerID:  "srv_1",
+		Hostnames: []string{"home.relay.test"},
+		Purpose:   "tunnel-connect",
+		IssuedAt:  now,
+		ExpiresAt: now.Add(2 * time.Minute),
+		Nonce:     "nonce-1",
 	})
 	verifier := hostedTestVerifier(key.Public().(ed25519.PublicKey), now)
 	got, err := verifier.VerifyTunnelToken(context.Background(), []byte(token), []string{"home.relay.test"})
@@ -46,8 +45,19 @@ func TestHostedTokenVerifierAcceptsCloudMintedToken(t *testing.T) {
 	if got.ID != "srv_1" || len(got.Hostnames) != 1 || got.Hostnames[0] != "home.relay.test" {
 		t.Fatalf("verified carrier = %#v", got)
 	}
-	if got.TraceCorrelationID != "0123456789abcdef0123456789abcdef" {
-		t.Fatalf("trace correlation id = %q", got.TraceCorrelationID)
+
+	// Re-sign a canonical legacy claim set. Check before nonce admission so
+	// the preceding successful dial cannot mask acceptance as a replay.
+	parts := strings.Split(token, ".")
+	claims, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := strings.Replace(string(claims), `"typ":`, `"trace_correlation_id":"0123456789abcdef0123456789abcdef","typ":`, 1)
+	input := parts[0] + "." + base64.RawURLEncoding.EncodeToString([]byte(legacy))
+	signed := input + "." + base64.RawURLEncoding.EncodeToString(ed25519.Sign(key, []byte(input)))
+	if _, err := verifier.verify([]byte(signed)); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("retired trace claim accepted: %v", err)
 	}
 }
 
@@ -68,13 +78,11 @@ func TestHostedTokenVerifierCarriesNoAccountID(t *testing.T) {
 		Nonce:     "nonce-no-account",
 	})
 	assertHostedTokenHasNoAccountID(t, token, accountID)
-	if _, ok := reflect.TypeOf(hostedRelayClaims{}).FieldByName("RelayAccountID"); ok {
-		t.Fatal("hosted relay claims parse an account id field")
-	}
-	carrierType := reflect.TypeOf(VerifiedCarrier{})
-	for _, field := range []string{"AccountID", "RelayAccountID"} {
-		if _, ok := carrierType.FieldByName(field); ok {
-			t.Fatalf("VerifiedCarrier exposes %s", field)
+	for _, typ := range []reflect.Type{reflect.TypeOf(hostedRelayClaims{}), reflect.TypeOf(VerifiedCarrier{})} {
+		for _, field := range []string{"AccountID", "RelayAccountID", "TraceCorrelationID"} {
+			if _, ok := typ.FieldByName(field); ok {
+				t.Fatalf("%s exposes %s", typ, field)
+			}
 		}
 	}
 	rec := httptest.NewRecorder()
@@ -786,7 +794,6 @@ func TestValidateClaimsGuards(t *testing.T) {
 		{"zero issued at (presence guard)", func(c *hostedRelayClaims) { c.IssuedAt = time.Time{} }},
 		{"zero expires at (presence guard)", func(c *hostedRelayClaims) { c.ExpiresAt = time.Time{} }},
 		{"missing nonce (presence guard)", func(c *hostedRelayClaims) { c.Nonce = "" }},
-		{"bad trace correlation id (presence guard)", func(c *hostedRelayClaims) { c.TraceCorrelationID = "not-32-lowercase-hex" }},
 		{"wrong issuer (audience guard)", func(c *hostedRelayClaims) { c.Issuer = "other-cloud" }},
 		{"wrong audience (audience guard)", func(c *hostedRelayClaims) { c.Audience = "other-relay" }},
 		{"wrong purpose (purpose guard)", func(c *hostedRelayClaims) { c.Purpose = "other-purpose" }},

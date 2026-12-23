@@ -5,13 +5,62 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/beamfall/relay/internal/relay"
+	"github.com/beamfall/relay/relaytoken"
 )
+
+func TestHostedCredentialsRequireSharedRedis(t *testing.T) {
+	pub, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := credentialSettings{tokenMode: tokenModeHosted, hostedPubkeysFile: filepath.Join(t.TempDir(), "keys.json")}
+	keys, err := json.Marshal(map[string][]byte{"kid": pub})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(s.hostedPubkeysFile, keys, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, s.hostedRedisURL = range []string{"", "redis://secret@%invalid"} {
+		var p startupProblems
+		if c := loadCredentials(&p, s); c.verifier != nil || p.err() == nil ||
+			!strings.Contains(p.err().Error(), "RELAYD_HOSTED_REDIS_URL") || strings.Contains(p.err().Error(), "secret") {
+			t.Fatalf("expected redacted Redis startup failure: %v", p.err())
+		}
+	}
+	s.hostedRedisURL = "redis://" + miniredis.RunT(t).Addr()
+	now := time.Now().UTC()
+	hosts := []string{"home.relay.test"}
+	token, err := relaytoken.SignWith(relaytoken.Claims{
+		Type: relaytoken.TokenType, KeyID: "kid", Issuer: "beamfall-cloud", Audience: "beamfall-relay",
+		ServerID: "srv", Hostnames: hosts, Purpose: "tunnel-connect", Nonce: "nonce",
+		IssuedAt: now, ExpiresAt: now.Add(5 * time.Minute),
+	}, "kid", func(b []byte) ([]byte, error) { return ed25519.Sign(key, b), nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2 {
+		var p startupProblems
+		c := loadCredentials(&p, s)
+		if p.err() != nil || c.hostedStore == nil || c.hostedReloader == nil {
+			t.Fatalf("hosted startup: %v", p.err())
+		}
+		t.Cleanup(func() { _ = c.hostedStore.Close() })
+		_, err := c.verifier.VerifyTunnelToken(t.Context(), []byte(token), hosts)
+		if (i == 0 && err != nil) || (i == 1 && !errors.Is(err, relay.ErrUnauthorized)) {
+			t.Fatalf("instance %d: %v", i, err)
+		}
+	}
+}
 
 func TestValidateTokenModeAcceptsHosted(t *testing.T) {
 	if err := validateTokenMode(tokenModeHosted, ""); err != nil {

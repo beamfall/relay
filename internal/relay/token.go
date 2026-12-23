@@ -40,7 +40,6 @@ type CacheCarrierTokenVerifier interface {
 type VerifiedCarrier struct {
 	ID                   string
 	Hostnames            []string
-	TraceCorrelationID   string
 	Surface              string
 	CacheVerificationKey []byte
 	// ReachProbe is the dial-back target of a protocol.SurfaceReachProbe

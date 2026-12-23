@@ -44,8 +44,8 @@
     {
       "path": "relaytoken.go",
       "source_sha256": "c7dc1e701c43a291c795272d4827264f43bf6862d8724b4880d1e738ab66efdb",
-      "destination_sha256": "925fcf7873e7ec0a40453fbab78687bf1add8c5fcc3dffb8e1901206fdeb04f5",
-      "transformation": "package documentation updated for the private in-tree Relay snapshot; executable source unchanged"
+      "destination_sha256": "de63014dd8c4a57f877281387d2f2df44963d02eb30c62c73b292bca6d384003",
+      "transformation": "package documentation updated for the in-tree Relay snapshot; removed optional trace_correlation_id claim (CORE-5066)"
     },
     {
       "path": "roundtrip_test.go",

@@ -148,8 +148,8 @@ See the [operator hardening guide](docs/operator-self-hosted-relay.md),
 
 ## Hosted Relay status
 
-Self-hosting is the currently documented deployment model. This repository includes the hosted
-`TokenVerifier` seam and external-token handoff, but that alone is not a hosted service release.
+`relayd --token-mode hosted` verifies short-lived Cloud tokens with reloadable Ed25519 public
+keys and [shared Redis replay protection](docs/operator-self-hosted-relay.md#hosted-replay-protection).
 Any future Beamfall-hosted offering must satisfy the independent controls in the
 [hosted launch runbook](docs/hosted-relay-launch-runbook.md).
 

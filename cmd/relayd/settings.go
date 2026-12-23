@@ -109,6 +109,7 @@ type credentialSettings struct {
 	tokenMode, devMode string
 	token, tokenFile   string
 	hostedPubkeysFile  string
+	hostedRedisURL     string
 	hostnames          []string
 	serversFile        string
 	nonceStorePath     string
@@ -120,6 +121,7 @@ type credentials struct {
 	verifier       relay.TokenVerifier
 	servers        *serversFile           // nil unless --servers-file is used
 	hostedReloader *hostedPubkeysReloader // nil unless --token-mode hosted
+	hostedStore    *relay.RedisHMACNonceStore
 }
 
 // loadCredentials builds the carrier verifier from hosted pubkeys, a servers
@@ -187,24 +189,27 @@ func loadHostedCredentials(p *startupProblems, s credentialSettings) credentials
 	if s.serversFile != "" || s.token != "" || s.tokenFile != "" || len(s.hostnames) > 0 {
 		p.addEnv("RELAYD_TOKEN_MODE", "hosted mode cannot be combined with --servers-file, a shared token, or --hostnames")
 	}
-	store, err := relay.NewFileHMACNonceStoreWithCapacity(s.nonceStorePath, s.nonceStoreCapacity)
-	if err != nil {
-		p.addEnv("RELAYD_HMAC_NONCE_STORE", err.Error())
-		return credentials{}
-	}
 	hv := &relay.HostedTokenVerifier{
-		Issuer:     hostedIssuer,
-		Audience:   hostedAudience,
-		Purpose:    hostedPurpose,
-		NonceStore: store,
-		Logger:     s.logger,
+		Issuer:   hostedIssuer,
+		Audience: hostedAudience,
+		Purpose:  hostedPurpose,
+		Logger:   s.logger,
 	}
 	reloader, err := newHostedPubkeysReloader(s.hostedPubkeysFile, hv, s.logger)
 	if err != nil {
 		p.addEnv("RELAYD_HOSTED_PUBKEYS_FILE", err.Error())
 		return credentials{}
 	}
-	return credentials{verifier: hv, hostedReloader: reloader}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	store, err := relay.NewRedisHMACNonceStore(ctx, s.hostedRedisURL)
+	if err != nil {
+		// URL parsing errors can include credentials.
+		p.add("RELAYD_HOSTED_REDIS_URL", "hosted mode requires a valid, reachable Redis server")
+		return credentials{}
+	}
+	hv.NonceStore = store
+	return credentials{verifier: hv, hostedReloader: reloader, hostedStore: store}
 }
 
 func readServers(path string) ([]byte, servers.List, error) {

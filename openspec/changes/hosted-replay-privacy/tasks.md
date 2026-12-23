@@ -1,3 +1,0 @@
-- [ ] Wire shared Redis admission and test replay across instances.
-- [ ] Remove trace identifiers and verify trace-free Cloud interoperability.
-- [ ] Document deployment requirements and run focused checks.

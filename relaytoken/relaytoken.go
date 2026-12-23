@@ -2,7 +2,7 @@
 // relay-token claims struct and its on-the-wire encoding are shared by
 // beamfall-cloud (the minter) and beamfall-relay (the verifier).
 //
-// It is kept as a private, zero-dependency module nested in the relay
+// It is kept as a zero-dependency module nested in the relay
 // repository. Relay resolves it only through the root module's in-tree replace,
 // without a network fetch or the private cloud source tree.
 //
@@ -35,21 +35,17 @@ var ErrUnauthorized = errors.New("relay token unauthorized")
 // without updating both the cloud minter and relay verifier. Account identifiers
 // are deliberately absent: the relay receives only the opaque carrier ServerID.
 type Claims struct {
-	Type       string   `json:"typ"`
-	Issuer     string   `json:"iss"`
-	Audience   string   `json:"aud"`
-	KeyID      string   `json:"kid"`
-	ServerID   string   `json:"server_id"`
-	Hostnames  []string `json:"hostnames"`
-	NodeRegion string   `json:"node_region,omitempty"`
-	Purpose    string   `json:"purpose"`
-	// TraceCorrelationID is a bounded, non-secret observability join key for the
-	// cloud mint span and relay carrier-handshake span. It is never an account,
-	// carrier, hostname, token, or payload identifier.
-	TraceCorrelationID string    `json:"trace_correlation_id,omitempty"`
-	IssuedAt           time.Time `json:"issued_at"`
-	ExpiresAt          time.Time `json:"expires_at"`
-	Nonce              string    `json:"nonce"`
+	Type       string    `json:"typ"`
+	Issuer     string    `json:"iss"`
+	Audience   string    `json:"aud"`
+	KeyID      string    `json:"kid"`
+	ServerID   string    `json:"server_id"`
+	Hostnames  []string  `json:"hostnames"`
+	NodeRegion string    `json:"node_region,omitempty"`
+	Purpose    string    `json:"purpose"`
+	IssuedAt   time.Time `json:"issued_at"`
+	ExpiresAt  time.Time `json:"expires_at"`
+	Nonce      string    `json:"nonce"`
 }
 
 // header is the JWT/EdDSA header. The three fields and their fixed values are

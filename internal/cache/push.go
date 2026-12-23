@@ -252,7 +252,11 @@ func (h CarrierHandler) handle(ctx context.Context, conn net.Conn) {
 	if err != nil {
 		return
 	}
-	_ = conn.SetReadDeadline(time.Time{})
+	// Include inventory and early rejection writes in the stream budget.
+	ctx, cancel := context.WithTimeout(ctx, h.streamIOTimeout())
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	_ = conn.SetDeadline(deadline)
 	switch frame.Type {
 	case protocol.FrameCachePush:
 		h.handlePush(ctx, conn, frame.CachePush)
@@ -293,9 +297,6 @@ func (h CarrierHandler) handlePush(ctx context.Context, rw io.ReadWriter, push *
 		_ = writeCacheAck(rw, PushAck{Status: "rejected", Error: "rate_limited"})
 		return
 	}
-	if d, ok := rw.(interface{ SetDeadline(time.Time) error }); ok {
-		_ = d.SetDeadline(time.Now().Add(h.streamIOTimeout()))
-	}
 	err := h.Store.PutStream(
 		push.SegmentSetID, push.Segment, push.ContentType, push.ExpiresAt,
 		push.Bytes, io.LimitReader(rw, push.Bytes),
@@ -330,9 +331,6 @@ func (h CarrierHandler) handleInventory(rw io.Writer, req *protocol.CacheInvento
 }
 
 func (h CarrierHandler) handlePull(ctx context.Context, rw io.ReadWriter, req *protocol.CachePullRequest) {
-	if d, ok := rw.(interface{ SetDeadline(time.Time) error }); ok {
-		_ = d.SetDeadline(time.Now().Add(h.streamIOTimeout()))
-	}
 	if req == nil || h.Pull == nil {
 		_ = writeCachePullResponse(rw, protocol.CachePullResponse{Status: "rejected", Error: "pull_unavailable"})
 		return
@@ -437,13 +435,20 @@ func (c CarrierClient) Pull(ctx context.Context, req PullRequest) (Entry, bool, 
 		return Entry{}, false, err
 	}
 	defer stream.Close() //nolint:errcheck // stream cleanup.
+	// Bound the request write and response header as well as the body.
+	ctx, cancel := context.WithTimeout(ctx, defaultStreamIOTimeout)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	_ = stream.SetDeadline(deadline)
+	stop := context.AfterFunc(ctx, func() { _ = stream.Close() })
+	defer stop()
 	if err := protocol.WriteFrame(stream, protocol.Frame{
 		Type:             protocol.FrameCachePullRequest,
 		CachePullRequest: &protocol.CachePullRequest{SegmentSetID: req.SegmentSetID, Segment: req.Segment},
 	}); err != nil {
 		return Entry{}, false, err
 	}
-	frame, err := readFrameContext(ctx, stream)
+	frame, err := protocol.ReadFrame(stream)
 	if err != nil {
 		return Entry{}, false, err
 	}
@@ -461,14 +466,7 @@ func (c CarrierClient) Pull(ctx context.Context, req PullRequest) (Entry, bool, 
 	if resp.Bytes < 0 || resp.Bytes > MaxSegmentBytes {
 		return Entry{}, false, errors.New("invalid cache pull body")
 	}
-	deadline := time.Now().Add(defaultStreamIOTimeout)
-	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
-		deadline = ctxDeadline
-	}
-	_ = stream.SetReadDeadline(deadline)
-	stop := context.AfterFunc(ctx, func() { _ = stream.Close() })
 	body, err := io.ReadAll(io.LimitReader(stream, resp.Bytes))
-	stop()
 	if err != nil || int64(len(body)) != resp.Bytes {
 		return Entry{}, false, errors.New("invalid cache pull body")
 	}

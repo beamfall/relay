@@ -37,8 +37,7 @@ const (
 // until its token expires, so live entries are bounded by token lifetime x
 // distinct-token mint rate. A store that reaches its capacity refuses every new
 // admission with ErrNonceStoreFull (fail closed, RV-RELAY-007) until entries
-// expire, so the default is sized for the longest lifetime any carrier token
-// may carry (MaxHostedTokenTTL) at NonceStoreSizingPeakMintRate, plus headroom.
+// expire. Retain the historical file store capacity independently of token TTL.
 const (
 	// NonceStoreSizingPeakMintRate is the sustained peak rate, in distinct
 	// valid carrier tokens per second summed across every relay instance
@@ -47,7 +46,7 @@ const (
 
 	// nonceStoreSizingHeadroomPercent scales the peak-rate estimate so the
 	// default saturates only at 1.5x the stated peak held for a full
-	// MaxHostedTokenTTL.
+	// nonceStoreSizingWindow.
 	nonceStoreSizingHeadroomPercent = 150
 
 	// nonceStoreSizingWindow keeps the default capacity sized for 24h of
@@ -139,11 +138,7 @@ func (v *HostedTokenVerifier) SetPublicKeys(keys map[string]ed25519.PublicKey) e
 	return nil
 }
 
-// hostedRelayClaims is Relay's in-tree hosted-relay token claim set. Its
-// provenance and canonical-parity tests pin it to the Cloud-owned schema
-// (ORG-14 / UF-3). It is a type alias, so the wire format (JSON tags, canonical
-// encoding) is identical to the former inline struct — a dependency-locality
-// change, not a schema change.
+// hostedRelayClaims uses the trace-free Cloud wire schema (CORE-5066).
 type hostedRelayClaims = relaytoken.Claims
 
 func (v *HostedTokenVerifier) VerifyTunnelToken(ctx context.Context, token []byte, requestedHostnames []string) (VerifiedCarrier, error) {
@@ -166,7 +161,7 @@ func (v *HostedTokenVerifier) VerifyTunnelToken(ctx context.Context, token []byt
 	// Carry the token's expiry so serveCarrierSession can tear the session down
 	// when the token expires, not just refuse the next dial (RELAY-REVOKE-1). The
 	// claim is already validated as within its window by validateClaimTiming.
-	return VerifiedCarrier{ID: claims.ServerID, Hostnames: hostnames, TraceCorrelationID: claims.TraceCorrelationID, ExpiresAt: claims.ExpiresAt}, nil
+	return VerifiedCarrier{ID: claims.ServerID, Hostnames: hostnames, ExpiresAt: claims.ExpiresAt}, nil
 }
 
 func (v *HostedTokenVerifier) verify(raw []byte) (hostedRelayClaims, error) {
@@ -192,10 +187,8 @@ func (v *HostedTokenVerifier) verify(raw []byte) (hostedRelayClaims, error) {
 			}
 		}
 		pubKeys = filtered
-	} else {
-		// Copy reference map under lock or clone only when needed; relaytoken.Verify
-		// only reads the map, and SetPublicKeys replaces v.PublicKeys with a new map.
 	}
+	// SetPublicKeys replaces the map, so this snapshot stays valid after unlock.
 	v.keysMu.RUnlock()
 	// Structure, EdDSA signature, canonical-JSON re-encode, token type, and the
 	// header.KeyID == claims.KeyID integrity check are all owned by the
@@ -293,22 +286,7 @@ func (v *HostedTokenVerifier) validateClaimPresence(claims hostedRelayClaims) er
 	if claims.Nonce == "" {
 		return ErrUnauthorized
 	}
-	if claims.TraceCorrelationID != "" && !validRelayTraceCorrelationID(claims.TraceCorrelationID) {
-		return ErrUnauthorized
-	}
 	return nil
-}
-
-func validRelayTraceCorrelationID(id string) bool {
-	if len(id) != 32 {
-		return false
-	}
-	for _, r := range id {
-		if !strings.ContainsRune("0123456789abcdef", r) {
-			return false
-		}
-	}
-	return true
 }
 
 // validateClaimAudience checks the token was minted for this issuer/audience pair.
