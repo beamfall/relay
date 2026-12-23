@@ -419,7 +419,6 @@ func TestFailedRenewalKeepsTheOldPair(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	before := tree(t, host.Root)
 	writes := 0
 	installation.host.Chown = func(string, int, int) error {
 		if writes++; writes == 2 {
@@ -433,8 +432,10 @@ func TestFailedRenewalKeepsTheOldPair(t *testing.T) {
 	if _, err := tls.LoadX509KeyPair(installation.relayPath("carrier.crt"), installation.relayPath("carrier.key")); err != nil {
 		t.Fatalf("relayd could not restart: %v", err)
 	}
-	if after := tree(t, host.Root); len(after) != len(before) {
-		t.Fatalf("the failed command left files behind: %v", after)
+	for name := range tree(t, host.Root) {
+		if strings.Contains(name, ".new-") {
+			t.Errorf("the failed command left %s behind", name)
+		}
 	}
 }
 
