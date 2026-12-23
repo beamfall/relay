@@ -2,14 +2,27 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "https://beamfall.dev/relay/protocol/v1/schema.json",
   "title": "Beamfall Relay Carrier Handshake Frame (v1)",
-  "description": "Wire schema for the relay carrier handshake protocol (ADR-0018, ADR-0122). Length-prefixed JSON: 4-byte big-endian uint32 length followed by this JSON object. Max frame size 65536 bytes. Both the relay server (AGPL) and core carrier client (proprietary) must conform to this schema.",
+  "description": "Wire schema for the relay carrier handshake protocol (ADR-0018, ADR-0122). Length-prefixed JSON: 4-byte big-endian uint32 length followed by this JSON object. Max frame size 65536 bytes. Both the relay server and the carrier client (AGPL-3.0-only, this repository) must conform to this schema.",
   "type": "object",
-  "required": ["type"],
+  "required": [
+    "type"
+  ],
   "properties": {
     "type": {
       "type": "string",
-      "enum": ["hello", "ack", "error"],
-      "description": "Frame discriminator. Exactly one of: 'hello' (client→server registration), 'ack' (server→client acceptance), 'error' (either direction, connection terminates after)."
+      "enum": [
+        "hello",
+        "ack",
+        "error",
+        "cache_push",
+        "cache_ack",
+        "cache_inventory_request",
+        "cache_inventory",
+        "cache_pull_request",
+        "cache_pull_response",
+        "reach_probe_result"
+      ],
+      "description": "Frame discriminator. 'hello' (client→server registration), 'ack' (server→client acceptance), 'error' (either direction, connection terminates after), the cache_* frames (cache surface), and 'reach_probe_result' (server→client answer to a reach_probe hello)."
     },
     "hello": {
       "$ref": "#/definitions/Hello",
@@ -21,13 +34,45 @@
     },
     "error": {
       "type": "string",
-      "description": "Non-empty when type='error'. Absent (omitempty) otherwise. Human-readable reason string; known values: 'invalid hello', 'unauthorized'."
+      "description": "Non-empty when type='error'. Absent (omitempty) otherwise. Human-readable reason string; known values include 'invalid hello', 'unauthorized', 'carrier slot cap reached', 'no hostnames accepted'."
+    },
+    "cache_push": {
+      "$ref": "#/definitions/CachePush",
+      "description": "Present when type='cache_push'. Absent (omitempty) otherwise."
+    },
+    "cache_ack": {
+      "$ref": "#/definitions/CacheAck",
+      "description": "Present when type='cache_ack'. Absent (omitempty) otherwise."
+    },
+    "cache_inventory_request": {
+      "$ref": "#/definitions/CacheInventoryRequest",
+      "description": "Present when type='cache_inventory_request'. Absent (omitempty) otherwise."
+    },
+    "cache_inventory": {
+      "$ref": "#/definitions/CacheInventory",
+      "description": "Present when type='cache_inventory'. Absent (omitempty) otherwise."
+    },
+    "cache_pull_request": {
+      "$ref": "#/definitions/CachePullRequest",
+      "description": "Present when type='cache_pull_request'. Absent (omitempty) otherwise."
+    },
+    "cache_pull_response": {
+      "$ref": "#/definitions/CachePullResponse",
+      "description": "Present when type='cache_pull_response'. Absent (omitempty) otherwise."
+    },
+    "reach_probe_result": {
+      "$ref": "#/definitions/ReachProbeResult",
+      "description": "Present when type='reach_probe_result'. Absent (omitempty) otherwise."
     }
   },
   "definitions": {
     "Hello": {
       "type": "object",
-      "required": ["version", "token", "hostnames"],
+      "required": [
+        "version",
+        "token",
+        "hostnames"
+      ],
       "properties": {
         "version": {
           "type": "integer",
@@ -41,16 +86,44 @@
         },
         "hostnames": {
           "type": "array",
-          "items": { "type": "string" },
+          "items": {
+            "type": "string"
+          },
           "minItems": 1,
           "description": "Hostnames this carrier serves. Each must be a valid DNS label sequence."
+        },
+        "surface": {
+          "type": "string",
+          "enum": [
+            "passthrough",
+            "cache",
+            "reach_probe"
+          ],
+          "description": "Carrier surface. Absent means 'passthrough'."
+        },
+        "cache_protocol_version": {
+          "type": "integer",
+          "description": "Cache protocol version; sent on the cache surface."
+        },
+        "cache_verification_key": {
+          "type": "string",
+          "contentEncoding": "base64",
+          "description": "Cache verification key (base64 of at least 32 bytes); cache surface only."
+        },
+        "reach_probe": {
+          "$ref": "#/definitions/ReachProbe",
+          "description": "Dial-back target; required for surface='reach_probe'."
         }
       },
       "additionalProperties": false
     },
     "Ack": {
       "type": "object",
-      "required": ["version", "carrier_id", "hostnames"],
+      "required": [
+        "version",
+        "carrier_id",
+        "hostnames"
+      ],
       "properties": {
         "version": {
           "type": "integer",
@@ -62,8 +135,226 @@
         },
         "hostnames": {
           "type": "array",
-          "items": { "type": "string" },
+          "items": {
+            "type": "string"
+          },
           "description": "Hostnames the relay registered for this carrier (may differ from requested list)."
+        },
+        "surface": {
+          "type": "string",
+          "enum": [
+            "passthrough",
+            "cache",
+            "reach_probe"
+          ],
+          "description": "Echoed carrier surface. Absent (omitempty) for passthrough."
+        },
+        "cache_protocol_version": {
+          "type": "integer",
+          "description": "Cache protocol version echoed on the cache surface."
+        }
+      },
+      "additionalProperties": false
+    },
+    "ReachProbe": {
+      "type": "object",
+      "required": [
+        "address",
+        "port",
+        "nonce"
+      ],
+      "properties": {
+        "address": {
+          "type": "string"
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "nonce": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "ReachProbeResult": {
+      "type": "object",
+      "required": [
+        "status"
+      ],
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": [
+            "connected",
+            "connection_refused",
+            "timeout",
+            "dial_error",
+            "target_refused",
+            "rate_limited",
+            "unavailable"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "CacheQuotaState": {
+      "type": "object",
+      "required": [
+        "used_bytes",
+        "cap_bytes"
+      ],
+      "properties": {
+        "used_bytes": {
+          "type": "integer"
+        },
+        "cap_bytes": {
+          "type": "integer"
+        }
+      },
+      "additionalProperties": false
+    },
+    "CachePush": {
+      "type": "object",
+      "required": [
+        "segment_set_id",
+        "segment",
+        "expires_at",
+        "bytes"
+      ],
+      "properties": {
+        "segment_set_id": {
+          "type": "string"
+        },
+        "segment": {
+          "type": "string"
+        },
+        "content_type": {
+          "type": "string"
+        },
+        "expires_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "bytes": {
+          "type": "integer"
+        }
+      },
+      "additionalProperties": false
+    },
+    "CacheAck": {
+      "type": "object",
+      "required": [
+        "status",
+        "quota"
+      ],
+      "properties": {
+        "status": {
+          "type": "string"
+        },
+        "error": {
+          "type": "string"
+        },
+        "quota": {
+          "$ref": "#/definitions/CacheQuotaState"
+        }
+      },
+      "additionalProperties": false
+    },
+    "CacheInventoryRequest": {
+      "type": "object",
+      "required": [
+        "segment_set_id"
+      ],
+      "properties": {
+        "segment_set_id": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "CacheInventoryEntry": {
+      "type": "object",
+      "required": [
+        "segment",
+        "bytes",
+        "content_type",
+        "expires_at"
+      ],
+      "properties": {
+        "segment": {
+          "type": "string"
+        },
+        "bytes": {
+          "type": "integer"
+        },
+        "content_type": {
+          "type": "string"
+        },
+        "expires_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "additionalProperties": false
+    },
+    "CacheInventory": {
+      "type": "object",
+      "required": [
+        "entries",
+        "quota"
+      ],
+      "properties": {
+        "entries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/CacheInventoryEntry"
+          }
+        },
+        "quota": {
+          "$ref": "#/definitions/CacheQuotaState"
+        }
+      },
+      "additionalProperties": false
+    },
+    "CachePullRequest": {
+      "type": "object",
+      "required": [
+        "segment_set_id",
+        "segment"
+      ],
+      "properties": {
+        "segment_set_id": {
+          "type": "string"
+        },
+        "segment": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "CachePullResponse": {
+      "type": "object",
+      "required": [
+        "status"
+      ],
+      "properties": {
+        "status": {
+          "type": "string"
+        },
+        "error": {
+          "type": "string"
+        },
+        "content_type": {
+          "type": "string"
+        },
+        "expires_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "bytes": {
+          "type": "integer"
         }
       },
       "additionalProperties": false

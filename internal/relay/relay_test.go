@@ -823,7 +823,7 @@ func TestRedactConnectionLogsDefaultRedactsWrappedHostedVerifier(t *testing.T) {
 		Hostnames: []string{host},
 		Purpose:   "tunnel-connect",
 		IssuedAt:  now.Add(-time.Minute),
-		ExpiresAt: now.Add(time.Hour),
+		ExpiresAt: now.Add(4 * time.Minute),
 		Nonce:     "nonce-redact",
 	})
 

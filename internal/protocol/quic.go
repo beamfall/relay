@@ -64,8 +64,14 @@ func NewQUICSession(conn *quic.Conn) *QuicSession {
 
 var _ Session = (*QuicSession)(nil)
 
+// openStreamTimeout bounds OpenStreamSync so a peer withholding MAX_STREAMS
+// cannot stall a caller indefinitely.
+var openStreamTimeout = 5 * time.Second
+
 func (s *QuicSession) Open() (net.Conn, error) {
-	stream, err := s.conn.OpenStreamSync(context.Background())
+	ctx, cancel := context.WithTimeout(s.conn.Context(), openStreamTimeout)
+	defer cancel()
+	stream, err := s.conn.OpenStreamSync(ctx)
 	if err != nil {
 		return nil, err
 	}

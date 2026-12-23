@@ -62,6 +62,37 @@ const (
 	DefaultCarrierHandshakeTimeout = 5 * time.Second
 )
 
+// DefaultMaxCarriersPerID is the default per-verified-ID live carrier cap.
+const DefaultMaxCarriersPerID = 4
+
+// acquireCarrierSlot reserves one live-carrier slot for id.
+func (s *Server) acquireCarrierSlot(id string) bool {
+	s.carrierIDSlotsMu.Lock()
+	defer s.carrierIDSlotsMu.Unlock()
+	limit := s.maxCarriersPerID
+	if limit <= 0 {
+		limit = DefaultMaxCarriersPerID
+	}
+	if s.carrierIDSlots[id] >= limit {
+		return false
+	}
+	if s.carrierIDSlots == nil {
+		s.carrierIDSlots = make(map[string]int)
+	}
+	s.carrierIDSlots[id]++
+	return true
+}
+
+func (s *Server) releaseCarrierSlot(id string) {
+	s.carrierIDSlotsMu.Lock()
+	defer s.carrierIDSlotsMu.Unlock()
+	if s.carrierIDSlots[id] <= 1 {
+		delete(s.carrierIDSlots, id)
+		return
+	}
+	s.carrierIDSlots[id]--
+}
+
 type Config struct {
 	PublicAddr  string
 	CarrierAddr string
@@ -116,6 +147,10 @@ type Config struct {
 	// carrier's full StreamCap while leaving other carriers unaffected. <=0 uses
 	// one quarter of StreamCap, with a minimum of one.
 	MaxStreamsPerIPPerCarrier int
+	// MaxCarriersPerID bounds the live route carriers one verified carrier ID
+	// may hold at once; further carriers are refused. <=0 uses
+	// DefaultMaxCarriersPerID.
+	MaxCarriersPerID int
 	// PublicPeekTimeout bounds how long the public listener waits to read a
 	// client's TLS ClientHello (for SNI-blind routing) before reaping the
 	// connection. A shorter deadline shrinks the window a partial-record flood
@@ -210,6 +245,9 @@ type Server struct {
 	cacheCarriers          *cacheCarrierRegistry
 	verifier               TokenVerifier
 	streamCap              int
+	maxCarriersPerID       int
+	carrierIDSlotsMu       sync.Mutex
+	carrierIDSlots         map[string]int
 	rateBytes              int64
 	rateBurst              int64
 	fairUse                *fairUseLimiter
@@ -326,6 +364,9 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 	if cfg.MaxStreamsPerIPPerCarrier <= 0 {
 		cfg.MaxStreamsPerIPPerCarrier = max(1, cfg.StreamCap/4)
 	}
+	if cfg.MaxCarriersPerID <= 0 {
+		cfg.MaxCarriersPerID = DefaultMaxCarriersPerID
+	}
 	if cfg.PublicPeekTimeout <= 0 {
 		cfg.PublicPeekTimeout = 3 * time.Second
 	}
@@ -390,6 +431,8 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 		cacheCarriers:          newCacheCarrierRegistry(),
 		verifier:               cfg.TokenVerifier,
 		streamCap:              cfg.StreamCap,
+		maxCarriersPerID:       cfg.MaxCarriersPerID,
+		carrierIDSlots:         make(map[string]int),
 		rateBytes:              cfg.RateBytesPerSec,
 		rateBurst:              cfg.RateBurstBytes,
 		fairUse:                fairUse,
@@ -1238,9 +1281,6 @@ func (s *Server) carrierHandshake(ctx context.Context, rw protocol.FrameReadWrit
 		}
 		return VerifiedCarrier{}, false
 	}
-	if verified.TraceCorrelationID != "" {
-		span.SetAttributes(attribute.String("relay.mint.correlation_id", verified.TraceCorrelationID))
-	}
 	setHandshakeOutcome(span, dialOutcomeSuccess)
 	s.metrics.recordDial(dialOutcomeSuccess)
 	s.metrics.observeSetupLatency(time.Since(start))
@@ -1384,6 +1424,13 @@ func (s *Server) serveCarrierSession(ctx context.Context, rw protocol.FrameReadW
 		s.serveCacheCarrierSession(ctx, rw, session, verified)
 		return
 	}
+	if !s.acquireCarrierSlot(verified.ID) {
+		s.logger.Warn("carrier refused", "reason", "carrier_slot_cap")
+		_ = s.writeAckFrame(rw, protocol.Frame{Type: protocol.FrameError, Error: "carrier slot cap reached"})
+		_ = session.Close()
+		return
+	}
+	defer s.releaseCarrierSlot(verified.ID)
 	carrier := &carrier{
 		id:            verified.ID,
 		session:       session,
@@ -1415,6 +1462,13 @@ func (s *Server) serveCarrierSession(ctx context.Context, rw protocol.FrameReadW
 		} else {
 			s.logger.Warn("carrier host conflict", "id", verified.ID, "refused_hosts", refused, "reason", "already_claimed_by_live_carrier")
 		}
+	}
+	if len(accepted) == 0 {
+		s.registry.unregister(carrier)
+		s.logger.Warn("carrier refused", "reason", "no_accepted_hostnames")
+		_ = s.writeAckFrame(rw, protocol.Frame{Type: protocol.FrameError, Error: "no hostnames accepted"})
+		_ = session.Close()
+		return
 	}
 	if err := s.writeAckFrame(rw, protocol.Frame{Type: protocol.FrameAck, Ack: &protocol.Ack{
 		Version:   protocol.Version,

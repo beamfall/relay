@@ -30,7 +30,7 @@ const (
 	// hosted token may carry. Every admitted nonce is held until its token
 	// expires, so the ceiling bounds how long one token occupies the durable
 	// nonce store (capped at the store's configured capacity).
-	MaxHostedTokenTTL = 24 * time.Hour
+	MaxHostedTokenTTL = 5 * time.Minute
 )
 
 // Replay nonce store sizing. Every admitted nonce occupies one store entry
@@ -50,10 +50,14 @@ const (
 	// MaxHostedTokenTTL.
 	nonceStoreSizingHeadroomPercent = 150
 
+	// nonceStoreSizingWindow keeps the default capacity sized for 24h of
+	// legacy HMAC v2 tokens, independent of the shorter hosted-token ceiling.
+	nonceStoreSizingWindow = 24 * time.Hour
+
 	// DefaultNonceStoreCapacity is the default live-nonce capacity of a replay
 	// nonce store: 86,400 s x 2 tokens/s x 150% = 259,200 entries. relayd
 	// exposes it as --hmac-nonce-store-capacity.
-	DefaultNonceStoreCapacity = int(MaxHostedTokenTTL/time.Second) * NonceStoreSizingPeakMintRate * nonceStoreSizingHeadroomPercent / 100
+	DefaultNonceStoreCapacity = int(nonceStoreSizingWindow/time.Second) * NonceStoreSizingPeakMintRate * nonceStoreSizingHeadroomPercent / 100
 
 	// MaxNonceStoreCapacity is the largest capacity a FileHMACNonceStore
 	// accepts. It also bounds how many entries a persisted state file may hold

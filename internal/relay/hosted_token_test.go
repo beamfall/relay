@@ -363,7 +363,7 @@ func TestHostedTokenIssuedAtSkew(t *testing.T) {
 }
 
 // TestHostedTTLCeiling pins the hosted lifetime ceiling: a token whose signed
-// lifetime is exactly MaxHostedTokenTTL verifies, and a 25h token is rejected
+// lifetime is exactly MaxHostedTokenTTL verifies, and a token over the 5m ceiling is rejected
 // with its own reason before its nonce reaches the replay store.
 func TestHostedTTLCeiling(t *testing.T) {
 	key := hostedTestKey()
@@ -386,7 +386,7 @@ func TestHostedTTLCeiling(t *testing.T) {
 	}
 
 	overCap := withHostedClaims(base, func(c *hostedRelayClaims) {
-		c.ExpiresAt = c.IssuedAt.Add(25 * time.Hour)
+		c.ExpiresAt = c.IssuedAt.Add(MaxHostedTokenTTL + time.Minute)
 		c.Nonce = "ceiling-over-cap"
 	})
 	store := &hmacReplayGuard{}
@@ -394,13 +394,13 @@ func TestHostedTTLCeiling(t *testing.T) {
 	verifier.NonceStore = store
 	_, err := verifier.VerifyTunnelToken(context.Background(), []byte(signHostedTestToken(t, key, overCap)), []string{"home.relay.test"})
 	if !errors.Is(err, ErrUnauthorized) {
-		t.Fatalf("25h lifetime err = %v, want ErrUnauthorized", err)
+		t.Fatalf("over-ceiling lifetime err = %v, want ErrUnauthorized", err)
 	}
-	if want := ErrUnauthorized.Error() + ": token ttl exceeds 24h0m0s"; err.Error() != want {
-		t.Fatalf("25h lifetime err = %q, want distinct reason %q", err, want)
+	if want := ErrUnauthorized.Error() + ": token ttl exceeds 5m0s"; err.Error() != want {
+		t.Fatalf("over-ceiling lifetime err = %q, want distinct reason %q", err, want)
 	}
 	if len(store.nonces) != 0 {
-		t.Fatalf("rejected 25h token admitted %d nonce(s) to the replay store", len(store.nonces))
+		t.Fatalf("rejected over-ceiling token admitted %d nonce(s) to the replay store", len(store.nonces))
 	}
 }
 

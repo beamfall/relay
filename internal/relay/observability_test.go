@@ -269,6 +269,7 @@ func TestCarrierHandshakeSpanIsMetadataOnly(t *testing.T) {
 		}
 		if string(a.Key) == "relay.mint.correlation_id" {
 			gotCorrelationID = a.Value.AsString()
+			t.Errorf("span carries relay.mint.correlation_id; cross-plane trace join must not be emitted")
 			continue
 		}
 		t.Errorf("unexpected span attribute %q = %q (ADR-0146 §9 metadata-only)", a.Key, a.Value.String())
@@ -276,8 +277,8 @@ func TestCarrierHandshakeSpanIsMetadataOnly(t *testing.T) {
 	if outcome != dialOutcomeSuccess {
 		t.Errorf("outcome attribute = %q, want %q", outcome, dialOutcomeSuccess)
 	}
-	if gotCorrelationID != correlationID {
-		t.Errorf("correlation id attribute = %q, want %q", gotCorrelationID, correlationID)
+	if gotCorrelationID != "" {
+		t.Errorf("correlation id attribute = %q, want none", gotCorrelationID)
 	}
 
 	// No span attribute, event, or name may contain the token, carrier id, or host.
