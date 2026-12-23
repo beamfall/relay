@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 
 	"github.com/beamfall/relay/internal/servers"
 	"github.com/beamfall/relay/packaging"
@@ -94,6 +95,9 @@ func Setup(host Host, options Options) (*Installation, error) {
 			return nil, err
 		}
 		inst.state.RelayUID, inst.state.RelayGID = uid, gid
+		if err := inst.refuseClosedDirectory(); err != nil {
+			return nil, err
+		}
 	}
 	files, err := inst.initialFiles(options)
 	if err != nil {
@@ -156,6 +160,31 @@ func (i *Installation) refuseExisting() error {
 	return fmt.Errorf("setup never replaces an installation, and it found files in the way:\n  %s\n"+
 		"To add a home to the existing relay, use add-server. To start over, for example after an interrupted setup, move these away first",
 		strings.Join(existing, "\n  "))
+}
+
+// refuseClosedDirectory reports an existing, empty installation directory that
+// relayd's user cannot enter. Setup changes no permissions it did not set.
+func (i *Installation) refuseClosedDirectory() error {
+	info, err := os.Stat(i.dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	enter := os.FileMode(0o001)
+	if owner, known := info.Sys().(*syscall.Stat_t); known {
+		switch {
+		case int(owner.Uid) == i.state.RelayUID:
+			enter = 0o100
+		case int(owner.Gid) == i.state.RelayGID:
+			enter = 0o010
+		}
+	}
+	if info.Mode().Perm()&enter != 0 {
+		return nil
+	}
+	return fmt.Errorf("%s already exists and relayd's user cannot enter it. It is empty, so remove it with `rmdir %s` and run setup again", i.dir, i.dir)
 }
 
 func (i *Installation) initialFiles(options Options) ([]newFile, error) {

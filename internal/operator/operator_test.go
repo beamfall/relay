@@ -136,6 +136,52 @@ func TestSetupRefusesAnExistingInstallationWithoutChangingIt(t *testing.T) {
 	}
 }
 
+func TestSetupRefusesADirectoryRelaydCannotEnter(t *testing.T) {
+	uid, gid := os.Getuid(), os.Getgid()
+	for _, test := range []struct {
+		name     string
+		mode     os.FileMode
+		uid, gid int
+		refused  bool
+	}{
+		{"root only", 0o700, uid + 1, gid + 1, true},
+		{"group only, another group", 0o750, uid + 1, gid + 1, true},
+		{"open to everyone", 0o755, uid + 1, gid + 1, false},
+		{"relayd's group", 0o750, uid + 1, gid, false},
+		{"relayd's own", 0o700, uid, gid, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			host, calls := testHost(t)
+			host.ServiceUser = func() (int, int, error) { return test.uid, test.gid, nil }
+			dir := host.path(DefaultDir)
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			// macOS gives a new directory its parent's group, not the caller's.
+			if err := os.Chown(dir, uid, gid); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(dir, test.mode); err != nil {
+				t.Fatal(err)
+			}
+			before := tree(t, host.Root)
+			_, err := Setup(host, systemdOptions())
+			if !test.refused {
+				if err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), "rmdir "+dir) {
+				t.Fatalf("setup error = %v", err)
+			}
+			if after := tree(t, host.Root); len(after) != len(before) || len(*calls) != 0 {
+				t.Fatalf("setup changed the host: %v, %q", after, *calls)
+			}
+		})
+	}
+}
+
 func TestSetupRemovesItsFilesWhenAStepFails(t *testing.T) {
 	host, _ := testHost(t)
 	before := tree(t, host.Root)
