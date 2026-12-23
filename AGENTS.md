@@ -28,10 +28,22 @@ A tier is listed only if its blocking smoke test actually runs in `make gate` â€
 - **Release-gate command:** `make gate` (full `-race ./...`, coverage floor, and release image build
   already run per-PR); load/soak (`make soak`) is the additional pre-ship evidence.
 
+## Preview first
+
+For routine edits, implement the request, run the smallest useful check and put the result
+on an isolated preview or test device. Give the owner the link or build and a short test
+step immediately. Iterate there. Fix small in-scope bugs directly without a separate ticket,
+review, PR, preflight or full gate per edit. Track unresolved work in the existing queue.
+Use fresh or isolated data and read-only source media. Check security, authentication,
+destructive operations, migrations and contracts before exercising them.
+Batch accepted changes for integration. Use scoped checks where permitted and reserve
+required full gates for the combined head, high-risk changes and releases. A preview
+never supplies a merge receipt. Existing spec, signing and release rules still apply.
+
 ## Corvint context
 
 Before editing, read `corvint context --path <path>` or `corvint impact <path>...`; before choosing tests,
-run `corvint affected --base <origin/main sha>`. **Verify:** `make gate`.
+run `corvint affected --base <origin/main sha>`. **Integration verification:** `make gate`.
 
 ## Hermetic relaytoken dependency
 
