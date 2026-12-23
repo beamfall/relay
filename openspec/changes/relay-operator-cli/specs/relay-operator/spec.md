@@ -32,8 +32,8 @@ print the connection code only when asked to.
 #### Scenario: Remove a home server
 
 - **WHEN** an operator removes a hostname
-- **THEN** new carriers for that hostname are refused and an open carrier ends no later than its token
-  expiry
+- **THEN** new carriers for that hostname are refused and the open carrier for it is closed without a
+  restart
 
 ### Requirement: Installation check
 

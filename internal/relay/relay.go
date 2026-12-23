@@ -1606,6 +1606,11 @@ func (r *cacheCarrierRegistry) get(carrierID string) protocol.Session {
 // StaticTokenVerifier's shared-secret carriers) leaves the token timer disabled.
 // Either kind of carrier can still close after a replacement drains it.
 func (s *Server) awaitCarrierEnd(ctx context.Context, session protocol.Session, verified VerifiedCarrier, carrier *carrier) {
+	if verified.Revoked != nil {
+		// Every wait below ends when the session closes, including the hold for
+		// superseded streams, so revocation only has to close it.
+		go s.closeWhenRevoked(session, verified)
+	}
 	var expiry <-chan time.Time
 	if !verified.ExpiresAt.IsZero() {
 		timer := time.NewTimer(time.Until(verified.ExpiresAt))
@@ -1633,6 +1638,19 @@ func (s *Server) awaitCarrierEnd(ctx context.Context, session protocol.Session, 
 		}
 		_ = session.Close()
 		<-session.CloseChan()
+	}
+}
+
+func (s *Server) closeWhenRevoked(session protocol.Session, verified VerifiedCarrier) {
+	select {
+	case <-session.CloseChan():
+	case <-verified.Revoked:
+		if s.redactConnLogs {
+			s.logger.Info("carrier credential revoked, tearing down session")
+		} else {
+			s.logger.Info("carrier credential revoked, tearing down session", "id", verified.ID)
+		}
+		_ = session.Close()
 	}
 }
 

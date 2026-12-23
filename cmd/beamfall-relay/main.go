@@ -240,7 +240,7 @@ func (c *cli) removeServer(args []string) error {
 	if err := installation.RemoveServer(values[0]); err != nil {
 		return err
 	}
-	c.say("Removed %s. If it is connected now, it is cut off within 5 minutes.\n", values[0])
+	c.say("Removed %s. A running relay cuts it off within a few seconds.\n", values[0])
 	return nil
 }
 

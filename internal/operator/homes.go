@@ -67,8 +67,8 @@ func (i *Installation) AddServer(hostname string, replace bool) (servers.Connect
 	return connection, path, nil
 }
 
-// RemoveServer stops accepting hostname and deletes its connection file. An open
-// connection ends when its current token expires, within five minutes.
+// RemoveServer stops accepting hostname and deletes its connection file. A running
+// relay closes the home's connection when it next reads the servers file.
 func (i *Installation) RemoveServer(hostname string) error {
 	hostname, err := servers.NormalizeHostname(hostname)
 	if err != nil {

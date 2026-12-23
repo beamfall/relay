@@ -2,8 +2,10 @@ package relay
 
 import (
 	"context"
+	"crypto/subtle"
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -15,7 +17,15 @@ import (
 // or displace another home's hostname. It accepts v2 tokens only.
 type ServersTokenVerifier struct {
 	nonces  HMACNonceStore
-	secrets atomic.Pointer[map[string][]byte]
+	replace sync.Mutex
+	homes   atomic.Pointer[map[string]homeCredential]
+}
+
+// homeCredential is one home's secret. revoked closes when that secret is
+// replaced or removed, which ends the carriers that authenticated with it.
+type homeCredential struct {
+	secret  []byte
+	revoked chan struct{}
 }
 
 func NewServersTokenVerifier(nonces HMACNonceStore, secrets map[string][]byte) (*ServersTokenVerifier, error) {
@@ -27,17 +37,38 @@ func NewServersTokenVerifier(nonces HMACNonceStore, secrets map[string][]byte) (
 }
 
 // SetSecrets replaces the whole set, keyed by normalized hostname, or keeps the
-// current one when a secret is too weak. Carriers already connected keep their
-// verified expiry.
+// current one when a secret is too weak. A home whose secret changed or is gone
+// loses its open carriers; a home whose secret is unchanged keeps them.
 func (v *ServersTokenVerifier) SetSecrets(secrets map[string][]byte) error {
-	next := make(map[string][]byte, len(secrets))
+	next := make(map[string]homeCredential, len(secrets))
 	for hostname, secret := range secrets {
 		if err := ValidateTokenStrength(secret); err != nil {
 			return fmt.Errorf("home server secret: %w", err)
 		}
-		next[normalizeHost(hostname)] = append([]byte(nil), secret...)
+		next[normalizeHost(hostname)] = homeCredential{
+			secret:  append([]byte(nil), secret...),
+			revoked: make(chan struct{}),
+		}
 	}
-	v.secrets.Store(&next)
+	v.replace.Lock()
+	defer v.replace.Unlock()
+	var previous map[string]homeCredential
+	if current := v.homes.Load(); current != nil {
+		previous = *current
+	}
+	var revoked []chan struct{}
+	for hostname, old := range previous {
+		if home, kept := next[hostname]; kept && subtle.ConstantTimeCompare(home.secret, old.secret) == 1 {
+			next[hostname] = old
+			continue
+		}
+		revoked = append(revoked, old.revoked)
+	}
+	// Publish first, so a carrier cut off here cannot come back on the old secret.
+	v.homes.Store(&next)
+	for _, home := range revoked {
+		close(home)
+	}
 	return nil
 }
 
@@ -61,15 +92,20 @@ func (v *ServersTokenVerifier) VerifyCarrierToken(ctx context.Context, token []b
 		return VerifiedCarrier{}, refuse(refusalNoHostname, "no hostnames requested")
 	}
 	hostname := normalizeHost(requested[0])
-	secret, known := (*v.secrets.Load())[hostname]
+	credential, known := (*v.homes.Load())[hostname]
 	if !known {
 		return VerifiedCarrier{}, refuse(refusalHostname, fmt.Sprintf("hostname %q not allowed", hostname))
 	}
 	home := &HMACTokenVerifier{
-		Secret:     secret,
+		Secret:     credential.secret,
 		CarrierID:  hostname,
 		Hostnames:  []string{hostname},
 		NonceStore: v.nonces,
 	}
-	return home.VerifyCarrierToken(ctx, token, requested, surface)
+	verified, err := home.VerifyCarrierToken(ctx, token, requested, surface)
+	if err != nil {
+		return VerifiedCarrier{}, err
+	}
+	verified.Revoked = credential.revoked
+	return verified, nil
 }

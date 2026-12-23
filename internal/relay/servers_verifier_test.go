@@ -136,3 +136,70 @@ func TestCarrierRefusalReasonStaysOnTheRelay(t *testing.T) {
 		})
 	}
 }
+
+// A replaced or removed secret ends the carrier that used it at once, even one
+// held open for superseded streams. Other homes stay connected.
+func TestReplacedSecretEndsOnlyThatHomesCarrier(t *testing.T) {
+	newSecret := []byte("home-b-second-secret-1357924680-qwertyui")
+	for name, secrets := range map[string]map[string][]byte{
+		"replaced": {homeA: homeASecret, homeB: newSecret},
+		"removed":  {homeA: homeASecret},
+	} {
+		t.Run(name, func(t *testing.T) {
+			v := newTwoHomeVerifier(t)
+			s := testServer()
+			serve := func(secret []byte, hostname string) (*stubSession, <-chan struct{}) {
+				verified, err := v.VerifyTunnelToken(t.Context(), mintFor(t, secret, hostname), []string{hostname})
+				if err != nil {
+					t.Fatal(err)
+				}
+				session, done := newStubSession(), make(chan struct{})
+				go func() {
+					defer close(done)
+					s.awaitCarrierEnd(t.Context(), session, verified, nil)
+				}()
+				return session, done
+			}
+			sessionA, _ := serve(homeASecret, homeA)
+			sessionB, doneB := serve(homeBSecret, homeB)
+			if err := v.SetSecrets(secrets); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-doneB:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the carrier outlived its secret")
+			}
+			if !sessionB.IsClosed() {
+				t.Fatal("the session was left open")
+			}
+			if sessionA.IsClosed() {
+				t.Fatal("another home lost its carrier")
+			}
+			// Repeating the same set must not cut anyone off, nor close twice.
+			if err := v.SetSecrets(secrets); err != nil {
+				t.Fatal(err)
+			}
+			if sessionA.IsClosed() {
+				t.Fatal("an unchanged secret cut off its home")
+			}
+		})
+	}
+}
+
+// A carrier that verified just before the secret changed is closed on arrival.
+func TestSecretReplacedDuringTheHandshake(t *testing.T) {
+	v := newTwoHomeVerifier(t)
+	verified, err := v.VerifyTunnelToken(t.Context(), mintFor(t, homeBSecret, homeB), []string{homeB})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := v.SetSecrets(map[string][]byte{homeA: homeASecret}); err != nil {
+		t.Fatal(err)
+	}
+	session := newStubSession()
+	testServer().awaitCarrierEnd(t.Context(), session, verified, nil)
+	if !session.IsClosed() {
+		t.Fatal("the carrier outlived its secret")
+	}
+}

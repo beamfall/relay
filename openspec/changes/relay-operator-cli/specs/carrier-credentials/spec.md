@@ -15,6 +15,13 @@ servers file SHALL NOT be combined with the shared token, the hostname list or s
 
 `relayd` SHALL apply a changed servers file without a restart. When the changed file is missing, not
 private, or invalid, it SHALL keep the last good set and log a warning without the file's contents.
+When a home's secret is replaced or removed, it SHALL close that home's open carriers and their
+streams, and SHALL leave other homes connected.
+
+#### Scenario: Leaked secret replaced
+
+- **WHEN** a home's secret is replaced while a carrier that used the old one is open
+- **THEN** that carrier is closed, and a carrier of another home stays open
 
 #### Scenario: Broken edit
 

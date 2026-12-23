@@ -259,9 +259,8 @@ one home without touching the others.
 
 `beamfall-relay add-server`, `add-server --replace` and `remove-server` maintain the file, and
 `relayd` applies changes within seconds. A file it cannot read or parse is logged and the last good
-one stays in use. A home that is connected when you remove it keeps its carrier until its current
-token expires, at most 5 minutes, and existing streams may drain after that
-(`--expired-session-drain`). Restart `relayd` to cut it off at once.
+one stays in use. Replacing or removing a home's secret also closes the connection that used it,
+with every stream on it. Other homes are not affected.
 
 To move from a shared token, set up the servers file, give each home its connection file, then
 replace `RELAYD_TOKEN_FILE` and `RELAYD_HOSTNAMES` with `RELAYD_SERVERS_FILE` and restart.

@@ -55,6 +55,10 @@ type VerifiedCarrier struct {
 	// self-contained signed claim, not a fetched revocation list or a playback-time
 	// phone-home (distinct from ADR-0024/0031 Entitlement Tokens).
 	ExpiresAt time.Time
+	// Revoked closes when the credential behind this carrier is replaced or
+	// removed. The relay then closes the carrier at once, along with every stream
+	// on it. Nil means the verifier cannot revoke an accepted carrier.
+	Revoked <-chan struct{}
 }
 
 // StaticTokenVerifier is for tests and self-hosted demos only. Production hosted relay
