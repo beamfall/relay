@@ -43,7 +43,7 @@ missing row as a doc bug, not a flag to skip.
 | `--client-write-stall-timeout` | `RELAYD_CLIENT_WRITE_STALL_TIMEOUT` | `5m` | close a stream whose public client accepts no bytes for this long while the relay holds data for it. A client that takes any bytes inside the period keeps its stream, so a slow or briefly paused player is not cut; `0` uses the default |
 | `--max-streams-per-ip-per-carrier` | `RELAYD_MAX_STREAMS_PER_IP_PER_CARRIER` | one quarter of `--stream-cap`, min 1 | per-source-prefix, per-carrier concurrent-stream cap; `0` uses the derived default |
 | `--public-peek-timeout` | `RELAYD_PUBLIC_PEEK_TIMEOUT` | `3s` | how long the public listener waits to read a ClientHello before closing; `0` uses the default |
-| `--max-carrier-conns` | `RELAYD_MAX_CARRIER_CONNS` | `256` | max authenticated carrier sessions; a connection takes a slot only after its token verifies. Core rotates its carrier every two minutes and the old one stays until its streams drain, so size this for **twice** the number of home servers (the default fits about 128 carriers; the 40 streams of the default `--stream-memory-budget-bytes` are shared by all of them and are usually the limit you reach first). Over the cap an authenticated carrier is refused with `"over capacity"` and retries; `0` uses the default |
+| `--max-carrier-conns` | `RELAYD_MAX_CARRIER_CONNS` | `256` | max authenticated carrier sessions; a connection takes a slot only after its token verifies. Core rotates its carrier every two minutes and the old one stays until its streams drain, so size this for at least **twice** the number of home servers (the default fits about 128 carriers; the 40 streams of the default `--stream-memory-budget-bytes` are shared by all of them and are usually the limit you reach first). Long streams can keep up to 8 slots per home server: 4 current plus 4 draining, after which the oldest draining carrier and its streams are closed. Over the cap an authenticated carrier is refused with `"over capacity"` and retries; `0` uses the default |
 | `--max-pending-carrier-conns` | `RELAYD_MAX_PENDING_CARRIER_CONNS` | `64` | max carrier connections not yet authenticated (in handshake back-off or the handshake itself). When the budget is full a new connection is admitted and the oldest pending connection of the source holding the most is closed, so idle connections cannot keep a valid carrier out; a connection that sends no hello is closed after 5 s. `0` uses the default |
 | `--max-pending-carrier-conns-per-ip` | `RELAYD_MAX_PENDING_CARRIER_CONNS_PER_IP` | `8` | per-source-prefix (IPv4 /32, IPv6 /64) cap on unauthenticated carrier connections, so one source cannot hold the whole pending budget; `0` uses the default |
 | `--rate-bytes-per-sec` | `RELAYD_RATE_BYTES_PER_SEC` | `0` (disabled) | per-carrier byte rate limit |
@@ -83,6 +83,24 @@ above, started as `relayd cache-serve`.
 | `--cache-store-dir` | `RELAYD_CACHE_STORE_DIR` | `/var/lib/beamfall-relay/cache` | cache segment store directory |
 | `--cache-tenant-cap-bytes` | `RELAYD_CACHE_TENANT_CAP_BYTES` | `0` (min of 25 GiB or 10% free disk) | per-tenant cache hard cap in bytes |
 | `--cache-max-conns` | `RELAYD_CACHE_MAX_CONNS` | `1024` | max concurrent HTTPS connections on the cache-serve listener; `0` uses the default |
+
+#### Upgrading: the store key is now separate
+
+Earlier releases had no `--cache-store-key-file`; the store derived its file paths from the
+token key. `cache-serve` now requires a store key, and the key determines every tenant and
+segment path.
+
+- **Keep the existing store:** use the token key you are running now as the store key. With a
+  key file, copy it (`cp -p` keeps the required owner-only mode) and point
+  `--cache-store-key-file` at the copy. With `RELAYD_CACHE_TOKEN_KEY`, set
+  `RELAYD_CACHE_STORE_KEY` to the same value. Keep the store key unchanged when you later rotate
+  the token key.
+- **Start empty:** stop `cache-serve`, delete the contents of `--cache-store-dir`, then start it
+  with a new random store key.
+
+A new key over an old directory starts without error but misses every old entry. The old files
+stay on disk, outside the new paths' tenant caps, until a later sweep finds them expired, so
+clear the directory instead.
 
 The cache HTTPS and admin listeners use a 16 KiB request-header budget. Keep bearer credentials
 and reverse-proxy metadata within that budget.

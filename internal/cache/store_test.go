@@ -1270,3 +1270,29 @@ func TestStoreStageTransactionWritesJournalBeforeBlobAndRecoversPartialBlob(t *t
 		t.Fatalf("unexpected entry after aborted stage: ok=%v err=%v", ok, err)
 	}
 }
+
+// The operator upgrade guidance depends on this: paths follow the store key.
+func TestStoreEntriesFollowStoreKey(t *testing.T) {
+	root := t.TempDir()
+	oldKey := []byte("0123456789abcdef0123456789abcdef")
+	newKey := []byte("fedcba9876543210fedcba9876543210")
+	open := func(key []byte) *Store {
+		store, err := NewStore(root, key, 1<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+		return store
+	}
+	entry := Entry{Bytes: []byte("segment"), ContentType: "video/mp4", ExpiresAt: time.Now().Add(time.Hour)}
+	if err := open(oldKey).Put("set", "a.m4s", entry); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := open(newKey).Get("set", "a.m4s"); err != nil || ok {
+		t.Fatalf("new key: ok = %v, err = %v, want a miss", ok, err)
+	}
+	got, ok, err := open(oldKey).Get("set", "a.m4s")
+	if err != nil || !ok || string(got.Bytes) != "segment" {
+		t.Fatalf("old key: ok = %v, err = %v, want the stored entry", ok, err)
+	}
+}

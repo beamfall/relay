@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"runtime/debug"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -65,32 +66,62 @@ const (
 // DefaultMaxCarriersPerID is the default per-verified-ID live carrier cap.
 const DefaultMaxCarriersPerID = 4
 
-// acquireCarrierSlot reserves one live-carrier slot for id.
-func (s *Server) acquireCarrierSlot(id string) bool {
+func (s *Server) carrierCap() int {
+	if s.maxCarriersPerID <= 0 {
+		return DefaultMaxCarriersPerID
+	}
+	return s.maxCarriersPerID
+}
+
+// acquireCarrierSlot admits c unless its identity already has the cap of
+// carriers that are not superseded. Superseded carriers are bounded by
+// retireDrainingCarriers instead, so they cannot refuse a renewal.
+func (s *Server) acquireCarrierSlot(c *carrier) bool {
 	s.carrierIDSlotsMu.Lock()
 	defer s.carrierIDSlotsMu.Unlock()
-	limit := s.maxCarriersPerID
-	if limit <= 0 {
-		limit = DefaultMaxCarriersPerID
+	live := 0
+	for _, held := range s.carrierIDSlots[c.id] {
+		if !held.isDraining() {
+			live++
+		}
 	}
-	if s.carrierIDSlots[id] >= limit {
+	if live >= s.carrierCap() {
 		return false
 	}
 	if s.carrierIDSlots == nil {
-		s.carrierIDSlots = make(map[string]int)
+		s.carrierIDSlots = make(map[string][]*carrier)
 	}
-	s.carrierIDSlots[id]++
+	s.carrierIDSlots[c.id] = append(s.carrierIDSlots[c.id], c)
 	return true
 }
 
-func (s *Server) releaseCarrierSlot(id string) {
+func (s *Server) releaseCarrierSlot(c *carrier) {
 	s.carrierIDSlotsMu.Lock()
 	defer s.carrierIDSlotsMu.Unlock()
-	if s.carrierIDSlots[id] <= 1 {
-		delete(s.carrierIDSlots, id)
+	held := slices.DeleteFunc(s.carrierIDSlots[c.id], func(other *carrier) bool { return other == c })
+	if len(held) == 0 {
+		delete(s.carrierIDSlots, c.id)
 		return
 	}
-	s.carrierIDSlots[id]--
+	s.carrierIDSlots[c.id] = held
+}
+
+// retireDrainingCarriers closes id's oldest superseded carriers while more than
+// the cap of them still hold streams. One with no stream left closes by itself.
+func (s *Server) retireDrainingCarriers(id string) {
+	s.carrierIDSlotsMu.Lock()
+	var holding []*carrier
+	for _, c := range s.carrierIDSlots[id] {
+		if c.holdsDrainingStreams() {
+			holding = append(holding, c)
+		}
+	}
+	retire := holding[:max(0, len(holding)-s.carrierCap())]
+	s.carrierIDSlotsMu.Unlock()
+	for _, c := range retire {
+		s.logger.Warn("superseded carrier retired", "reason", "draining_carrier_cap")
+		_ = c.session.Close()
+	}
 }
 
 type Config struct {
@@ -147,8 +178,9 @@ type Config struct {
 	// carrier's full StreamCap while leaving other carriers unaffected. <=0 uses
 	// one quarter of StreamCap, with a minimum of one.
 	MaxStreamsPerIPPerCarrier int
-	// MaxCarriersPerID bounds the live route carriers one verified carrier ID
-	// may hold at once; further carriers are refused. <=0 uses
+	// MaxCarriersPerID bounds the carriers one verified carrier ID may hold
+	// that are not superseded, and separately the superseded ones that still
+	// hold streams (the oldest is closed beyond that). <=0 uses
 	// DefaultMaxCarriersPerID.
 	MaxCarriersPerID int
 	// PublicPeekTimeout bounds how long the public listener waits to read a
@@ -161,8 +193,9 @@ type Config struct {
 	// connections can never refuse a valid carrier; over the cap an
 	// authenticated carrier is refused with an "over capacity" error frame.
 	// Core opens a replacement carrier every two minutes and the superseded one
-	// stays until its streams drain, so each home server briefly holds two
-	// slots: size this for twice the number of home servers. <=0 uses a default
+	// stays until its streams drain, so each home server usually holds two
+	// slots: size this for at least twice the number of home servers. Long
+	// streams can keep up to 2*MaxCarriersPerID slots per home server. <=0 uses a default
 	// (256, about 128 home servers).
 	MaxCarrierConns int
 	// MaxPendingCarrierConns bounds carrier connections that have not yet
@@ -247,7 +280,7 @@ type Server struct {
 	streamCap              int
 	maxCarriersPerID       int
 	carrierIDSlotsMu       sync.Mutex
-	carrierIDSlots         map[string]int
+	carrierIDSlots         map[string][]*carrier
 	rateBytes              int64
 	rateBurst              int64
 	fairUse                *fairUseLimiter
@@ -432,7 +465,7 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 		verifier:               cfg.TokenVerifier,
 		streamCap:              cfg.StreamCap,
 		maxCarriersPerID:       cfg.MaxCarriersPerID,
-		carrierIDSlots:         make(map[string]int),
+		carrierIDSlots:         make(map[string][]*carrier),
 		rateBytes:              cfg.RateBytesPerSec,
 		rateBurst:              cfg.RateBurstBytes,
 		fairUse:                fairUse,
@@ -1424,13 +1457,6 @@ func (s *Server) serveCarrierSession(ctx context.Context, rw protocol.FrameReadW
 		s.serveCacheCarrierSession(ctx, rw, session, verified)
 		return
 	}
-	if !s.acquireCarrierSlot(verified.ID) {
-		s.logger.Warn("carrier refused", "reason", "carrier_slot_cap")
-		_ = s.writeAckFrame(rw, protocol.Frame{Type: protocol.FrameError, Error: "carrier slot cap reached"})
-		_ = session.Close()
-		return
-	}
-	defer s.releaseCarrierSlot(verified.ID)
 	carrier := &carrier{
 		id:            verified.ID,
 		session:       session,
@@ -1442,6 +1468,13 @@ func (s *Server) serveCarrierSession(ctx context.Context, rw protocol.FrameReadW
 		expiresAt:     verified.ExpiresAt,
 		revoked:       verified.Revoked,
 	}
+	if !s.acquireCarrierSlot(carrier) {
+		s.logger.Warn("carrier refused", "reason", "carrier_slot_cap")
+		_ = s.writeAckFrame(rw, protocol.Frame{Type: protocol.FrameError, Error: "carrier slot cap reached"})
+		_ = session.Close()
+		return
+	}
+	defer s.releaseCarrierSlot(carrier)
 	if s.fairUse != nil {
 		// Resolve the per-carrier usage entry once at connect time. The byte hot path
 		// (recordBytes, per 32 KiB) then accounts directly against this cached pointer
@@ -1451,6 +1484,7 @@ func (s *Server) serveCarrierSession(ctx context.Context, rw protocol.FrameReadW
 		defer carrier.usage.detachCarrier()
 	}
 	accepted, refused := s.registry.register(carrier, verified.Hostnames)
+	s.retireDrainingCarriers(verified.ID)
 	if len(accepted) == 0 && isRevoked(verified.Revoked) {
 		s.registry.unregister(carrier)
 		s.refuseRevokedCarrier(rw, session, verified)
@@ -2232,6 +2266,12 @@ func (c *carrier) isDraining() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.draining
+}
+
+func (c *carrier) holdsDrainingStreams() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.draining && c.active > 0 && !c.session.IsClosed()
 }
 
 func (c *carrier) activate() error {
