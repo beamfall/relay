@@ -1393,6 +1393,7 @@ func (s *Server) serveCarrierSession(ctx context.Context, rw protocol.FrameReadW
 		tunnelsActive: &s.metrics.tunnelsActive,
 		drained:       make(chan struct{}),
 		expiresAt:     verified.ExpiresAt,
+		revoked:       verified.Revoked,
 	}
 	if s.fairUse != nil {
 		// Resolve the per-carrier usage entry once at connect time. The byte hot path
@@ -1403,6 +1404,11 @@ func (s *Server) serveCarrierSession(ctx context.Context, rw protocol.FrameReadW
 		defer carrier.usage.detachCarrier()
 	}
 	accepted, refused := s.registry.register(carrier, verified.Hostnames)
+	if len(accepted) == 0 && isRevoked(verified.Revoked) {
+		s.registry.unregister(carrier)
+		s.refuseRevokedCarrier(rw, session, verified)
+		return
+	}
 	if len(refused) > 0 {
 		if s.redactConnLogs {
 			s.logger.Warn("carrier host conflict", "reason", "already_claimed_by_live_carrier")
@@ -1448,8 +1454,9 @@ func (s *Server) serveCarrierSession(ctx context.Context, rw protocol.FrameReadW
 }
 
 func (s *Server) serveCacheCarrierSession(ctx context.Context, rw protocol.FrameReadWriter, session *ackGatedSession, verified VerifiedCarrier) {
-	if s.cacheCarriers != nil {
-		s.cacheCarriers.register(verified.ID, session)
+	if s.cacheCarriers != nil && !s.cacheCarriers.register(verified.ID, session, verified.Revoked) {
+		s.refuseRevokedCarrier(rw, session, verified)
+		return
 	}
 	if err := s.writeAckFrame(rw, protocol.Frame{Type: protocol.FrameAck, Ack: &protocol.Ack{
 		Version:              protocol.Version,
@@ -1585,17 +1592,25 @@ func newCacheCarrierRegistry() *cacheCarrierRegistry {
 	return &cacheCarrierRegistry{sessions: make(map[string]protocol.Session)}
 }
 
-func (r *cacheCarrierRegistry) register(carrierID string, session protocol.Session) {
+// register makes session the carrier's cache session and closes the previous one.
+// It returns false, leaving the current carrier in place, for a credential that
+// is already revoked.
+func (r *cacheCarrierRegistry) register(carrierID string, session protocol.Session, revoked <-chan struct{}) bool {
 	if r == nil || carrierID == "" || session == nil {
-		return
+		return true
 	}
 	r.mu.Lock()
+	if isRevoked(revoked) {
+		r.mu.Unlock()
+		return false
+	}
 	prev := r.sessions[carrierID]
 	r.sessions[carrierID] = session
 	r.mu.Unlock()
 	if prev != nil && prev != session {
 		_ = prev.Close()
 	}
+	return true
 }
 
 func (r *cacheCarrierRegistry) unregister(carrierID string, session protocol.Session) {
@@ -1668,12 +1683,35 @@ func (s *Server) closeWhenRevoked(session protocol.Session, verified VerifiedCar
 	select {
 	case <-session.CloseChan():
 	case <-verified.Revoked:
-		if s.redactConnLogs {
-			s.logger.Info("carrier credential revoked, tearing down session")
-		} else {
-			s.logger.Info("carrier credential revoked, tearing down session", "id", verified.ID)
-		}
+		s.logRevoked(verified)
 		_ = session.Close()
+	}
+}
+
+// refuseRevokedCarrier ends a carrier whose credential was replaced between its
+// verification and its registration.
+func (s *Server) refuseRevokedCarrier(rw protocol.FrameReadWriter, session protocol.Session, verified VerifiedCarrier) {
+	s.logRevoked(verified)
+	_ = s.writeAckFrame(rw, protocol.Frame{Type: protocol.FrameError, Error: "unauthorized"})
+	_ = session.Close()
+}
+
+func (s *Server) logRevoked(verified VerifiedCarrier) {
+	if s.redactConnLogs {
+		s.logger.Info("carrier credential revoked, tearing down session")
+	} else {
+		s.logger.Info("carrier credential revoked, tearing down session", "id", verified.ID)
+	}
+}
+
+// isRevoked reports whether a credential was replaced or removed; a nil channel
+// belongs to a credential that cannot be.
+func isRevoked(revoked <-chan struct{}) bool {
+	select {
+	case <-revoked:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -2118,6 +2156,8 @@ type carrier struct {
 	drainOnce     sync.Once
 	// expiresAt is the verified token expiry; zero means no token deadline.
 	expiresAt time.Time
+	// revoked closes when the credential is replaced; nil means it cannot be.
+	revoked <-chan struct{}
 }
 
 var errCarrierDraining = errors.New("carrier draining")
@@ -2281,6 +2321,11 @@ func newRegistry() *registry {
 func (r *registry) register(c *carrier, hostnames []string) (accepted, refused []string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	// Checked under the lock that assigns routes, so a revoked credential cannot
+	// take the route back from the carrier that replaced it.
+	if isRevoked(c.revoked) {
+		return nil, nil
+	}
 	accepted = make([]string, 0, len(hostnames))
 	for _, host := range hostnames {
 		host = normalizeHost(host)

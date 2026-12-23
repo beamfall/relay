@@ -64,11 +64,12 @@ func (v *ServersTokenVerifier) SetSecrets(secrets map[string][]byte) error {
 		}
 		revoked = append(revoked, old.revoked)
 	}
-	// Publish first, so a carrier cut off here cannot come back on the old secret.
-	v.homes.Store(&next)
+	// Revoke first: a carrier on a new secret can then only register after the old
+	// secret is revoked, and registration refuses a revoked credential.
 	for _, home := range revoked {
 		close(home)
 	}
+	v.homes.Store(&next)
 	return nil
 }
 

@@ -38,3 +38,29 @@ func TestCertificateReloaderReportsExpiryAndKeyMode(t *testing.T) {
 		t.Error("the expiry warning does not repeat after a day")
 	}
 }
+
+func TestCertificateReloaderReportsKeyModeChangedWhileRunning(t *testing.T) {
+	certFile, keyFile := certReloadWritePair(t, 90)
+	if err := os.Chmod(keyFile, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	reloader, err := NewCertificateReloader(certFile, keyFile, slog.New(slog.NewTextHandler(&logs, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, step := range []struct {
+		mode os.FileMode
+		want int // warnings so far
+	}{{0o600, 0}, {0o644, 1}, {0o644, 1}, {0o600, 1}, {0o640, 2}} {
+		if err := os.Chmod(keyFile, step.mode); err != nil {
+			t.Fatal(err)
+		}
+		if reloaded, err := reloader.ReloadIfChanged("test"); reloaded || err != nil {
+			t.Fatalf("step %d: reloaded = %v, %v", i, reloaded, err)
+		}
+		if got := strings.Count(logs.String(), "accessible to other users"); got != step.want {
+			t.Fatalf("step %d: %d warnings, want %d", i, got, step.want)
+		}
+	}
+}

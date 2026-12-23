@@ -138,6 +138,11 @@ func (r *CertificateReloader) reload(reason string, onlyIfChanged bool) (bool, e
 			return false, err
 		}
 		if sameCertificateFile(certState, r.certState) && sameCertificateFile(keyState, r.keyState) {
+			// chmod leaves the modification time alone.
+			if keyState.Mode() != r.keyState.Mode() {
+				r.keyState = keyState
+				r.warnKeyMode()
+			}
 			r.warnExpiry(time.Now())
 			return false, nil
 		}

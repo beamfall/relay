@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net"
 	"net/http/httptest"
 	"path/filepath"
 	"slices"
@@ -201,5 +202,72 @@ func TestSecretReplacedDuringTheHandshake(t *testing.T) {
 	testServer().awaitCarrierEnd(t.Context(), session, verified, nil)
 	if !session.IsClosed() {
 		t.Fatal("the carrier outlived its secret")
+	}
+}
+
+// A carrier that verified on the old secret but registers after the home's new
+// carrier must not take the route from it.
+func TestReplacedSecretCannotTakeTheRouteBack(t *testing.T) {
+	newSecret := []byte("home-b-second-secret-1357924680-qwertyui")
+	for _, surface := range []string{protocol.SurfacePassthrough, protocol.SurfaceCache} {
+		t.Run(surface, func(t *testing.T) {
+			v := newTwoHomeVerifier(t)
+			s := testServer()
+			s.registry = newRegistry()
+			s.cacheCarrierEnabled = true
+			s.cacheCarriers = newCacheCarrierRegistry()
+			verify := func(secret []byte) VerifiedCarrier {
+				verified, err := v.VerifyTunnelToken(t.Context(), mintFor(t, secret, homeB), []string{homeB})
+				if err != nil {
+					t.Fatal(err)
+				}
+				verified.Surface = surface
+				return verified
+			}
+			serve := func(verified VerifiedCarrier) (*stubSession, protocol.Frame) {
+				home, relayEnd := net.Pipe()
+				t.Cleanup(func() { _ = home.Close(); _ = relayEnd.Close() })
+				session := newStubSession()
+				go s.serveCarrierSession(t.Context(), relayEnd, session, verified)
+				_ = home.SetReadDeadline(time.Now().Add(5 * time.Second))
+				frame, err := protocol.ReadFrame(home)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return session, frame
+			}
+			late := verify(homeBSecret)
+			if err := v.SetSecrets(map[string][]byte{homeB: newSecret}); err != nil {
+				t.Fatal(err)
+			}
+			current, frame := serve(verify(newSecret))
+			if frame.Type != protocol.FrameAck {
+				t.Fatalf("the new secret was refused: %+v", frame)
+			}
+			stale, frame := serve(late)
+			if frame.Type != protocol.FrameError || frame.Error != "unauthorized" {
+				t.Fatalf("the replaced secret got %+v", frame)
+			}
+			select {
+			case <-stale.CloseChan():
+			case <-time.After(5 * time.Second):
+				t.Fatal("the late carrier was left open")
+			}
+			if current.IsClosed() {
+				t.Fatal("the late carrier closed the current one")
+			}
+			if surface == protocol.SurfaceCache {
+				if s.cacheCarriers.get(homeB) == nil {
+					t.Fatal("the late carrier removed the current one")
+				}
+				return
+			}
+			s.registry.mu.Lock()
+			defer s.registry.mu.Unlock()
+			route := s.registry.byHost[homeB]
+			if route == nil || route.revoked == late.Revoked || route.draining {
+				t.Fatalf("the current carrier lost its route: %+v", route)
+			}
+		})
 	}
 }
