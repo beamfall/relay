@@ -64,7 +64,9 @@ type pushBucket struct {
 	turn   chan struct{}
 	tokens float64
 	last   time.Time
-	seen   time.Time
+	// Protected by PushGovernor.mu, including while queued for a turn.
+	users int
+	seen  time.Time
 }
 
 func NewPushGovernor(rateBytesPerSecond, burstBytes int64, globalConcurrent int) *PushGovernor {
@@ -88,17 +90,21 @@ func NewPushGovernor(rateBytesPerSecond, burstBytes int64, globalConcurrent int)
 }
 
 func (g *PushGovernor) Wait(ctx context.Context, tenant string, bytes int64) error {
-	if g == nil || bytes <= 0 {
+	if g == nil || bytes <= 0 || g.rate <= 0 {
 		return nil
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	b := g.pinBucket(tenant)
+	if b == nil {
+		return errors.New("cache push governor at tenant capacity")
+	}
+	defer g.unpinBucket(b)
 	if err := g.acquire(ctx); err != nil {
 		return err
 	}
 	defer g.release()
-	if g.rate <= 0 {
-		return nil
-	}
-	b := g.bucket(tenant)
 	// Serialize reservations for one tenant, but let queued streams leave
 	// independently when their own budgets expire.
 	select {
@@ -151,12 +157,25 @@ func (g *PushGovernor) release() {
 	}
 }
 
-func (g *PushGovernor) bucket(tenant string) *pushBucket {
+func (g *PushGovernor) unpinBucket(b *pushBucket) {
+	g.mu.Lock()
+	b.users--
+	b.seen = g.now()
+	g.mu.Unlock()
+}
+
+// Discarding a partially refilled bucket would grant a new burst on re-entry.
+// With no users, the governor lock also excludes writes to tokens and last.
+func (g *PushGovernor) evictable(b *pushBucket, now time.Time) bool {
+	return b.users == 0 && (b.last.IsZero() || b.tokens+now.Sub(b.last).Seconds()*float64(g.rate) >= float64(g.burst))
+}
+
+func (g *PushGovernor) pinBucket(tenant string) *pushBucket {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	now := g.now()
 	if b := g.buckets[tenant]; b != nil {
-		b.seen = now
+		b.users++
 		return b
 	}
 	ttl := g.bucketTTL
@@ -164,7 +183,7 @@ func (g *PushGovernor) bucket(tenant string) *pushBucket {
 		ttl = defaultGovernorBucketTTL
 	}
 	for k, existing := range g.buckets {
-		if now.Sub(existing.seen) > ttl {
+		if now.Sub(existing.seen) > ttl && g.evictable(existing, now) {
 			delete(g.buckets, k)
 		}
 	}
@@ -174,19 +193,19 @@ func (g *PushGovernor) bucket(tenant string) *pushBucket {
 	}
 	for len(g.buckets) >= maxB {
 		var oldestKey string
-		var oldestTime time.Time
+		var oldest *pushBucket
 		for k, existing := range g.buckets {
-			if oldestKey == "" || existing.seen.Before(oldestTime) {
+			if g.evictable(existing, now) && (oldest == nil || existing.seen.Before(oldest.seen)) {
 				oldestKey = k
-				oldestTime = existing.seen
+				oldest = existing
 			}
 		}
-		if oldestKey == "" {
-			break
+		if oldest == nil {
+			return nil
 		}
 		delete(g.buckets, oldestKey)
 	}
-	b := &pushBucket{seen: now, turn: make(chan struct{}, 1)}
+	b := &pushBucket{users: 1, seen: now, turn: make(chan struct{}, 1)}
 	g.buckets[tenant] = b
 	return b
 }
@@ -209,56 +228,70 @@ type CarrierHandler struct {
 	MaxStreams       int
 	FrameReadTimeout time.Duration
 	StreamIOTimeout  time.Duration
+
+	// One budget for all carrier generations, including callbacks that are
+	// still unwinding after a disconnect.
+	initSlots sync.Once
+	slots     chan struct{}
 }
 
-func (h CarrierHandler) maxStreams() int {
+func (h *CarrierHandler) maxStreams() int {
 	if h.MaxStreams > 0 {
 		return h.MaxStreams
 	}
 	return defaultCarrierMaxStreams
 }
 
-func (h CarrierHandler) frameReadTimeout() time.Duration {
+func (h *CarrierHandler) frameReadTimeout() time.Duration {
 	if h.FrameReadTimeout > 0 {
 		return h.FrameReadTimeout
 	}
 	return defaultFrameReadTimeout
 }
 
-func (h CarrierHandler) streamIOTimeout() time.Duration {
+func (h *CarrierHandler) streamIOTimeout() time.Duration {
 	if h.StreamIOTimeout > 0 {
 		return h.StreamIOTimeout
 	}
 	return defaultStreamIOTimeout
 }
 
-func (h CarrierHandler) Serve(ctx context.Context, session protocol.Session) error {
+// Serve owns one cache session. Reuse the handler across reconnects.
+func (h *CarrierHandler) Serve(ctx context.Context, session protocol.Session) error {
 	if h.Store == nil && h.Pull == nil {
 		return errors.New("cache store is required")
 	}
-	sem := make(chan struct{}, h.maxStreams())
+	h.initSlots.Do(func() { h.slots = make(chan struct{}, h.maxStreams()) })
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	// Interrupt Accept on parent cancellation. CloseChan also wakes the
+	// admission wait when every slot is occupied by a callback.
+	stop := context.AfterFunc(ctx, func() { _ = session.Close() })
+	defer stop()
 	for {
 		select {
-		case sem <- struct{}{}:
+		case h.slots <- struct{}{}:
+		case <-session.CloseChan():
+			return nil
 		case <-ctx.Done():
 			return nil
 		}
 		conn, err := session.Accept()
 		if err != nil {
-			<-sem
+			<-h.slots
 			if session.IsClosed() || ctx.Err() != nil {
 				return nil
 			}
 			return err
 		}
 		go func() {
-			defer func() { <-sem }()
+			defer func() { <-h.slots }()
 			h.handle(ctx, conn)
 		}()
 	}
 }
 
-func (h CarrierHandler) handle(ctx context.Context, conn net.Conn) {
+func (h *CarrierHandler) handle(ctx context.Context, conn net.Conn) {
 	stop := context.AfterFunc(ctx, func() { protocol.AbortStream(conn) })
 	defer stop()
 	_ = conn.SetReadDeadline(time.Now().Add(h.frameReadTimeout()))
@@ -286,11 +319,11 @@ func (h CarrierHandler) handle(ctx context.Context, conn net.Conn) {
 	if err != nil || ctx.Err() != nil || !time.Now().Before(deadline) {
 		protocol.AbortStream(conn)
 	} else {
-		_ = conn.Close()
+		protocol.FinishStream(conn)
 	}
 }
 
-func (h CarrierHandler) handlePush(ctx context.Context, rw io.ReadWriter, push *protocol.CachePush) error {
+func (h *CarrierHandler) handlePush(ctx context.Context, rw io.ReadWriter, push *protocol.CachePush) error {
 	if h.Store == nil {
 		return writeCacheAck(rw, PushAck{Status: "rejected", Error: "cache_error"})
 	}
@@ -339,7 +372,7 @@ func (h CarrierHandler) handlePush(ctx context.Context, rw io.ReadWriter, push *
 	return writeCacheAck(rw, h.ack(push.SegmentSetID, "stored", ""))
 }
 
-func (h CarrierHandler) handleInventory(rw io.Writer, req *protocol.CacheInventoryRequest) error {
+func (h *CarrierHandler) handleInventory(rw io.Writer, req *protocol.CacheInventoryRequest) error {
 	if req == nil || h.Store == nil {
 		return errors.New("invalid cache inventory request")
 	}
@@ -353,7 +386,7 @@ func (h CarrierHandler) handleInventory(rw io.Writer, req *protocol.CacheInvento
 	})
 }
 
-func (h CarrierHandler) handlePull(ctx context.Context, rw io.ReadWriter, req *protocol.CachePullRequest) error {
+func (h *CarrierHandler) handlePull(ctx context.Context, rw io.ReadWriter, req *protocol.CachePullRequest) error {
 	if req == nil || h.Pull == nil {
 		return writeCachePullResponse(rw, protocol.CachePullResponse{Status: "rejected", Error: "pull_unavailable"})
 	}
@@ -376,7 +409,7 @@ func (h CarrierHandler) handlePull(ctx context.Context, rw io.ReadWriter, req *p
 	return err
 }
 
-func (h CarrierHandler) ack(segmentSetID, status, code string) PushAck {
+func (h *CarrierHandler) ack(segmentSetID, status, code string) PushAck {
 	quota, err := h.Store.Quota(segmentSetID)
 	if err != nil {
 		return PushAck{Status: status, Error: code}
@@ -413,7 +446,7 @@ func (c CarrierClient) open(ctx context.Context) (net.Conn, func(error), error) 
 		if opErr != nil || ctx.Err() != nil {
 			protocol.AbortStream(stream)
 		} else {
-			_ = stream.Close()
+			protocol.FinishStream(stream)
 		}
 	}, nil
 }

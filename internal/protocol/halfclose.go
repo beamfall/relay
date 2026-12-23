@@ -28,6 +28,16 @@ func HalfCloseWrite(dst io.Writer) {
 	}
 }
 
+// FinishStream completes a framed exchange with no more input expected.
+// QUIC Close preserves queued writes but leaves the receive half open until
+// the peer sends FIN. Stop receiving even if the peer never does.
+func FinishStream(stream net.Conn) {
+	if qs, ok := stream.(*quicStreamConn); ok {
+		qs.CancelRead(0)
+	}
+	_ = stream.Close()
+}
+
 // AbortStream tears down both directions of a relayed stream after an abrupt
 // splice error. QUIC requires an explicit read and write reset; yamux Close is
 // a half-close whose configured StreamCloseTimeout supplies the final reset.

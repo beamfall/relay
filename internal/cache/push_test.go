@@ -112,7 +112,7 @@ func TestCarrierPushAndInventoryRoundTrip(t *testing.T) {
 	defer cancel()
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- (CarrierHandler{Store: store}).Serve(ctx, serverSession)
+		errCh <- (&CarrierHandler{Store: store}).Serve(ctx, serverSession)
 	}()
 	client := CarrierClient{Session: clientSession}
 	expires := time.Now().Add(time.Hour)
@@ -150,7 +150,7 @@ func TestCarrierPullRoundTrip(t *testing.T) {
 	defer cancel()
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- (CarrierHandler{
+		errCh <- (&CarrierHandler{
 			Pull: func(ctx context.Context, req PullRequest) (Entry, bool, error) {
 				if req.SegmentSetID != "segset" || req.Segment != "0001.m4s" {
 					return Entry{}, false, errors.New("unexpected pull request")
@@ -180,7 +180,7 @@ func TestCarrierPushRejectsOversizedSegment(t *testing.T) {
 		t.Fatalf("new store: %v", err)
 	}
 	var buf bytes.Buffer
-	if err := (CarrierHandler{Store: store}).handlePush(context.Background(), &buf, &protocol.CachePush{
+	if err := (&CarrierHandler{Store: store}).handlePush(context.Background(), &buf, &protocol.CachePush{
 		SegmentSetID: "segset",
 		Segment:      "huge.m4s",
 		ContentType:  "video/mp4",
@@ -241,7 +241,7 @@ func TestCarrierPushTruncatedBodyRejectedCleanly(t *testing.T) {
 	}
 	var rw bytes.Buffer
 	rw.WriteString("short")
-	if err := (CarrierHandler{Store: store}).handlePush(context.Background(), &rw, &protocol.CachePush{
+	if err := (&CarrierHandler{Store: store}).handlePush(context.Background(), &rw, &protocol.CachePush{
 		SegmentSetID: "segset",
 		Segment:      "0001.m4s",
 		ContentType:  "video/mp4",
@@ -273,7 +273,7 @@ func TestCarrierPushQuotaAckRejectsWithoutEvicting(t *testing.T) {
 	defer cancel()
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- (CarrierHandler{Store: store}).Serve(ctx, serverSession)
+		errCh <- (&CarrierHandler{Store: store}).Serve(ctx, serverSession)
 	}()
 	client := CarrierClient{Session: clientSession}
 	expires := time.Now().Add(time.Hour)

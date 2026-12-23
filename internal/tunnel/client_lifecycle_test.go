@@ -995,13 +995,13 @@ func newLifecycleClient(t *testing.T, phaseTimeout time.Duration) *Client {
 		t.Fatalf("normalize lifecycle test config: %v", err)
 	}
 	client := &Client{
-		cfg:        cfg,
-		logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
-		backoffMin: time.Millisecond,
-		backoffMax: time.Millisecond,
-		maxStreams: 1,
-		done:       make(chan struct{}),
-		closed:     make(chan struct{}),
+		cfg:         cfg,
+		logger:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+		backoffMin:  time.Millisecond,
+		backoffMax:  time.Millisecond,
+		streamSlots: make(chan struct{}, 1),
+		done:        make(chan struct{}),
+		closed:      make(chan struct{}),
 	}
 	client.cond = sync.NewCond(&client.mu)
 	return client

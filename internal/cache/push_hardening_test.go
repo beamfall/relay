@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"io"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -91,7 +93,7 @@ func TestCarrierQUICCancellationResetsReceive(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		(CarrierHandler{FrameReadTimeout: 50 * time.Millisecond}).handle(ctx, incoming)
+		(&CarrierHandler{FrameReadTimeout: 50 * time.Millisecond}).handle(ctx, incoming)
 		select {
 		case <-stream.Context().Done():
 		case <-time.After(time.Second):
@@ -146,6 +148,155 @@ func TestCarrierQUICCancellationResetsReceive(t *testing.T) {
 	}
 }
 
+func TestCarrierQUICSuccessStopsReceivingWithoutPeerFIN(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	cfg := &tls.Config{Certificates: []tls.Certificate{testCertificate(t)}, MinVersion: tls.VersionTLS13, NextProtos: []string{"cache-test"}}
+	listener, err := quic.ListenAddr("127.0.0.1:0", cfg, protocol.QUICConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close() //nolint:errcheck // test cleanup.
+	conn, err := quic.DialAddr(ctx, listener.Addr().String(), &tls.Config{
+		InsecureSkipVerify: true, //nolint:gosec // isolated loopback test certificate.
+		MinVersion:         tls.VersionTLS13, NextProtos: cfg.NextProtos,
+	}, protocol.QUICConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.CloseWithError(0, "") //nolint:errcheck // test cleanup.
+	peer, err := listener.Accept(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session := protocol.NewQUICSession(conn)
+	stopped := func(t *testing.T, stream *quic.Stream) {
+		t.Helper()
+		select {
+		case <-stream.Context().Done():
+		case <-time.After(time.Second):
+			t.Fatal("peer can still send after a completed exchange")
+		}
+	}
+
+	t.Run("handler", func(t *testing.T) {
+		stream, err := peer.OpenStreamSync(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := protocol.WriteFrame(stream, protocol.Frame{Type: protocol.FrameCachePush, CachePush: &protocol.CachePush{}}); err != nil {
+			t.Fatal(err)
+		}
+		incoming, err := session.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		(&CarrierHandler{}).handle(ctx, incoming)
+		if reply, err := io.ReadAll(stream); err != nil || len(reply) == 0 {
+			t.Fatalf("queued reply lost: %d bytes, %v", len(reply), err)
+		}
+		stopped(t, stream)
+	})
+
+	t.Run("client", func(t *testing.T) {
+		result := make(chan error, 1)
+		go func() {
+			_, _, err := (CarrierClient{Session: session}).Pull(ctx, PullRequest{})
+			result <- err
+		}()
+		stream, err := peer.AcceptStream(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := protocol.ReadFrame(stream); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeCachePullResponse(stream, protocol.CachePullResponse{Status: "found", Bytes: 1, ContentType: "video/mp4", ExpiresAt: time.Now().Add(time.Minute)}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := stream.Write([]byte{1}); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-result; err != nil {
+			t.Fatal(err)
+		}
+		stopped(t, stream)
+	})
+}
+
+func TestCarrierHandlerSharesSlotsAcrossSessions(t *testing.T) {
+	store, err := NewStore(t.TempDir(), testKey, 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	h := &CarrierHandler{Store: store, MaxStreams: 1, Pull: func(context.Context, PullRequest) (Entry, bool, error) {
+		close(entered)
+		<-release // a callback that is slow to honor cancellation
+		return Entry{}, false, nil
+	}}
+	first := &fakePullSession{acceptCh: make(chan net.Conn), closed: make(chan struct{})}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	served := make(chan error, 1)
+	go func() { served <- h.Serve(ctx, first) }()
+	c1, s1 := net.Pipe()
+	defer c1.Close() //nolint:errcheck // test cleanup.
+	first.acceptCh <- s1
+	if err := protocol.WriteFrame(c1, protocol.Frame{Type: protocol.FrameCachePullRequest, CachePullRequest: &protocol.CachePullRequest{}}); err != nil {
+		t.Fatal(err)
+	}
+	<-entered
+	_ = first.Close()
+	select {
+	case <-served: //nolint:errcheck // only shutdown is under test.
+	case <-time.After(time.Second):
+		t.Fatal("Serve outlived its closed session")
+	}
+
+	second := &fakePullSession{acceptCh: make(chan net.Conn), closed: make(chan struct{})}
+	defer second.Close() //nolint:errcheck // unblock Accept on shutdown.
+	go func() { _ = h.Serve(ctx, second) }()
+	c2, s2 := net.Pipe()
+	defer c2.Close() //nolint:errcheck // test cleanup.
+	select {
+	case second.acceptCh <- s2:
+		t.Fatal("reconnect granted a second budget while a callback was still running")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case second.acceptCh <- s2:
+	case <-time.After(time.Second):
+		t.Fatal("slot not returned after the old callback finished")
+	}
+}
+
+func TestPushGovernorKeepsBucketsInUseOrRefilling(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	g := NewPushGovernor(1, 10, 0)
+	g.maxBuckets = 1
+	g.bucketTTL = time.Second
+	g.now = func() time.Time { return now }
+
+	held := g.pinBucket("held")
+	now = now.Add(time.Hour)
+	if g.pinBucket("other") != nil {
+		t.Fatal("evicted a bucket with an active reservation")
+	}
+	held.tokens, held.last = 0, now
+	g.unpinBucket(held)
+	now = now.Add(2 * time.Second)
+	if g.pinBucket("other") != nil {
+		t.Fatal("evicted a partly refilled bucket")
+	}
+	now = now.Add(10 * time.Second)
+	if g.pinBucket("other") == nil {
+		t.Fatal("full idle bucket was not evicted")
+	}
+}
+
 func TestPushGovernorBucketEvictionTTLAndCap(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	g := NewPushGovernor(1024, 1024, 0)
@@ -153,16 +304,24 @@ func TestPushGovernorBucketEvictionTTLAndCap(t *testing.T) {
 	g.bucketTTL = 10 * time.Second
 	g.now = func() time.Time { return now }
 
-	b1 := g.bucket("t1")
+	touch := func(tenant string) *pushBucket {
+		b := g.pinBucket(tenant)
+		if b == nil {
+			t.Fatal("idle bucket could not be evicted")
+		}
+		g.unpinBucket(b)
+		return b
+	}
+	b1 := touch("t1")
 	now = now.Add(time.Second)
-	_ = g.bucket("t2")
+	touch("t2")
 	now = now.Add(time.Second)
 	// Touch t1 so t2 becomes LRU, then insert t3 -> t2 evicted.
-	if got := g.bucket("t1"); got != b1 {
+	if got := touch("t1"); got != b1 {
 		t.Fatal("t1 bucket unexpectedly evicted")
 	}
 	now = now.Add(time.Second)
-	_ = g.bucket("t3")
+	touch("t3")
 	g.mu.Lock()
 	_, hasT1 := g.buckets["t1"]
 	_, hasT2 := g.buckets["t2"]
@@ -175,7 +334,7 @@ func TestPushGovernorBucketEvictionTTLAndCap(t *testing.T) {
 
 	// Advance past bucketTTL; inserting t4 expires t1 and t3.
 	now = now.Add(20 * time.Second)
-	_ = g.bucket("t4")
+	touch("t4")
 	g.mu.Lock()
 	nAfterTTL := len(g.buckets)
 	_, hasT4 := g.buckets["t4"]
@@ -186,9 +345,10 @@ func TestPushGovernorBucketEvictionTTLAndCap(t *testing.T) {
 }
 
 type fakePullSession struct {
-	acceptCh chan net.Conn
-	openConn net.Conn
-	closed   chan struct{}
+	closeOnce sync.Once
+	acceptCh  chan net.Conn
+	openConn  net.Conn
+	closed    chan struct{}
 }
 
 func (s *fakePullSession) Open() (net.Conn, error) { return s.openConn, nil }
@@ -200,7 +360,7 @@ func (s *fakePullSession) Accept() (net.Conn, error) {
 		return nil, net.ErrClosed
 	}
 }
-func (s *fakePullSession) Close() error               { close(s.closed); return nil }
+func (s *fakePullSession) Close() error               { s.closeOnce.Do(func() { close(s.closed) }); return nil }
 func (s *fakePullSession) IsClosed() bool             { return false }
 func (s *fakePullSession) CloseChan() <-chan struct{} { return s.closed }
 
@@ -245,7 +405,7 @@ func TestCarrierHandlerBoundsStalledRejectionWrite(t *testing.T) {
 	defer client.Close() //nolint:errcheck // test cleanup.
 	done := make(chan struct{})
 	go func() {
-		(CarrierHandler{StreamIOTimeout: 50 * time.Millisecond}).handle(t.Context(), server)
+		(&CarrierHandler{StreamIOTimeout: 50 * time.Millisecond}).handle(t.Context(), server)
 		close(done)
 	}()
 	if err := protocol.WriteFrame(client, protocol.Frame{Type: protocol.FrameCachePush, CachePush: &protocol.CachePush{}}); err != nil {

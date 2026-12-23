@@ -98,11 +98,12 @@ type Config struct {
 }
 
 type Client struct {
-	cfg        Config
-	logger     *slog.Logger
-	backoffMin time.Duration
-	backoffMax time.Duration
-	maxStreams int
+	cfg          Config
+	logger       *slog.Logger
+	backoffMin   time.Duration
+	backoffMax   time.Duration
+	streamSlots  chan struct{}
+	cacheHandler *cache.CarrierHandler
 
 	done chan struct{}
 
@@ -256,13 +257,16 @@ func Start(ctx context.Context, cfg Config) (*Client, error) {
 	}
 
 	c := &Client{
-		cfg:        cfg,
-		logger:     logger,
-		backoffMin: backoffMin,
-		backoffMax: backoffMax,
-		maxStreams: maxStreams,
-		done:       make(chan struct{}),
-		closed:     make(chan struct{}),
+		cfg:         cfg,
+		logger:      logger,
+		backoffMin:  backoffMin,
+		backoffMax:  backoffMax,
+		streamSlots: make(chan struct{}, maxStreams),
+		done:        make(chan struct{}),
+		closed:      make(chan struct{}),
+	}
+	if cfg.CachePullThrough != nil {
+		c.cacheHandler = &cache.CarrierHandler{Pull: cfg.CachePullThrough}
 	}
 	c.cond = sync.NewCond(&c.mu)
 	c.wg.Add(1)
@@ -648,19 +652,7 @@ func (c *Client) serveCacheOnce(ctx context.Context) (wentLive bool, err error) 
 	}
 	c.logger.Info("cache carrier connected", "relay", c.cfg.RelayAddr, "hosts", c.cfg.Hostnames)
 
-	ended := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = session.Close()
-		case <-c.closed:
-			_ = session.Close()
-		case <-ended:
-		}
-	}()
-
 	defer func() {
-		close(ended)
 		_ = session.Close()
 		_ = conn.Close()
 		c.mu.Lock()
@@ -671,15 +663,10 @@ func (c *Client) serveCacheOnce(ctx context.Context) (wentLive bool, err error) 
 		c.mu.Unlock()
 	}()
 
-	errCh := make(chan error, 1)
-	if c.cfg.CachePullThrough != nil {
-		go func() {
-			errCh <- (cache.CarrierHandler{Pull: c.cfg.CachePullThrough}).Serve(ctx, session)
-		}()
+	if c.cacheHandler != nil {
+		return true, c.cacheHandler.Serve(ctx, session)
 	}
 	select {
-	case err := <-errCh:
-		return true, err
 	case <-session.CloseChan():
 		return true, errors.New("cache carrier session closed")
 	case <-ctx.Done():
@@ -693,11 +680,13 @@ func (c *Client) serveCacheOnce(ctx context.Context) (wentLive bool, err error) 
 // (session closed by relay loss or shutdown) or the context is cancelled.
 func (c *Client) accept(ctx context.Context, session protocol.Session) error {
 	streams := newSessionStreams()
-	slots := make(chan struct{}, c.maxStreams)
+	dialCtx, cancelDials := context.WithCancel(ctx)
+	defer cancelDials()
 	watcherDone := make(chan struct{})
 	go func() {
 		select {
 		case <-session.CloseChan():
+			cancelDials()
 			streams.closeBackends()
 		case <-watcherDone:
 		}
@@ -706,6 +695,7 @@ func (c *Client) accept(ctx context.Context, session protocol.Session) error {
 	for {
 		stream, err := session.Accept()
 		if err != nil {
+			cancelDials()
 			streams.closeBackends()
 			streams.finishAccepting()
 			if ctx.Err() != nil || c.isClosed() {
@@ -716,7 +706,7 @@ func (c *Client) accept(ctx context.Context, session protocol.Session) error {
 			return err
 		}
 		select {
-		case slots <- struct{}{}:
+		case c.streamSlots <- struct{}{}:
 		default:
 			c.logger.Warn("tunnel stream cap reached")
 			protocol.AbortStream(stream)
@@ -724,8 +714,8 @@ func (c *Client) accept(ctx context.Context, session protocol.Session) error {
 		}
 		streams.begin()
 		go func() {
-			defer func() { <-slots }()
-			c.handleStream(ctx, stream, streams)
+			defer func() { <-c.streamSlots }()
+			c.handleStream(ctx, dialCtx, stream, streams)
 		}()
 	}
 }
@@ -751,9 +741,9 @@ var tunnelCopyBufPool = sync.Pool{
 	},
 }
 
-func (c *Client) handleStream(ctx context.Context, stream net.Conn, streams *sessionStreams) {
+func (c *Client) handleStream(ctx, dialCtx context.Context, stream net.Conn, streams *sessionStreams) {
 	dialer := net.Dialer{Timeout: defaultBackendDialTimeout}
-	backend, err := dialer.DialContext(ctx, "tcp", c.cfg.BackendAddr)
+	backend, err := dialer.DialContext(dialCtx, "tcp", c.cfg.BackendAddr)
 	if err != nil {
 		c.logger.Warn("tunnel backend dial failed", "err", err)
 		protocol.AbortStream(stream)
