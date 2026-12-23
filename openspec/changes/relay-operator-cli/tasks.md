@@ -4,6 +4,10 @@
 - [ ] 1.2 Startup settings reported together
 - [ ] 1.3 Refusal reasons in logs and metrics
 - [ ] 1.4 Environment variables for the flag-only limits
+- [ ] 1.5 Acknowledgement written before relayed streams
+- [ ] 1.6 QUIC handshake limits and listener readiness
+- [ ] 1.7 Carrier certificate expiry and key permission warnings
+- [ ] 1.8 Compose stop grace period longer than the shutdown drain
 
 ## 2. Operator command
 

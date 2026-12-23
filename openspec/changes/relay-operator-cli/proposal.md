@@ -16,6 +16,9 @@ One shared secret covers every home, so any connected home can claim another hom
 - Record why a carrier was refused in the relay's own logs and metrics. The peer still receives only
   `unauthorized`.
 - Let every top-level `relayd` limit be set from the environment as well as by flag.
+- Fix defects found in the production audit: visitor streams could reach a home before its
+  acknowledgement, unfinished QUIC handshakes were not limited, a dead QUIC listener left the relay
+  ready, carrier certificate expiry was not reported, and Compose stopped the relay during its drain.
 
 ## Impact
 
