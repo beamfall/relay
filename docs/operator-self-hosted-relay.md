@@ -668,6 +668,18 @@ orchestrator can restart a relay that is simply waiting for its first carrier, w
 that carrier's connection further (a crash loop with no path to becoming ready). Point a
 liveness-only check at `/healthz` instead if your orchestrator distinguishes the two probe types.
 
+## UDP buffers
+
+At startup `relayd` may log `failed to sufficiently increase receive buffer size`. QUIC still works,
+but busy carriers can lose packets. To raise the limit on Linux, on the host for Docker too:
+
+```sh
+printf 'net.core.rmem_max=7500000\nnet.core.wmem_max=7500000\n' | sudo tee /etc/sysctl.d/60-beamfall-relay.conf
+sudo sysctl --system
+```
+
+Then restart `relayd`.
+
 ## Stream concurrency
 
 `--stream-cap` / `RELAYD_STREAM_CAP` (default 64) bounds the concurrent

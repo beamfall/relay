@@ -61,6 +61,9 @@ func main() {
 	}
 }
 
+func (c *cli) say(format string, args ...any)  { _, _ = fmt.Fprintf(c.out, format, args...) }
+func (c *cli) note(format string, args ...any) { _, _ = fmt.Fprintf(c.errOut, format, args...) }
+
 func isTerminal(file *os.File) bool {
 	info, err := file.Stat()
 	return err == nil && info.Mode()&os.ModeCharDevice != 0
@@ -68,7 +71,7 @@ func isTerminal(file *os.File) bool {
 
 func (c *cli) run(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		fmt.Fprint(c.errOut, usage)
+		c.note(usage)
 		return errors.New("a command is required")
 	}
 	command, args := args[0], args[1:]
@@ -86,7 +89,7 @@ func (c *cli) run(ctx context.Context, args []string) error {
 	case "renew-certificate":
 		return c.renewCertificate(args)
 	case "help", "-h", "-help", "--help":
-		fmt.Fprint(c.out, usage)
+		c.say(usage)
 		return nil
 	default:
 		return fmt.Errorf("unknown command %q; run \"beamfall-relay help\"", command)
@@ -98,11 +101,11 @@ func (c *cli) run(ctx context.Context, args []string) error {
 func (c *cli) parse(flags *flag.FlagSet, args []string, names ...string) ([]string, error) {
 	flags.SetOutput(c.errOut)
 	flags.Usage = func() {
-		fmt.Fprintf(c.errOut, "Usage: beamfall-relay %s", flags.Name())
+		c.note("Usage: beamfall-relay %s", flags.Name())
 		for _, name := range names {
-			fmt.Fprintf(c.errOut, " <%s>", name)
+			c.note(" <%s>", name)
 		}
-		fmt.Fprintln(c.errOut, " [options]")
+		c.note(" [options]\n")
 		flags.PrintDefaults()
 	}
 	var values []string
@@ -163,21 +166,21 @@ func (c *cli) setup(args []string) error {
 	if installation == nil {
 		return err
 	}
-	fmt.Fprintln(c.out, "Relay set up.")
+	c.say("Relay set up.\n")
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(c.out, "\nOpen these ports to the internet:\n  %d TCP          visitors\n  %d TCP and UDP  home servers\n",
+	c.say("\nOpen these ports to the internet:\n  %d TCP          visitors\n  %d TCP and UDP  home servers\n",
 		options.PublicPort, options.CarrierPort)
 	if options.Layout == operator.LayoutCompose {
-		fmt.Fprintln(c.out, "\nStart the relay from its directory: docker compose up -d")
+		c.say("\nStart the relay from its directory: docker compose up -d\n")
 	}
-	fmt.Fprintf(c.out, "\nBack up %s: it holds the key that lets you renew the relay's certificate.\n", installation.OperatorDir())
+	c.say("\nBack up %s: it holds the key that lets you renew the relay's certificate.\n", installation.OperatorDir())
 	if *server != "" {
-		fmt.Fprintln(c.out)
+		c.say("\n")
 		return c.register(installation, *server, false, false)
 	}
-	fmt.Fprintf(c.out, "\nThen register a home server: %s\n", installation.Command("add-server home.example.com"))
+	c.say("\nThen register a home server: %s\n", installation.Command("add-server home.example.com"))
 	return nil
 }
 
@@ -185,7 +188,7 @@ func (c *cli) ask(question, option string) (string, error) {
 	if !c.interactive {
 		return "", fmt.Errorf("%s is required", option)
 	}
-	fmt.Fprint(c.out, question+": ")
+	c.say("%s: ", question)
 	answer, err := c.in.ReadString('\n')
 	if answer = strings.TrimSpace(answer); answer != "" {
 		return answer, nil
@@ -212,7 +215,7 @@ func (c *cli) register(installation *operator.Installation, hostname string, rep
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(c.out, `Registered %s. The relay accepts it within a few seconds.
+	c.say(`Registered %s. The relay accepts it within a few seconds.
 
 Its connection file is %s.
 Copy it to the home server over a private channel such as scp: anyone who has it can connect as this home.
@@ -225,7 +228,7 @@ In DNS, point %s at this relay.
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(c.out, "\nConnection code (keep it private):\n%s\n", code)
+	c.say("\nConnection code (keep it private):\n%s\n", code)
 	return nil
 }
 
@@ -237,7 +240,7 @@ func (c *cli) removeServer(args []string) error {
 	if err := installation.RemoveServer(values[0]); err != nil {
 		return err
 	}
-	fmt.Fprintf(c.out, "Removed %s. If it is connected now, it is cut off within 5 minutes.\n", values[0])
+	c.say("Removed %s. If it is connected now, it is cut off within 5 minutes.\n", values[0])
 	return nil
 }
 
@@ -251,10 +254,10 @@ func (c *cli) list(args []string) error {
 		return err
 	}
 	if len(names) == 0 {
-		fmt.Fprintln(c.errOut, "No home servers are registered.")
+		c.note("No home servers are registered.\n")
 	}
 	for _, name := range names {
-		fmt.Fprintln(c.out, name)
+		c.say("%s\n", name)
 	}
 	return nil
 }
@@ -266,13 +269,13 @@ func (c *cli) check(ctx context.Context, args []string) error {
 	}
 	failed := false
 	for _, finding := range installation.Check(ctx) {
-		fmt.Fprintf(c.out, "%-8s %s\n", finding.Level, finding.Message)
+		c.say("%-8s %s\n", finding.Level, finding.Message)
 		if finding.Fix != "" {
-			fmt.Fprintf(c.out, "         fix: %s\n", finding.Fix)
+			c.say("         fix: %s\n", finding.Fix)
 		}
 		failed = failed || finding.Level == operator.Failure
 	}
-	fmt.Fprintf(c.out, "\nThis cannot see firewalls in front of this machine. Home servers dial %s.\n", installation.Endpoint())
+	c.say("\nThis cannot see firewalls in front of this machine. Home servers dial %s.\n", installation.Endpoint())
 	if failed {
 		return errProblems
 	}
@@ -288,6 +291,6 @@ func (c *cli) renewCertificate(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(c.out, "The new carrier certificate is valid until %s. relayd picks it up within a minute.\n", expiry.UTC().Format(time.DateOnly))
+	c.say("The new carrier certificate is valid until %s. relayd picks it up within a minute.\n", expiry.UTC().Format(time.DateOnly))
 	return nil
 }

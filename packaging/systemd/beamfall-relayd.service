@@ -15,7 +15,8 @@ EnvironmentFile=/etc/beamfall-relay/relayd.env
 StateDirectory=beamfall-relay
 StateDirectoryMode=0700
 ExecStart=/usr/local/bin/relayd
-ExecReload=/bin/kill -HUP $MAINPID
+# The shell's own kill: minimal servers have no /bin/kill.
+ExecReload=/bin/sh -c 'kill -HUP $MAINPID'
 Restart=on-failure
 RestartSec=5s
 # Bounds this unit's resident memory. Sizing rule: MemoryMax must be at least
