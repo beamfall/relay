@@ -56,13 +56,19 @@ func (i *Installation) AddServer(hostname string, replace bool) (servers.Connect
 	list = list.Without(hostname)
 	list.Servers = append(list.Servers, server)
 	path := i.connectionPath(hostname)
-	// The connection file goes first: a secret relayd accepts but nobody holds
-	// would be lost, while an unused file is replaced by the next attempt.
-	if err := i.replaceFile(path, raw, 0o600, 0, 0); err != nil {
+	// Write the new connection file in full first, but keep the old one until
+	// relayd's list holds the new secret: if saving the list fails, the old file
+	// still works.
+	staged, err := i.stageFile(path, raw, 0o600, 0, 0)
+	if err != nil {
 		return servers.Connection{}, "", err
 	}
+	defer func() { _ = os.Remove(staged) }() // No-op once renamed.
 	if err := i.writeServers(list); err != nil {
-		return servers.Connection{}, "", fmt.Errorf("%w; run the command again", err)
+		return servers.Connection{}, "", fmt.Errorf("nothing was changed for %s: %w", hostname, err)
+	}
+	if err := os.Rename(staged, path); err != nil {
+		return servers.Connection{}, "", fmt.Errorf("%s has a new secret, but its connection file was not saved: %w. Run the command again with --replace", hostname, err)
 	}
 	return connection, path, nil
 }

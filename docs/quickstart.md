@@ -30,6 +30,8 @@ sudo beamfall-relay setup --address relay.example.com
 
 This starts `relayd` and starts it again after a reboot. Its files are in `/etc/beamfall-relay`.
 
+If `sudo` answers `command not found`, use the full path: `sudo /usr/local/bin/beamfall-relay`.
+
 ### With Docker Compose
 
 ```sh

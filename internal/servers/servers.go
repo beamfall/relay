@@ -111,7 +111,11 @@ func (l List) Marshal() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return append(raw, '\n'), nil
+	raw = append(raw, '\n')
+	if len(raw) > maxFileBytes {
+		return nil, fmt.Errorf("%d homes do not fit in the servers file, which relayd reads up to %d bytes of; run another relay for more homes", len(l.Servers), maxFileBytes)
+	}
+	return raw, nil
 }
 
 // Find returns the entry for hostname.

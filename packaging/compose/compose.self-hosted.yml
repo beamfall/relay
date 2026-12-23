@@ -4,6 +4,7 @@ services:
     container_name: beamfall-relayd
     restart: unless-stopped
     # relayd drains visitors for up to RELAYD_SHUTDOWN_GRACE (30s) when stopped.
+    # Keep this longer if you raise that setting.
     stop_grace_period: 40s
     read_only: true
     cap_drop:

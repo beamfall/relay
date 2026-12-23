@@ -276,6 +276,82 @@ func TestAddServerGivesEachHomeItsOwnConnection(t *testing.T) {
 	}
 }
 
+func TestFailedReplaceKeepsTheWorkingConnectionFile(t *testing.T) {
+	host, _ := testHost(t)
+	installation, err := Setup(host, systemdOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, path, err := installation.AddServer("home.example.com", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := tree(t, host.Root)
+	// The list is the last file written; its owner is set after its contents.
+	installation.host.Chown = func(staged string, _, _ int) error {
+		if filepath.Dir(staged) == filepath.Dir(installation.relayPath("servers.json")) {
+			return errors.New("disk is full")
+		}
+		return nil
+	}
+	if _, _, err := installation.AddServer("home.example.com", true); err == nil || !strings.Contains(err.Error(), "disk is full") {
+		t.Fatalf("replace error = %v", err)
+	}
+	connection, err := servers.LoadConnection(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	list, err := servers.Load(installation.relayPath("servers.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if server, _ := list.Find("home.example.com"); server.Secret != connection.Secret {
+		t.Fatal("the connection file no longer holds the secret relayd accepts")
+	}
+	if after := tree(t, host.Root); len(after) != len(before) {
+		t.Fatalf("the failed command left files behind: %v", after)
+	}
+}
+
+func TestLongestHostnamesCanBeRegistered(t *testing.T) {
+	host, _ := testHost(t)
+	installation, err := Setup(host, systemdOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	label := strings.Repeat("a", 62) + "."
+	paths := map[string]bool{}
+	for _, hostname := range []string{
+		strings.Repeat(label, 3) + strings.Repeat("a", 58) + ".b", // 249 characters
+		strings.Repeat(label, 3) + strings.Repeat("a", 62) + ".b", // 253 characters
+		strings.Repeat(label, 3) + strings.Repeat("a", 62) + ".c",
+	} {
+		want, path, err := installation.AddServer(hostname, false)
+		if err != nil {
+			t.Fatalf("%d characters: %v", len(hostname), err)
+		}
+		if got, err := servers.LoadConnection(path); err != nil || got != want {
+			t.Fatalf("%d characters: connection file does not match: %v", len(hostname), err)
+		}
+		paths[path] = true
+	}
+	if len(paths) != 3 {
+		t.Fatalf("homes share a connection file: %v", paths)
+	}
+	names, err := installation.Hostnames()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range names {
+		if err := installation.RemoveServer(name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if left, err := os.ReadDir(installation.operatorPath("connections")); err != nil || len(left) != 0 {
+		t.Fatalf("connection files remain: %v, %v", left, err)
+	}
+}
+
 func TestCommandsDoNotRunAtTheSameTime(t *testing.T) {
 	host, _ := testHost(t)
 	installation, err := Setup(host, systemdOptions())

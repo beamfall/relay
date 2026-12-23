@@ -35,6 +35,29 @@ func TestListRoundTrip(t *testing.T) {
 	}
 }
 
+func TestMarshalRefusesAListTooLargeToReadBack(t *testing.T) {
+	list := List{Version: 1}
+	secret := newSecret(t)
+	for i := range 10_000 {
+		list.Servers = append(list.Servers, Server{fmt.Sprintf("home-%d.relay.test", i), fmt.Sprintf("%s%d", secret, i)})
+	}
+	if _, err := list.Marshal(); err == nil || !strings.Contains(err.Error(), "do not fit") {
+		t.Fatalf("marshal error = %v", err)
+	}
+	list.Servers = list.Servers[:5_000]
+	raw, err := list.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "servers.json")
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(path); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestValidateRefusesUnsafeListsWithoutQuotingThem(t *testing.T) {
 	one, two := newSecret(t), newSecret(t)
 	for name, list := range map[string]List{

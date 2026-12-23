@@ -4,6 +4,7 @@ package operator
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -178,8 +179,16 @@ func (i *Installation) operatorPath(name string) string {
 	return filepath.Join(i.dir, "operator", name)
 }
 
+// maxFileName is the longest file name Linux file systems accept.
+const maxFileName = 255
+
 func (i *Installation) connectionPath(hostname string) string {
-	return filepath.Join(i.operatorPath("connections"), hostname+".json")
+	name := hostname + ".json"
+	if len(name) > maxFileName {
+		// A hostname may be as long as 253 characters.
+		name = fmt.Sprintf("%s-%x.json", hostname[:180], sha256.Sum256([]byte(hostname)))
+	}
+	return filepath.Join(i.operatorPath("connections"), name)
 }
 
 // lock keeps two management commands from overwriting each other's change.
@@ -198,11 +207,26 @@ func (i *Installation) lock() (unlock func(), err error) {
 // replaceFile swaps in new contents in one step, so relayd never reads a
 // half-written file.
 func (i *Installation) replaceFile(path string, contents []byte, mode os.FileMode, uid, gid int) error {
-	temp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+"-*")
+	staged, err := i.stageFile(path, contents, mode, uid, gid)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = os.Remove(temp.Name()) }() // No-op once renamed.
+	defer func() { _ = os.Remove(staged) }() // No-op once renamed.
+	return os.Rename(staged, path)
+}
+
+// stageFile writes the contents meant for path to a new file beside it, ready to
+// be renamed into place. The caller removes the file if it does not rename it.
+func (i *Installation) stageFile(path string, contents []byte, mode os.FileMode, uid, gid int) (staged string, err error) {
+	temp, err := os.CreateTemp(filepath.Dir(path), ".new-*")
+	if err != nil {
+		return "", err
+	}
+	defer func() {
+		if err != nil {
+			_ = os.Remove(temp.Name())
+		}
+	}()
 	_, err = temp.Write(contents)
 	if err == nil {
 		err = temp.Chmod(mode)
@@ -211,12 +235,12 @@ func (i *Installation) replaceFile(path string, contents []byte, mode os.FileMod
 		err = temp.Sync()
 	}
 	if err = errors.Join(err, temp.Close()); err != nil {
-		return fmt.Errorf("write %s: %w", path, err)
+		return "", fmt.Errorf("write %s: %w", path, err)
 	}
 	if err := i.host.Chown(temp.Name(), uid, gid); err != nil {
-		return fmt.Errorf("set the owner of %s: %w", path, err)
+		return "", fmt.Errorf("set the owner of %s: %w", path, err)
 	}
-	return os.Rename(temp.Name(), path)
+	return temp.Name(), nil
 }
 
 // NormalizeAddress accepts the relay's own hostname or IP address.
