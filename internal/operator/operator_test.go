@@ -2,6 +2,7 @@ package operator
 
 import (
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"os"
@@ -409,6 +410,31 @@ func TestRenewedCertificateIsAcceptedByExistingHomes(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestFailedRenewalKeepsTheOldPair(t *testing.T) {
+	host, _ := testHost(t)
+	installation, err := Setup(host, systemdOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := tree(t, host.Root)
+	writes := 0
+	installation.host.Chown = func(string, int, int) error {
+		if writes++; writes == 2 {
+			return errors.New("disk is full")
+		}
+		return nil
+	}
+	if _, err := installation.RenewCertificate(); err == nil || !strings.Contains(err.Error(), "disk is full") {
+		t.Fatalf("renew error = %v", err)
+	}
+	if _, err := tls.LoadX509KeyPair(installation.relayPath("carrier.crt"), installation.relayPath("carrier.key")); err != nil {
+		t.Fatalf("relayd could not restart: %v", err)
+	}
+	if after := tree(t, host.Root); len(after) != len(before) {
+		t.Fatalf("the failed command left files behind: %v", after)
 	}
 }
 

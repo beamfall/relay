@@ -133,12 +133,25 @@ func (i *Installation) RenewCertificate() (time.Time, error) {
 	if err != nil {
 		return time.Time{}, err
 	}
-	// relayd keeps its current pair while the two files do not match, and picks
-	// up the finished pair at its next check.
-	if err := i.replaceFile(i.relayPath("carrier.key"), carrier.key, 0o600, i.state.RelayUID, i.state.RelayGID); err != nil {
+	// Both files are written in full before either replaces the old one, so a full
+	// disk leaves the old pair in place.
+	keyPath, certificatePath := i.relayPath("carrier.key"), i.relayPath("carrier.crt")
+	key, err := i.stageFile(keyPath, carrier.key, 0o600, i.state.RelayUID, i.state.RelayGID)
+	if err != nil {
 		return time.Time{}, err
 	}
-	if err := i.replaceFile(i.relayPath("carrier.crt"), carrier.certificate, 0o644, i.state.RelayUID, i.state.RelayGID); err != nil {
+	defer func() { _ = os.Remove(key) }() // No-op once renamed.
+	certificate, err := i.stageFile(certificatePath, carrier.certificate, 0o644, i.state.RelayUID, i.state.RelayGID)
+	if err != nil {
+		return time.Time{}, err
+	}
+	defer func() { _ = os.Remove(certificate) }() // No-op once renamed.
+	// relayd keeps its current pair while the two files do not match, and picks
+	// up the finished pair at its next check.
+	if err := os.Rename(key, keyPath); err != nil {
+		return time.Time{}, err
+	}
+	if err := os.Rename(certificate, certificatePath); err != nil {
 		return time.Time{}, fmt.Errorf("%w; run renew-certificate again before restarting relayd", err)
 	}
 	leaf, err := parseCertificate(carrier.certificate)
