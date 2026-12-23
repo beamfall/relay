@@ -15,4 +15,4 @@ rules:
     - Name the Tasks ticket ID.
     - State non-goals, failure modes, acceptance evidence and rollback.
   tasks:
-    - End with this repository's gate and the archive step.
+    - End with the archive step, then this repository's gate.
