@@ -72,8 +72,18 @@ its proxy would end the encrypted connection.
 
 ### Beamfall
 
-Beamfall Core has its own relay client, so you need nothing else on the home server. Take the
-values from the connection file; with `jq`, as the user Beamfall runs as:
+Beamfall Core has its own relay client, so you need nothing else on the home server. Run
+`beamfall relay --help` there. If your version has that command, stop Beamfall, then run this as the
+user it runs as, with its data directory, and start it again:
+
+```sh
+beamfall relay connect --data-dir /path/to/beamfall/data - < home.example.com.json
+```
+
+It signs in to the relay before it saves anything.
+
+If your version does not have the command, take the values from the connection file yourself. With
+`jq`, as the user Beamfall runs as:
 
 ```sh
 umask 077

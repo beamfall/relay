@@ -24,4 +24,4 @@ go build -o "$BIN_DIR/relayd" "$ROOT/cmd/relayd"
 BEAMFALL_RELAY_CORE_E2E=1 \
 BEAMFALL_RELAYD_BIN="$BIN_DIR/relayd" \
 BEAMFALL_CORE_BIN="$BIN_DIR/beamfall" \
-go test -count=1 -run '^TestRelayCoreRealBinaryE2E$' ./internal/e2e -v
+go test -count=1 -run '^(TestRelayCoreRealBinaryE2E|TestCoreConnectsFromConnectionFile)$' ./internal/e2e -v

@@ -25,6 +25,41 @@ import (
 // runs from the generated files, and homes are added and removed while it runs.
 func TestSetupToVisitor(t *testing.T) {
 	relayd, tunnelClient := buildPrograms(t)
+	installation, publicPort, relayLog := startOperatorRelay(t, relayd)
+
+	const hostname = "home.example.com"
+	_, connectionFile, err := installation.AddServer(hostname, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "from home") }))
+	defer backend.Close()
+	homeLog := start(t, nil, tunnelClient, "--connection-file", connectionFile, "--backend-addr", backend.Listener.Addr().String())
+	eventually(t, homeLog, func() bool { return visit(backend, publicPort, hostname) == "from home" })
+	if finding, failed := failure(installation); failed || !reports(installation, "1 home connection open") {
+		t.Fatalf("check with a connected home = %+v", finding)
+	}
+
+	// The removed home may finish its current token, but cannot connect again.
+	if err := installation.RemoveServer(hostname); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, relayLog, func() bool { return strings.Contains(relayLog.String(), "servers=0") })
+	saved := filepath.Join(t.TempDir(), "old.json")
+	if _, path, err := installation.AddServer("other.example.com", false); err != nil {
+		t.Fatal(err)
+	} else if contents, err := os.ReadFile(path); err != nil {
+		t.Fatal(err)
+	} else if err := os.WriteFile(saved, bytes.Replace(contents, []byte("other.example.com"), []byte(hostname), 1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	start(t, nil, tunnelClient, "--connection-file", saved, "--backend-addr", backend.Listener.Addr().String())
+	eventually(t, relayLog, func() bool { return reports(installation, "(hostname_not_allowed)") })
+}
+
+// startOperatorRelay runs relayd from the files `beamfall-relay setup` writes.
+func startOperatorRelay(t *testing.T, relayd string) (*operator.Installation, int, *output) {
+	t.Helper()
 	host := operator.Host{
 		Root:        t.TempDir(),
 		Chown:       func(string, int, int) error { return nil },
@@ -76,35 +111,7 @@ func TestSetupToVisitor(t *testing.T) {
 		_, failed := failure(installation)
 		return !failed && reports(installation, "waiting for a home server")
 	})
-
-	const hostname = "home.example.com"
-	_, connectionFile, err := installation.AddServer(hostname, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	backend := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "from home") }))
-	defer backend.Close()
-	homeLog := start(t, nil, tunnelClient, "--connection-file", connectionFile, "--backend-addr", backend.Listener.Addr().String())
-	eventually(t, homeLog, func() bool { return visit(backend, ports[0], hostname) == "from home" })
-	if finding, failed := failure(installation); failed || !reports(installation, "1 home connection open") {
-		t.Fatalf("check with a connected home = %+v", finding)
-	}
-
-	// The removed home may finish its current token, but cannot connect again.
-	if err := installation.RemoveServer(hostname); err != nil {
-		t.Fatal(err)
-	}
-	eventually(t, relayLog, func() bool { return strings.Contains(relayLog.String(), "servers=0") })
-	saved := filepath.Join(t.TempDir(), "old.json")
-	if _, path, err := installation.AddServer("other.example.com", false); err != nil {
-		t.Fatal(err)
-	} else if contents, err := os.ReadFile(path); err != nil {
-		t.Fatal(err)
-	} else if err := os.WriteFile(saved, bytes.Replace(contents, []byte("other.example.com"), []byte(hostname), 1), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	start(t, nil, tunnelClient, "--connection-file", saved, "--backend-addr", backend.Listener.Addr().String())
-	eventually(t, relayLog, func() bool { return reports(installation, "(hostname_not_allowed)") })
+	return installation, ports[0], relayLog
 }
 
 func buildPrograms(t *testing.T) (relayd, tunnelClient string) {
