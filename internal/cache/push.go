@@ -292,13 +292,22 @@ func (h *CarrierHandler) Serve(ctx context.Context, session protocol.Session) er
 }
 
 func (h *CarrierHandler) handle(ctx context.Context, conn net.Conn) {
-	stop := context.AfterFunc(ctx, func() { protocol.AbortStream(conn) })
+	stop := context.AfterFunc(ctx, func() { abortStream(conn) })
 	defer stop()
 	_ = conn.SetReadDeadline(time.Now().Add(h.frameReadTimeout()))
 	frame, err := protocol.ReadFrame(conn)
 	if err != nil {
-		protocol.AbortStream(conn)
+		abortStream(conn)
 		return
+	}
+	// A push waits for its rate budget as long as the session lives: a segment
+	// above the burst can need more than one stream budget.
+	var admitErr error
+	if frame.Type == protocol.FrameCachePush {
+		if admitErr = h.admitPush(ctx, frame.CachePush); ctx.Err() != nil {
+			abortStream(conn)
+			return
+		}
 	}
 	// Include inventory and early rejection writes in the stream budget.
 	ctx, cancel := context.WithTimeout(ctx, h.streamIOTimeout())
@@ -307,69 +316,85 @@ func (h *CarrierHandler) handle(ctx context.Context, conn net.Conn) {
 	_ = conn.SetDeadline(deadline)
 	switch frame.Type {
 	case protocol.FrameCachePush:
-		err = h.handlePush(ctx, conn, frame.CachePush)
+		err = h.handlePush(ctx, conn, frame.CachePush, admitErr)
 	case protocol.FrameCacheInventoryRequest:
 		err = h.handleInventory(conn, frame.CacheInventoryRequest)
 	case protocol.FrameCachePullRequest:
 		err = h.handlePull(ctx, conn, frame.CachePullRequest)
 	default:
-		protocol.AbortStream(conn)
+		abortStream(conn)
 		return
 	}
 	if err != nil || ctx.Err() != nil || !time.Now().Before(deadline) {
-		protocol.AbortStream(conn)
+		abortStream(conn)
 	} else {
 		protocol.FinishStream(conn)
 	}
 }
 
-func (h *CarrierHandler) handlePush(ctx context.Context, rw io.ReadWriter, push *protocol.CachePush) error {
-	if h.Store == nil {
-		return writeCacheAck(rw, PushAck{Status: "rejected", Error: "cache_error"})
+func (h *CarrierHandler) maxPushBytes() int64 {
+	return min(h.Store.TenantCapBytes, MaxSegmentBytes)
+}
+
+func (h *CarrierHandler) admitPush(ctx context.Context, push *protocol.CachePush) error {
+	if h.Store == nil || push == nil || push.Bytes > h.maxPushBytes() {
+		return nil // handlePush rejects these without spending the budget
 	}
+	return h.Governor.Wait(ctx, push.SegmentSetID, push.Bytes)
+}
+
+func (h *CarrierHandler) handlePush(ctx context.Context, rw io.ReadWriter, push *protocol.CachePush, admitErr error) error {
 	if push == nil {
 		return writeCacheAck(rw, PushAck{Status: "rejected", Error: "invalid_push"})
 	}
-	maxSeg := min(h.Store.TenantCapBytes, MaxSegmentBytes)
-	if push.Bytes < 0 || push.Bytes > maxSeg {
+	if h.Store == nil {
+		return rejectPush(ctx, rw, push.Bytes, PushAck{Status: "rejected", Error: "cache_error"})
+	}
+	if push.Bytes < 0 || push.Bytes > h.maxPushBytes() {
 		ack := h.ack(push.SegmentSetID, "rejected", ErrQuotaExceeded.Error())
-		return writeCacheAck(rw, ack)
+		return rejectPush(ctx, rw, push.Bytes, ack)
 	}
-	if err := h.Governor.Wait(ctx, push.SegmentSetID, push.Bytes); err != nil {
-		// Drain the still-unread body before acking: closing on
-		// conn.Close() with unread bytes pending can RST the connection and
-		// lose this ack, wedging the peer's Push instead of returning
-		// "rate_limited" cleanly. Bound the drain with a short read deadline
-		// and skip draining if shutting down.
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if d, ok := rw.(interface{ SetReadDeadline(time.Time) error }); ok {
-			deadline := time.Now().Add(rejectedPushDrainTimeout)
-			if end, ok := ctx.Deadline(); ok && end.Before(deadline) {
-				deadline = end
-			}
-			_ = d.SetReadDeadline(deadline)
-		}
-		if _, err := io.CopyN(io.Discard, rw, push.Bytes); err != nil {
-			return err
-		}
-		return writeCacheAck(rw, PushAck{Status: "rejected", Error: "rate_limited"})
+	if admitErr != nil {
+		return rejectPush(ctx, rw, push.Bytes, PushAck{Status: "rejected", Error: "rate_limited"})
 	}
+	body := &io.LimitedReader{R: rw, N: push.Bytes}
 	err := h.Store.PutStream(
 		push.SegmentSetID, push.Segment, push.ContentType, push.ExpiresAt,
-		push.Bytes, io.LimitReader(rw, push.Bytes),
+		push.Bytes, body,
 	)
 	if errors.Is(err, errShortPushBody) {
 		return writeCacheAck(rw, PushAck{Status: "rejected", Error: "invalid_push"})
 	}
 	if errors.Is(err, ErrQuotaExceeded) {
-		return writeCacheAck(rw, h.ack(push.SegmentSetID, "rejected", ErrQuotaExceeded.Error()))
+		return rejectPush(ctx, rw, body.N, h.ack(push.SegmentSetID, "rejected", ErrQuotaExceeded.Error()))
 	}
 	if err != nil {
-		return writeCacheAck(rw, PushAck{Status: "rejected", Error: "cache_error"})
+		return rejectPush(ctx, rw, body.N, PushAck{Status: "rejected", Error: "cache_error"})
 	}
 	return writeCacheAck(rw, h.ack(push.SegmentSetID, "stored", ""))
+}
+
+// rejectPush drains what the peer is still sending before it replies. Closing
+// with the body unread fails the peer's write, or leaves it blocked on a shut
+// window, before it reads the reply. A body that does not arrive in time still
+// gets the reply.
+func rejectPush(ctx context.Context, rw io.ReadWriter, unread int64, ack PushAck) error {
+	if d, ok := rw.(interface{ SetReadDeadline(time.Time) error }); ok && unread > 0 {
+		wait := rejectedPushDrainTimeout
+		if end, ok := ctx.Deadline(); ok {
+			wait = min(wait, time.Until(end)/2) // leave time for the reply
+		}
+		_ = d.SetReadDeadline(time.Now().Add(wait))
+		_, _ = io.CopyN(io.Discard, rw, unread)
+	}
+	return writeCacheAck(rw, ack)
+}
+
+// abortStream also expires the deadlines: a yamux abort is only a half-close,
+// which leaves a blocked Read waiting for the peer.
+func abortStream(stream net.Conn) {
+	protocol.AbortStream(stream)
+	_ = stream.SetDeadline(time.Unix(1, 0))
 }
 
 func (h *CarrierHandler) handleInventory(rw io.Writer, req *protocol.CacheInventoryRequest) error {
@@ -421,9 +446,10 @@ type CarrierClient struct {
 	Session protocol.Session
 }
 
-// open bounds both directions of each request. QUIC Close only sends FIN;
-// on cancellation or failure also reset the receive side to release credit.
-func (c CarrierClient) open(ctx context.Context) (net.Conn, func(error), error) {
+// open bounds both directions of each request by timeout; 0 leaves only the
+// caller's context. QUIC Close only sends FIN; on cancellation or failure also
+// reset the receive side to release credit.
+func (c CarrierClient) open(ctx context.Context, timeout time.Duration) (net.Conn, func(error), error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
@@ -434,25 +460,34 @@ func (c CarrierClient) open(ctx context.Context) (net.Conn, func(error), error) 
 	if err != nil {
 		return nil, nil, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, defaultStreamIOTimeout)
+	cancel := context.CancelFunc(func() {})
+	if timeout > 0 {
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+	}
 	deadline, _ := ctx.Deadline()
 	_ = stream.SetDeadline(deadline)
-	stop := context.AfterFunc(ctx, func() { protocol.AbortStream(stream) })
+	stop := context.AfterFunc(ctx, func() { abortStream(stream) })
 	return stream, func(opErr error) {
 		defer cancel()
 		if !stop() {
 			return // the cancellation callback owns teardown
 		}
 		if opErr != nil || ctx.Err() != nil {
-			protocol.AbortStream(stream)
+			abortStream(stream)
 		} else {
 			protocol.FinishStream(stream)
 		}
 	}, nil
 }
 
+// Push may wait on the relay's rate budget, so a caller deadline replaces the
+// default stream budget.
 func (c CarrierClient) Push(ctx context.Context, req PushRequest) (ack PushAck, err error) {
-	stream, finish, err := c.open(ctx)
+	timeout := defaultStreamIOTimeout
+	if _, ok := ctx.Deadline(); ok {
+		timeout = 0
+	}
+	stream, finish, err := c.open(ctx, timeout)
 	if err != nil {
 		return PushAck{}, err
 	}
@@ -469,10 +504,15 @@ func (c CarrierClient) Push(ctx context.Context, req PushRequest) (ack PushAck, 
 	}); err != nil {
 		return PushAck{}, err
 	}
-	if _, err := stream.Write(req.Body); err != nil {
-		return PushAck{}, err
+	_, writeErr := stream.Write(req.Body)
+	if writeErr != nil && ctx.Err() != nil {
+		return PushAck{}, writeErr
 	}
+	// The relay may stop receiving once its rejection is queued.
 	frame, err := protocol.ReadFrame(stream)
+	if writeErr != nil && (err != nil || frame.CacheAck == nil || frame.CacheAck.Status != "rejected") {
+		return PushAck{}, writeErr
+	}
 	if err != nil {
 		return PushAck{}, err
 	}
@@ -483,7 +523,7 @@ func (c CarrierClient) Push(ctx context.Context, req PushRequest) (ack PushAck, 
 }
 
 func (c CarrierClient) Inventory(ctx context.Context, segmentSetID string) (inv Inventory, err error) {
-	stream, finish, err := c.open(ctx)
+	stream, finish, err := c.open(ctx, defaultStreamIOTimeout)
 	if err != nil {
 		return Inventory{}, err
 	}
@@ -505,7 +545,7 @@ func (c CarrierClient) Inventory(ctx context.Context, segmentSetID string) (inv 
 }
 
 func (c CarrierClient) Pull(ctx context.Context, req PullRequest) (entry Entry, found bool, err error) {
-	stream, finish, err := c.open(ctx)
+	stream, finish, err := c.open(ctx, defaultStreamIOTimeout)
 	if err != nil {
 		return Entry{}, false, err
 	}

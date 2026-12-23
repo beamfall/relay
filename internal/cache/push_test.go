@@ -186,7 +186,7 @@ func TestCarrierPushRejectsOversizedSegment(t *testing.T) {
 		ContentType:  "video/mp4",
 		ExpiresAt:    time.Now().Add(time.Hour),
 		Bytes:        MaxSegmentBytes + 1,
-	}); err != nil {
+	}, nil); err != nil {
 		t.Fatal(err)
 	}
 	frame, err := protocol.ReadFrame(&buf)
@@ -247,7 +247,7 @@ func TestCarrierPushTruncatedBodyRejectedCleanly(t *testing.T) {
 		ContentType:  "video/mp4",
 		ExpiresAt:    time.Now().Add(time.Hour),
 		Bytes:        64,
-	}); err != nil {
+	}, nil); err != nil {
 		t.Fatal(err)
 	}
 	frame, err := protocol.ReadFrame(&rw)

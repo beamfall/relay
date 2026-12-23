@@ -35,9 +35,11 @@ func TestPushGovernorQueuedHandlerExpiresBehindSleepingTenant(t *testing.T) {
 	h := CarrierHandler{Store: store, Governor: g, StreamIOTimeout: 50 * time.Millisecond}
 	client, server := net.Pipe()
 	defer client.Close() //nolint:errcheck // test cleanup.
+	session, endSession := context.WithCancel(t.Context())
+	defer endSession()
 	done := make(chan struct{})
 	go func() {
-		h.handle(t.Context(), server)
+		h.handle(session, server)
 		close(done)
 	}()
 	if err := protocol.WriteFrame(client, protocol.Frame{Type: protocol.FrameCachePush,
@@ -46,8 +48,14 @@ func TestPushGovernorQueuedHandlerExpiresBehindSleepingTenant(t *testing.T) {
 	}
 	select {
 	case <-done:
+		t.Fatal("stream budget cut a queued rate-limit wait")
+	case <-time.After(150 * time.Millisecond):
+	}
+	endSession()
+	select {
+	case <-done:
 	case <-time.After(time.Second):
-		t.Fatal("queued handler outlived its budget behind another wait")
+		t.Fatal("queued handler outlived its session")
 	}
 	cancel()
 	if err := <-first; !errors.Is(err, context.Canceled) {
