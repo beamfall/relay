@@ -8,6 +8,8 @@
 - [x] 1.6 QUIC handshake limits and listener readiness
 - [x] 1.7 Carrier certificate expiry and key permission warnings
 - [x] 1.8 Compose stop grace period longer than the shutdown drain
+- [x] 1.9 Open carriers end when their secret is replaced or removed
+- [x] 1.10 Carrier refusal logs sampled by reason
 
 ## 2. Operator command
 

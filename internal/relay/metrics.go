@@ -469,10 +469,21 @@ func (m *metrics) healthz(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte("ok\n"))
 }
 
+// The /readyz bodies that say why the relay is not ready.
+const (
+	// `beamfall-relay check` recognizes this one: it is normal until the first
+	// home server connects.
+	notReadyNoHome       = "not ready: no home server is connected"
+	notReadyListener     = "not ready: a listener has stopped"
+	notReadyFairUseStore = "not ready: the fair-use store is unavailable"
+)
+
 // readyz is a readiness probe: it requires the configured relay topology to be
 // serving, at least one acknowledged passthrough carrier, and every mandatory
 // dependency (currently the shared fair-use store, when enabled). Cache-only
-// carrier connectivity cannot make the public passthrough route ready.
+// carrier connectivity cannot make the public passthrough route ready. The body
+// names the first unmet requirement, those that need the operator before the one
+// that needs a home.
 func (m *metrics) readyz(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	// Direct metrics fixtures do not expose a listener lifecycle. Start always
@@ -482,14 +493,20 @@ func (m *metrics) readyz(w http.ResponseWriter, r *http.Request) {
 	if m.carrierReadiness != nil {
 		topologyReady = m.carrierReadiness.ready()
 	}
-	if topologyReady &&
-		m.carriersConnected.Load() > 0 &&
-		(m.fairUse == nil || m.fairUse.ready()) {
+	var reason string
+	switch {
+	case !topologyReady:
+		reason = notReadyListener
+	case m.fairUse != nil && !m.fairUse.ready():
+		reason = notReadyFairUseStore
+	case m.carriersConnected.Load() <= 0:
+		reason = notReadyNoHome
+	default:
 		_, _ = w.Write([]byte("ok\n"))
 		return
 	}
 	w.WriteHeader(http.StatusServiceUnavailable)
-	_, _ = w.Write([]byte("not ready\n"))
+	_, _ = w.Write([]byte(reason + "\n"))
 }
 
 // metricsHandler returns the /metrics handler backed by the private registry.

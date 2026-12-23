@@ -28,7 +28,17 @@ the relay SHALL log an error.
 #### Scenario: QUIC socket fails
 
 - **WHEN** the QUIC listener stops while the relay keeps running
-- **THEN** `/readyz` answers 503
+- **THEN** `/readyz` answers 503 and names the stopped listener as the reason
+
+### Requirement: Bounded refusal logs
+
+The relay SHALL log repeated carrier refusals at most once a minute for each reason, and SHALL count
+every refusal in its metrics.
+
+#### Scenario: Scan of the carrier port
+
+- **WHEN** many connections to the carrier port fail for the same reason within a minute
+- **THEN** the log gains one line for that reason and the counters include every failure
 
 ### Requirement: Carrier certificate visibility
 

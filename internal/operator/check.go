@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -37,7 +38,11 @@ type Finding struct {
 	Fix     string
 }
 
-const checkTimeout = 5 * time.Second
+const (
+	checkTimeout = 5 * time.Second
+	// noHomeReason is what relayd's /readyz says until the first home connects.
+	noHomeReason = "not ready: no home server is connected"
+)
 
 // refusalAdvice explains the relayd refusal reasons an operator can act on.
 var refusalAdvice = map[string]string{
@@ -66,7 +71,11 @@ func (i *Installation) Check(ctx context.Context) []Finding {
 
 func (i *Installation) checkFiles() []Finding {
 	var findings []Finding
-	for _, name := range []string{"servers.json", "carrier.key"} {
+	names := []string{"servers.json", "carrier.key"}
+	if i.state.Layout == LayoutCompose {
+		names = append(names, adminTokenFile)
+	}
+	for _, name := range names {
 		path := i.relayPath(name)
 		info, err := os.Stat(path)
 		if err != nil {
@@ -77,6 +86,8 @@ func (i *Installation) checkFiles() []Finding {
 		shown := i.Display(path)
 		fix := fmt.Sprintf("sudo chown %d:%d %s && sudo chmod 600 %s", i.state.RelayUID, i.state.RelayGID, shown, shown)
 		switch ownedByRelayd := !known || int(owner.Uid) == i.state.RelayUID; {
+		case info.Mode().Perm()&0o077 != 0 && name == "carrier.key":
+			findings = append(findings, Finding{Warning, shown + " can be read by other users of this machine", fix})
 		case info.Mode().Perm()&0o077 != 0:
 			findings = append(findings, Finding{Failure, shown + " can be read by other users, so relayd refuses it", fix})
 		case !ownedByRelayd && i.state.Layout == LayoutCompose:
@@ -143,9 +154,13 @@ func (i *Installation) checkService(ctx context.Context, settings map[string]str
 	if i.state.Layout == LayoutCompose {
 		logs, start = "docker compose logs relayd", "docker compose up -d"
 	}
-	admin := "http://" + settings["RELAYD_ADMIN_ADDR"]
-	if status, _, err := get(ctx, admin+"/healthz"); err != nil || status != http.StatusOK {
-		return []Finding{{Failure, "relayd is not running", start + "; if it stops again, `" + logs + "` says why"}}
+	adminAddr, err := i.dialAddress(settings["RELAYD_ADMIN_ADDR"])
+	if err != nil {
+		return []Finding{{Failure, "RELAYD_ADMIN_ADDR is not an address", "correct it in " + i.Display(i.relayPath("relayd.env"))}}
+	}
+	admin := "http://" + adminAddr
+	if status, _, err := get(ctx, admin+"/healthz", ""); err != nil || status != http.StatusOK {
+		return []Finding{{Failure, "relayd is not running or does not answer", start + "; if it stops again, `" + logs + "` says why"}}
 	}
 	findings := []Finding{{OK, "relayd is running", ""}}
 	carrierErr := i.dialCarrier(ctx, settings["RELAYD_CARRIER_ADDR"])
@@ -153,18 +168,30 @@ func (i *Installation) checkService(ctx context.Context, settings map[string]str
 		findings = append(findings, Finding{Failure, "homes cannot connect to the carrier port: " + carrierErr.Error(), "restart relayd, then read `" + logs + "`"})
 	}
 
-	status, body, err := get(ctx, admin+"/metrics")
+	readyStatus, readyBody, err := get(ctx, admin+"/readyz", "")
+	reason := strings.TrimSpace(string(readyBody))
+	switch {
+	case err == nil && readyStatus == http.StatusOK:
+		findings = append(findings, Finding{OK, "the relay is ready for visitors", ""})
+	case err == nil && reason == noHomeReason:
+		findings = append(findings, Finding{Warning, "the relay is waiting for a home server to connect", "connect it with its connection file; see docs/quickstart.md"})
+	default:
+		if err != nil {
+			reason = err.Error()
+		}
+		findings = append(findings, Finding{Failure, "the relay cannot serve visitors: " + reason, "read `" + logs + "`, then restart relayd"})
+	}
+
+	token, err := i.metricsToken(settings)
+	if err != nil {
+		return append(findings, Finding{Failure, "the admin token cannot be read: " + err.Error(), "restore the file from a backup"})
+	}
+	status, body, err := get(ctx, admin+"/metrics", token)
 	if err != nil || status != http.StatusOK {
-		return append(findings, Finding{Warning, "relayd's counters are not readable, so connected homes are unknown", "keep RELAYD_ADMIN_ADDR at 127.0.0.1:9080"})
+		return append(findings, Finding{Warning, "relayd's counters are not readable, so refused connections are unknown", "restart relayd if you changed its admin settings"})
 	}
 	connected, refusals := readMetrics(body)
-	readyStatus, _, readyErr := get(ctx, admin+"/readyz")
-	switch {
-	case connected == 0:
-		findings = append(findings, Finding{Warning, "the relay is waiting for a home server to connect", "connect it with its connection file; see docs/quickstart.md"})
-	case readyErr != nil || readyStatus != http.StatusOK:
-		findings = append(findings, Finding{Failure, "a home is connected but the relay is not ready for visitors", "read `" + logs + "`, then restart relayd"})
-	default:
+	if connected > 0 {
 		findings = append(findings, Finding{OK, plural(connected, "home connection") + " open", ""})
 	}
 	for _, refusal := range refusals {
@@ -177,15 +204,42 @@ func (i *Installation) checkService(ctx context.Context, settings map[string]str
 	return findings
 }
 
+// dialAddress is where this process reaches a relayd listener.
+func (i *Installation) dialAddress(listen string) (string, error) {
+	host, port, err := net.SplitHostPort(listen)
+	if err != nil {
+		return "", err
+	}
+	if i.state.Layout == LayoutCompose {
+		// This process runs in another container of the same project.
+		host = composeRelaydHost
+	} else if ip := net.ParseIP(host); host == "" || (ip != nil && ip.IsUnspecified()) {
+		host = "127.0.0.1"
+	}
+	return net.JoinHostPort(host, port), nil
+}
+
+// metricsToken is the token relayd wants for its counters, if any.
+func (i *Installation) metricsToken(settings map[string]string) (string, error) {
+	path := settings["RELAYD_ADMIN_METRICS_TOKEN_FILE"]
+	if path == "" {
+		return settings["RELAYD_ADMIN_METRICS_TOKEN"], nil
+	}
+	if i.state.Layout == LayoutCompose {
+		path = i.relayPath(filepath.Base(path))
+	} else {
+		path = i.host.path(path)
+	}
+	raw, err := os.ReadFile(path)
+	return strings.TrimSpace(string(raw)), err
+}
+
 // dialCarrier connects to the local carrier port the way a home does, without
 // signing in.
 func (i *Installation) dialCarrier(ctx context.Context, listen string) error {
-	host, port, err := net.SplitHostPort(listen)
+	address, err := i.dialAddress(listen)
 	if err != nil {
 		return errors.New("RELAYD_CARRIER_ADDR is not an address")
-	}
-	if ip := net.ParseIP(host); host == "" || (ip != nil && ip.IsUnspecified()) {
-		host = "127.0.0.1"
 	}
 	roots, err := i.roots()
 	if err != nil {
@@ -194,7 +248,7 @@ func (i *Installation) dialCarrier(ctx context.Context, listen string) error {
 	ctx, cancel := context.WithTimeout(ctx, checkTimeout)
 	defer cancel()
 	dialer := tls.Dialer{Config: &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: roots, ServerName: i.state.Address}}
-	conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(host, port))
+	conn, err := dialer.DialContext(ctx, "tcp", address)
 	if err != nil {
 		return err
 	}
@@ -208,7 +262,16 @@ func (i *Installation) checkNames(ctx context.Context) []Finding {
 	if net.ParseIP(i.state.Address) != nil {
 		relayIPs = []string{i.state.Address}
 	} else {
-		relayIPs = lookup(ctx, i.state.Address)
+		found := i.host.Lookup(ctx, i.state.Address)
+		for _, address := range found {
+			// Many Linux systems map their own hostname to 127.0.1.1.
+			if ip := net.ParseIP(address); ip != nil && !ip.IsLoopback() {
+				relayIPs = append(relayIPs, address)
+			}
+		}
+		if len(found) != 0 && len(relayIPs) == 0 {
+			return []Finding{{Warning, "DNS cannot be checked here, because this machine resolves " + i.state.Address + " to itself", "from another computer, check that " + i.state.Address + " and every home's name point to this machine's public address"}}
+		}
 		if len(relayIPs) == 0 {
 			return []Finding{{Warning, i.state.Address + " has no DNS address, so homes cannot find the relay", "add an A or AAAA record that points to this machine"}}
 		}
@@ -219,7 +282,7 @@ func (i *Installation) checkNames(ctx context.Context) []Finding {
 	}
 	var findings []Finding
 	for _, name := range names {
-		ips := lookup(ctx, name)
+		ips := i.host.Lookup(ctx, name)
 		if !slices.ContainsFunc(ips, func(ip string) bool { return slices.Contains(relayIPs, ip) }) {
 			findings = append(findings, Finding{Warning, name + " does not point to this relay in DNS", "add an A or AAAA record for it with the relay's address, " + strings.Join(relayIPs, " or ")})
 		}
@@ -234,12 +297,33 @@ func lookup(ctx context.Context, name string) []string {
 	return ips
 }
 
-func get(ctx context.Context, url string) (int, []byte, error) {
+// waitHealthy gives a relayd that systemd just started time to open its ports.
+func waitHealthy() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*checkTimeout)
+	defer cancel()
+	retry := time.NewTicker(250 * time.Millisecond)
+	defer retry.Stop()
+	for {
+		if status, _, err := get(ctx, "http://"+defaultAdminAddr+"/healthz", ""); err == nil && status == http.StatusOK {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("it did not answer within %s", 2*checkTimeout)
+		case <-retry.C:
+		}
+	}
+}
+
+func get(ctx context.Context, url, token string) (int, []byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, checkTimeout)
 	defer cancel()
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return 0, nil, err
+	}
+	if token != "" {
+		request.Header.Set("Authorization", "Bearer "+token)
 	}
 	// A proxy setting must not send a local probe elsewhere.
 	client := http.Client{Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true}}
@@ -283,7 +367,7 @@ func readEnvironment(path string) (map[string]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	settings := map[string]string{"RELAYD_ADMIN_ADDR": "127.0.0.1:9080", "RELAYD_CARRIER_ADDR": ":9443"}
+	settings := map[string]string{"RELAYD_ADMIN_ADDR": defaultAdminAddr, "RELAYD_CARRIER_ADDR": ":9443"}
 	for line := range strings.Lines(string(raw)) {
 		line = strings.TrimSpace(line)
 		if name, value, ok := strings.Cut(line, "="); ok && !strings.HasPrefix(line, "#") {

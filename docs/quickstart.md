@@ -52,8 +52,18 @@ sudo beamfall-relay add-server home.example.com
 ```
 
 The command prints where it wrote the **connection file**. The file holds the relay's address, its
-CA and a secret only this home has. Anyone who has it can connect as this home, so copy it over a
-private channel such as `scp`, and keep it at mode `0600`.
+CA and a secret only this home has. Anyone who has it can connect as this home, so move it over a
+private channel and keep it at mode `0600`. Only root can read it on the relay, so from the home
+server run:
+
+```sh
+umask 077
+ssh you@relay.example.com sudo cat /etc/beamfall-relay/operator/connections/home.example.com.json > home.example.com.json
+```
+
+With Compose, the file is under `/opt/beamfall-relay/operator/connections/`. If `sudo` on the relay
+asks for a password, that command fails. Run the `sudo cat` part in a normal SSH session instead, and
+paste the output into a new file with mode `0600`.
 
 In DNS, point `home.example.com` at the relay's public IP address. With Cloudflare, use "DNS only":
 its proxy would end the encrypted connection.

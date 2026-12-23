@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/beamfall/relay/internal/operator"
+	"github.com/beamfall/relay/internal/servers"
 )
 
 const usage = `beamfall-relay sets up and manages a self-hosted Beamfall relay.
@@ -162,13 +163,21 @@ func (c *cli) setup(args []string) error {
 		}
 		options.Address = answer
 	}
-	installation, err := operator.Setup(c.host, options)
-	if installation == nil {
-		return err
+	if *server != "" {
+		// Refuse a bad name before anything is installed.
+		if _, err := servers.NormalizeHostname(*server); err != nil {
+			return fmt.Errorf("--server: %w", err)
+		}
 	}
-	c.say("Relay set up.\n")
-	if err != nil {
-		return err
+	installation, startErr := operator.Setup(c.host, options)
+	if installation == nil {
+		return startErr
+	}
+	if startErr == nil {
+		c.say("Relay set up.\n")
+	} else {
+		// Setup must not run again, so its instructions still matter.
+		c.say("The relay is installed, but relayd is not running yet; see the error below.\n")
 	}
 	c.say("\nOpen these ports to the internet:\n  %d TCP          visitors\n  %d TCP and UDP  home servers\n",
 		options.PublicPort, options.CarrierPort)
@@ -178,10 +187,10 @@ func (c *cli) setup(args []string) error {
 	c.say("\nBack up %s: it holds the key that lets you renew the relay's certificate.\n", installation.OperatorDir())
 	if *server != "" {
 		c.say("\n")
-		return c.register(installation, *server, false, false)
+		return errors.Join(c.register(installation, *server, false, false), startErr)
 	}
 	c.say("\nThen register a home server: %s\n", installation.Command("add-server home.example.com"))
-	return nil
+	return startErr
 }
 
 func (c *cli) ask(question, option string) (string, error) {
@@ -218,7 +227,7 @@ func (c *cli) register(installation *operator.Installation, hostname string, rep
 	c.say(`Registered %s. The relay accepts it within a few seconds.
 
 Its connection file is %s.
-Copy it to the home server over a private channel such as scp: anyone who has it can connect as this home.
+Copy it to the home server over SSH or another private channel: anyone who has it can connect as this home.
 In DNS, point %s at this relay.
 `, connection.Hostname, installation.Display(path), connection.Hostname)
 	if !printCode {

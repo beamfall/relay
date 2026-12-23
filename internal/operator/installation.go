@@ -3,6 +3,7 @@
 package operator
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -32,6 +33,17 @@ const (
 	serviceUser  = "beamfall-relay"
 	serviceUnit  = "beamfall-relayd.service"
 	relaydPath   = "/usr/local/bin/relayd"
+
+	// defaultAdminAddr is where a systemd installation's relayd serves its
+	// probes and counters.
+	defaultAdminAddr = "127.0.0.1:9080"
+	// composeAdminAddr is reachable by the admin service only: the port is never
+	// published, and the counters need the admin token.
+	composeAdminAddr = "0.0.0.0:9080"
+	// composeRelaydHost is relayd's name on the Compose network.
+	composeRelaydHost = "relayd"
+	adminTokenFile    = "admin-token"
+
 	// imageUID is the unprivileged user relayd runs as in the published image.
 	imageUID = 65532
 )
@@ -43,6 +55,8 @@ type Host struct {
 	Chown       func(path string, uid, gid int) error
 	ServiceUser func() (uid, gid int, err error) // finds or creates the systemd service user
 	Systemctl   func(args ...string) error
+	Healthy     func() error // waits for a relayd that systemd just started to answer
+	Lookup      func(ctx context.Context, name string) []string
 	Now         func() time.Time
 }
 
@@ -52,6 +66,8 @@ func LocalHost() Host {
 		Chown:       os.Chown,
 		ServiceUser: findOrCreateServiceUser,
 		Systemctl:   func(args ...string) error { return run("systemctl", args...) },
+		Healthy:     waitHealthy,
+		Lookup:      lookup,
 		Now:         time.Now,
 	}
 }

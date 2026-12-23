@@ -15,7 +15,12 @@ the relay process can read.
 #### Scenario: Existing installation
 
 - **WHEN** the target already holds a relay installation
-- **THEN** setup exits with an error and changes nothing
+- **THEN** setup exits with an error that names every file in the way and changes nothing
+
+#### Scenario: relayd does not start
+
+- **WHEN** the files are installed but `relayd` does not answer on its admin listener
+- **THEN** setup exits with an error that says how to find the cause, and keeps the installation
 
 ### Requirement: Connection files
 
@@ -44,3 +49,8 @@ non-zero when the relay cannot serve its home servers. It SHALL NOT print secret
 
 - **WHEN** the relay is running and no home server has connected
 - **THEN** the check says the relay is waiting for a home server rather than reporting a failure
+
+#### Scenario: relayd is down
+
+- **WHEN** `relayd` is not running, in either layout
+- **THEN** the check still runs and reports that `relayd` does not answer

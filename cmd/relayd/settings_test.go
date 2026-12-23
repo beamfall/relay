@@ -80,6 +80,11 @@ func TestRelaydReportsEveryStartupProblemAtOnce(t *testing.T) {
 		"--shutdown-grace (RELAYD_SHUTDOWN_GRACE): must be a duration", "--stream-cap (RELAYD_STREAM_CAP): must be a whole number",
 		"--admin-allow-public (RELAYD_ADMIN_ALLOW_PUBLIC): must be true or false", "--token-mode (RELAYD_TOKEN_MODE)",
 		"--hostnames (RELAYD_HOSTNAMES)", "at least 32")
+	out += run("RELAYD_PUBLIC_ADDR=canary", "RELAYD_CARRIER_ADDR=:canary", "RELAYD_ADMIN_ADDR=0.0.0.0:9080",
+		"RELAYD_FAIR_USE_ENABLED=true", "RELAYD_FAIR_USE_STORE=canary")
+	wantAll(out, "--public-addr (RELAYD_PUBLIC_ADDR): must be an address", "--carrier-addr (RELAYD_CARRIER_ADDR): must be an address",
+		"needs --admin-allow-public", "needs --admin-metrics-token-file", "fair-use store must be memory or redis",
+		"--carrier-cert (RELAYD_CARRIER_CERT): is required")
 	if strings.Contains(out, "canary") {
 		t.Errorf("startup error repeats a value:\n%s", out)
 	}

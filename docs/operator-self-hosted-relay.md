@@ -374,7 +374,8 @@ A full store still fails closed: the dial is refused and the tunnel client recei
 relay records the refusal under its own reason, distinct from a bad token:
 
 - Log: the `carrier unauthorized` Warn line carries `code=nonce_store_full` (a bad or replayed
-  token logs `code=unauthorized`).
+  token logs `code=unauthorized`). Carrier refusals are logged at most once a minute for each reason,
+  so a port scan cannot fill the log; use the metrics for counts.
 - Metrics: `beamfall_relay_tunnel_dials_total{outcome="nonce_store_full"}` (a bad token counts under
   `outcome="unauthorized"`); `beamfall_relay_handshake_failures_total` counts both. The handshake
   trace span outcome is also `nonce_store_full`.
@@ -501,11 +502,16 @@ rm -f /tmp/beamfall-relay-channel-compose.yml
 
 Return to `BEAMFALL_RELAY_DIGEST` as soon as the verified digest is available.
 
-The Compose template keeps the admin listener on loopback inside the container. Check
+This template keeps the admin listener on loopback inside the container. Check
 readiness from the host with `docker compose -f packaging/compose/compose.self-hosted.yml
 exec -T relayd /usr/local/bin/relay-healthcheck`. To scrape metrics over the bridge,
 configure a private admin bind and a mounted metrics token in a Compose override. Publish
 the port on host loopback only if a host-side collector needs it.
+
+The files that `beamfall-relay setup --layout compose` writes differ: relayd's admin listener is
+reachable from the project's own network, so that `docker compose run --rm admin check` works even
+when relayd is down. `/metrics` there needs the token in `relay/admin-token`, and no admin port is
+published on the host.
 
 The image declares `/var/lib/beamfall-relay` as its state volume, and Compose attaches the named
 `relayd_state` volume so it persists across container replacement. It is initialized from the
@@ -619,8 +625,10 @@ alert fires.
 - `GET /healthz` returns `ok` when the admin listener is alive. This is a **liveness** probe
   only — a relay with zero connected carriers still returns `ok`. Don't use it to decide
   whether the relay is ready to carry traffic.
-- `GET /readyz` returns `ok` (200) when at least one carrier is connected and `not ready`
-  (503) otherwise. This is the **readiness** probe — point load balancer / orchestrator
+- `GET /readyz` returns `ok` (200) when at least one carrier is connected and every listener and the
+  fair-use store, if used, work. Otherwise it returns 503 and one reason:
+  `not ready: a listener has stopped`, `not ready: the fair-use store is unavailable`, or
+  `not ready: no home server is connected`. This is the **readiness** probe — point load balancer / orchestrator
   readiness checks here, not at `/healthz`.
 - `GET /metrics` exposes Prometheus text metrics:
   - `beamfall_relay_carriers_connected` — carriers with a live handshaked session (includes idle ones).

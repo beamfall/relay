@@ -132,6 +132,14 @@ func main() {
 		nonceStorePath:     *hmacNonceStorePath,
 		nonceStoreCapacity: *hmacNonceStoreCapacity,
 	})
+	checkListeners(&problems, *publicAddr, *carrierAddr, resolveQUICAddr(*quicAddr, *carrierAddr), *adminAddr,
+		*adminAllowPublic, len(adminMetricsToken) != 0 || *adminMetricsTokenFile != "")
+	if err := (relay.FairUseConfig{
+		Enabled: *fairUseEnabled, Store: *fairUseStore, RedisURL: *fairUseRedisURL, WindowDays: *fairUseWindowDays,
+		LeaseTTL: *fairUseLeaseTTL, FenceMargin: *fairUseFenceMargin,
+	}).Validate(); err != nil {
+		problems.add("--fair-use-* (RELAYD_FAIR_USE_*)", err.Error())
+	}
 	if err := problems.err(); err != nil {
 		log.Fatal(err)
 	}

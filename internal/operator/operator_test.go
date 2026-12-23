@@ -1,6 +1,7 @@
 package operator
 
 import (
+	"context"
 	"crypto/x509"
 	"errors"
 	"os"
@@ -24,6 +25,8 @@ func testHost(t *testing.T) (Host, *[]string) {
 		Chown:       func(string, int, int) error { return nil },
 		ServiceUser: func() (int, int, error) { return os.Getuid(), os.Getgid(), nil },
 		Systemctl:   func(args ...string) error { calls = append(calls, strings.Join(args, " ")); return nil },
+		Healthy:     func() error { return nil },
+		Lookup:      func(context.Context, string) []string { return nil },
 		Now:         time.Now,
 	}, &calls
 }
@@ -325,5 +328,119 @@ func TestOpenExplainsAMissingInstallation(t *testing.T) {
 	host, _ := testHost(t)
 	if _, err := Open(host, t.TempDir()); err == nil || !strings.Contains(err.Error(), "beamfall-relay setup") {
 		t.Fatalf("open error = %v", err)
+	}
+}
+
+func TestSetupKeepsAnInstallationWhoseRelaydDidNotStart(t *testing.T) {
+	host, _ := testHost(t)
+	host.Healthy = func() error { return errors.New("port 443 is in use") }
+	inst, err := Setup(host, systemdOptions())
+	if err == nil || !strings.Contains(err.Error(), "port 443 is in use") || !strings.Contains(err.Error(), "Do not run setup again") {
+		t.Fatalf("error = %v", err)
+	}
+	if inst == nil {
+		t.Fatal("setup returned no installation")
+	}
+	if _, err := Open(host, inst.dir); err != nil {
+		t.Fatalf("the installation is gone: %v", err)
+	}
+}
+
+func TestSetupNamesEverythingInTheWay(t *testing.T) {
+	host, _ := testHost(t)
+	unit := "/etc/systemd/system/" + serviceUnit
+	writeFile(t, host.path(DefaultDir+"/relayd.env"), "x", 0o600)
+	writeFile(t, host.path(unit), "x", 0o644)
+	_, err := Setup(host, systemdOptions())
+	if err == nil || !strings.Contains(err.Error(), DefaultDir) || !strings.Contains(err.Error(), unit) {
+		t.Fatalf("error does not name both: %v", err)
+	}
+}
+
+func TestComposeAdminListenerIsReachableOnlyWithItsToken(t *testing.T) {
+	host, _ := testHost(t)
+	inst, err := Setup(host, composeOptions(filepath.Join(t.TempDir(), "relay")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings, err := readEnvironment(inst.relayPath("relayd.env"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if settings["RELAYD_ADMIN_ADDR"] != composeAdminAddr || settings["RELAYD_ADMIN_ALLOW_PUBLIC"] != "true" {
+		t.Errorf("admin settings = %v", settings)
+	}
+	token, err := inst.metricsToken(settings)
+	if err != nil || len(token) < 32 {
+		t.Errorf("token length = %d, error = %v", len(token), err)
+	}
+	info, err := os.Stat(inst.relayPath(adminTokenFile))
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Errorf("token file = %v, %v", info, err)
+	}
+}
+
+func TestDialAddress(t *testing.T) {
+	for _, test := range []struct {
+		layout, listen, want string
+	}{
+		{LayoutSystemd, ":9443", "127.0.0.1:9443"},
+		{LayoutSystemd, "[::]:9443", "127.0.0.1:9443"},
+		{LayoutSystemd, "10.0.0.5:9443", "10.0.0.5:9443"},
+		{LayoutCompose, "0.0.0.0:9080", "relayd:9080"},
+	} {
+		inst := &Installation{state: state{Layout: test.layout}}
+		if got, err := inst.dialAddress(test.listen); err != nil || got != test.want {
+			t.Errorf("%s %s = %q, %v; want %q", test.layout, test.listen, got, err, test.want)
+		}
+	}
+}
+
+func TestCheckOnlyWarnsAboutAReadableCarrierKey(t *testing.T) {
+	host, _ := testHost(t)
+	inst, err := Setup(host, systemdOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(inst.relayPath("carrier.key"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if got := inst.checkFiles()[0]; got.Level != Warning || !strings.Contains(got.Message, "carrier.key") {
+		t.Errorf("finding = %+v", got)
+	}
+}
+
+func TestCheckNames(t *testing.T) {
+	host, _ := testHost(t)
+	inst, err := Setup(host, systemdOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := inst.AddServer("home.example.com", false); err != nil {
+		t.Fatal(err)
+	}
+	for name, test := range map[string]struct {
+		relay, home []string
+		want        string
+	}{
+		"this machine only":     {[]string{"127.0.1.1"}, nil, "DNS cannot be checked here"},
+		"no record":             {nil, nil, "has no DNS address"},
+		"home points elsewhere": {[]string{"127.0.1.1", "203.0.113.7"}, []string{"203.0.113.8"}, "home.example.com does not point to this relay"},
+		"right":                 {[]string{"203.0.113.7"}, []string{"203.0.113.7"}, ""},
+	} {
+		inst.host.Lookup = func(_ context.Context, host string) []string {
+			if host == "home.example.com" {
+				return test.home
+			}
+			return test.relay
+		}
+		findings := inst.checkNames(t.Context())
+		if test.want == "" {
+			if len(findings) != 0 {
+				t.Errorf("%s: %+v", name, findings)
+			}
+		} else if len(findings) != 1 || findings[0].Level != Warning || !strings.Contains(findings[0].Message, test.want) {
+			t.Errorf("%s: %+v, want %q", name, findings, test.want)
+		}
 	}
 }

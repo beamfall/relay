@@ -128,15 +128,43 @@ func newFairUseLimiter(cfg FairUseConfig, logger *slog.Logger) *fairUseLimiter {
 	return limiter
 }
 
+// Validate reports settings that can never work, without reaching the store.
+// Its errors do not repeat the settings' values.
+func (cfg FairUseConfig) Validate() error {
+	if !cfg.Enabled {
+		return nil
+	}
+	leaseTTL, fenceMargin := cfg.LeaseTTL, cfg.FenceMargin
+	if leaseTTL == 0 {
+		leaseTTL = DefaultFairUseLeaseTTL
+	}
+	if fenceMargin == 0 {
+		fenceMargin = DefaultFairUseFenceMargin
+	}
+	switch {
+	case cfg.Store != "" && cfg.Store != "memory" && cfg.Store != "redis":
+		return errors.New("fair-use store must be memory or redis")
+	case cfg.Store == "redis" && cfg.RedisURL == "":
+		return errors.New("redis fair-use store requires a URL")
+	case cfg.Store == "redis" && cfg.WindowDays > int(maxFairUseOutboxRetention/(24*time.Hour)):
+		return errors.New("redis fair-use window exceeds durable outbox retention limit")
+	case fenceMargin < 0:
+		return errors.New("fair-use fence margin must not be negative")
+	case fairUseOutageBudget(leaseTTL, fenceMargin) <= 0:
+		return fmt.Errorf("fair-use lease TTL must exceed the fence margin plus two %s heartbeats", fairUseHeartbeat)
+	}
+	return nil
+}
+
 func newFairUseLimiterContext(ctx context.Context, cfg FairUseConfig, logger *slog.Logger) (*fairUseLimiter, error) {
 	if !cfg.Enabled {
 		return nil, nil
 	}
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
 	if cfg.WindowDays <= 0 {
 		cfg.WindowDays = 30
-	}
-	if cfg.Store == "redis" && cfg.WindowDays > int(maxFairUseOutboxRetention/(24*time.Hour)) {
-		return nil, errors.New("redis fair-use window exceeds durable outbox retention limit")
 	}
 	if cfg.ThrottledMaxConns <= 0 {
 		cfg.ThrottledMaxConns = 4
@@ -152,12 +180,6 @@ func newFairUseLimiterContext(ctx context.Context, cfg FairUseConfig, logger *sl
 	}
 	if cfg.FenceMargin == 0 {
 		cfg.FenceMargin = DefaultFairUseFenceMargin
-	}
-	if cfg.FenceMargin < 0 {
-		return nil, errors.New("fair-use fence margin must not be negative")
-	}
-	if fairUseOutageBudget(cfg.LeaseTTL, cfg.FenceMargin) <= 0 {
-		return nil, fmt.Errorf("fair-use lease TTL %s must exceed fence margin %s plus two %s heartbeats", cfg.LeaseTTL, cfg.FenceMargin, fairUseHeartbeat)
 	}
 	if logger == nil {
 		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -209,9 +231,6 @@ func newFairUseLimiterContext(ctx context.Context, cfg FairUseConfig, logger *sl
 			return nil, fmt.Errorf("replay fair-use outbox: %w", err)
 		}
 		limiter.startReplayer()
-	} else if cfg.Store != "" && cfg.Store != "memory" {
-		cancel()
-		return nil, fmt.Errorf("unknown fair-use store %q", cfg.Store)
 	}
 	return limiter, nil
 }

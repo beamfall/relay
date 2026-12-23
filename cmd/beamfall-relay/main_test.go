@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -71,5 +72,17 @@ func TestCommandsExplainWrongUse(t *testing.T) {
 		if err := newSession("").run(context.Background(), test.args); err == nil || !strings.Contains(err.Error(), test.want) {
 			t.Errorf("%v: error = %v, want %q", test.args, err, test.want)
 		}
+	}
+}
+
+func TestSetupChecksTheFirstHomesNameBeforeInstalling(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "relay")
+	err := newSession("").run(context.Background(), []string{"setup", "--layout", "compose", "--dir", dir, "--address", "relay.example.com",
+		"--image", "ghcr.io/beamfall/relay@sha256:" + strings.Repeat("a", 64), "--server", "not a name"})
+	if err == nil || !strings.Contains(err.Error(), "--server") {
+		t.Fatalf("error = %v", err)
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("setup left files behind: %v", err)
 	}
 }

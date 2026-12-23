@@ -29,6 +29,7 @@ func TestSetupToVisitor(t *testing.T) {
 		Root:        t.TempDir(),
 		Chown:       func(string, int, int) error { return nil },
 		ServiceUser: func() (int, int, error) { return os.Getuid(), os.Getgid(), nil },
+		Lookup:      func(context.Context, string) []string { return nil },
 		Now:         time.Now,
 	}
 	program := filepath.Join(host.Root, "/usr/local/bin/relayd")

@@ -105,11 +105,21 @@ func Setup(host Host, options Options) (*Installation, error) {
 	if options.Layout == LayoutSystemd && !options.NoStart {
 		for _, args := range [][]string{{"daemon-reload"}, {"enable", "--now", serviceUnit}} {
 			if err := host.Systemctl(args...); err != nil {
-				return inst, fmt.Errorf("the relay is installed but did not start: %w; `journalctl --namespace beamfall-relayd` shows why", err)
+				return inst, notStarted(err)
 			}
+		}
+		// systemd reports success as soon as the process exists, before relayd
+		// has opened its ports.
+		if err := host.Healthy(); err != nil {
+			return inst, notStarted(err)
 		}
 	}
 	return inst, nil
+}
+
+func notStarted(err error) error {
+	return fmt.Errorf("the relay is installed, but relayd is not running: %w\n"+
+		"See why with `journalctl --namespace beamfall-relayd`, fix it, then run `systemctl restart %s`. Do not run setup again", err, serviceUnit)
 }
 
 func (i *Installation) systemdFiles() []newFile {
@@ -125,18 +135,27 @@ func (i *Installation) refuseExisting() error {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	var existing []string
 	if len(entries) != 0 {
-		return fmt.Errorf("%s is not empty, and setup never replaces an installation; move it away first, or use add-server to add a home to it", i.dir)
-	}
-	if i.state.Layout != LayoutSystemd {
-		return nil
-	}
-	for _, file := range i.systemdFiles() {
-		if _, err := os.Lstat(file.path); !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("%s already exists, and setup never replaces an installation; move it away first", file.path)
+		existing = append(existing, i.dir)
+		if i.state.Layout == LayoutCompose {
+			// The path may be a container's name for the operator's directory.
+			existing[0] = "the installation directory"
 		}
 	}
-	return nil
+	if i.state.Layout == LayoutSystemd {
+		for _, file := range i.systemdFiles() {
+			if _, err := os.Lstat(file.path); !errors.Is(err, os.ErrNotExist) {
+				existing = append(existing, file.path)
+			}
+		}
+	}
+	if len(existing) == 0 {
+		return nil
+	}
+	return fmt.Errorf("setup never replaces an installation, and it found files in the way:\n  %s\n"+
+		"To add a home to the existing relay, use add-server. To start over, for example after an interrupted setup, move these away first",
+		strings.Join(existing, "\n  "))
 }
 
 func (i *Installation) initialFiles(options Options) ([]newFile, error) {
@@ -171,10 +190,15 @@ func (i *Installation) initialFiles(options Options) ([]newFile, error) {
 		{path: i.relayPath("carrier.key"), contents: carrier.key, mode: 0o600, uid: uid, gid: gid},
 		{path: i.relayPath("carrier.crt"), contents: carrier.certificate, mode: 0o644, uid: uid, gid: gid},
 		{path: i.relayPath("servers.json"), contents: noServers, mode: 0o600, uid: uid, gid: gid},
-		{path: i.relayPath("relayd.env"), contents: environment(publicPort, carrierPort), mode: environmentMode},
+		{path: i.relayPath("relayd.env"), contents: environment(options.Layout, publicPort, carrierPort), mode: environmentMode},
 	}
 	if options.Layout == LayoutCompose {
+		adminToken, err := servers.NewSecret()
+		if err != nil {
+			return nil, err
+		}
 		return append(files,
+			newFile{path: i.relayPath(adminTokenFile), contents: []byte(adminToken + "\n"), mode: 0o600, uid: uid, gid: gid},
 			newFile{path: filepath.Join(i.dir, "compose.yml"), contents: packaging.ComposeFile, mode: 0o644},
 			newFile{path: filepath.Join(i.dir, ".env"), contents: fmt.Appendf(nil,
 				"BEAMFALL_RELAY_IMAGE=%s\nRELAY_PUBLIC_PORT=%d\nRELAY_CARRIER_PORT=%d\n",
@@ -183,17 +207,24 @@ func (i *Installation) initialFiles(options Options) ([]newFile, error) {
 	return append(files, i.systemdFiles()...), nil
 }
 
-func environment(publicPort, carrierPort int) []byte {
+func environment(layout string, publicPort, carrierPort int) []byte {
+	admin := "RELAYD_ADMIN_ADDR=" + defaultAdminAddr
+	if layout == LayoutCompose {
+		admin = `# Only containers in this Compose project reach this port. The counters need the token.
+RELAYD_ADMIN_ADDR=` + composeAdminAddr + `
+RELAYD_ADMIN_ALLOW_PUBLIC=true
+RELAYD_ADMIN_METRICS_TOKEN_FILE=/etc/beamfall-relay/` + adminTokenFile
+	}
 	return fmt.Appendf(nil, `# Written by beamfall-relay setup. Restart relayd after changing it.
 # docs/operator-self-hosted-relay.md lists every setting.
 RELAYD_PUBLIC_ADDR=:%d
 RELAYD_CARRIER_ADDR=:%d
-RELAYD_ADMIN_ADDR=127.0.0.1:9080
+%s
 RELAYD_CARRIER_CERT=/etc/beamfall-relay/carrier.crt
 RELAYD_CARRIER_KEY=/etc/beamfall-relay/carrier.key
 RELAYD_SERVERS_FILE=/etc/beamfall-relay/servers.json
 RELAYD_HMAC_NONCE_STORE=/var/lib/beamfall-relay/hmac-nonces.json
-`, publicPort, carrierPort)
+`, publicPort, carrierPort, admin)
 }
 
 // create writes files that must not exist yet and undoes its work on failure.

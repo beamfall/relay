@@ -48,8 +48,6 @@ services:
     profiles:
       - admin
     entrypoint: ["/usr/local/bin/beamfall-relay"]
-    # Shares relayd's network so `check` can reach its loopback-only admin listener.
-    network_mode: "service:relayd"
     # Root inside the container only: it owns the CA key and hands files to relayd's uid.
     user: "0:0"
     read_only: true

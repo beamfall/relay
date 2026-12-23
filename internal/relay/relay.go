@@ -40,8 +40,8 @@ type quicListener interface {
 const (
 	acceptRetryInitialDelay = 5 * time.Millisecond
 	acceptRetryMaxDelay     = time.Second
-	// publicRejectLogSampleInterval bounds how often handlePublicConn logs a
-	// repeated "public rejected" Warn for the same reason, mirroring
+	// publicRejectLogSampleInterval bounds how often the relay logs a repeated
+	// "public rejected" or refused-carrier Warn for the same reason, mirroring
 	// FairUseConfig's default LogSampleInterval (fairuse.go) so a scan/flood
 	// hitting one rejection reason cannot spam the log at one line per
 	// connection.
@@ -250,6 +250,7 @@ type Server struct {
 	reachProbes            *reachProber // nil when DisableReachProbe is set
 	tracer                 trace.Tracer // metadata-only mint→relay span (ADR-0146 §7); no-op unless operator opts in
 	publicRejectLog        *publicRejectSampler
+	carrierRejectLog       *publicRejectSampler
 }
 
 // publicRejectSampler rate-limits repeated "public rejected" Warn logs per
@@ -415,6 +416,7 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 		yamuxStreamWindowBytes: cfg.YamuxStreamWindowBytes,
 		cacheCarrierEnabled:    cfg.CacheCarrierEnabled,
 		publicRejectLog:        newPublicRejectSampler(publicRejectLogSampleInterval, time.Now),
+		carrierRejectLog:       newPublicRejectSampler(publicRejectLogSampleInterval, time.Now),
 	}
 	if cfg.QUICAddr != "" {
 		quicTLSConfig := cfg.CarrierTLSConfig.Clone()
@@ -1091,7 +1093,7 @@ func (s *Server) handleQUICCarrierConn(ctx, pendingCtx context.Context, conn *qu
 	if err != nil {
 		s.metrics.handshakeFailures.Add(1)
 		s.handshakeThrottle.recordFailure(conn.RemoteAddr())
-		s.logHandshakeReadFailure("quic carrier handshake stream failed", conn.RemoteAddr(), err)
+		s.logCarrierReadFailure("quic carrier handshake stream failed", conn.RemoteAddr(), err)
 		return
 	}
 	// Bound the Hello/Ack frame exchange (both reads and writes): AcceptStream
@@ -1146,7 +1148,7 @@ func (s *Server) carrierHandshake(ctx context.Context, rw protocol.FrameReadWrit
 		setHandshakeOutcome(span, dialOutcomeError)
 		s.metrics.recordDial(dialOutcomeError)
 		s.metrics.handshakeFailures.Add(1)
-		s.logHandshakeReadFailure("carrier handshake failed", remote, err)
+		s.logCarrierReadFailure("carrier handshake failed", remote, err)
 		return VerifiedCarrier{}, false
 	}
 	if frame.Type != protocol.FrameHello || frame.Hello == nil || frame.Hello.Version != protocol.Version {
@@ -1221,9 +1223,12 @@ func (s *Server) carrierHandshake(ctx context.Context, rw protocol.FrameReadWrit
 		_ = protocol.WriteFrame(rw, protocol.Frame{Type: protocol.FrameError, Error: "unauthorized"})
 		code, reason := carrierAuthorizationFailureCode(err), carrierRefusalReason(err)
 		s.metrics.recordRefusal(reason)
-		if s.redactConnLogs {
+		switch {
+		case !s.carrierRejectLog.shouldLog(reason):
+			// The refusals counter still counts it.
+		case s.redactConnLogs:
 			s.logger.Warn("carrier unauthorized", "code", code, "reason", reason)
-		} else {
+		default:
 			s.logger.Warn("carrier unauthorized", "remote", remote, "code", code, "reason", reason)
 		}
 		return VerifiedCarrier{}, false
@@ -1246,30 +1251,43 @@ func (s *Server) carrierHandshake(ctx context.Context, rw protocol.FrameReadWrit
 	return verified, true
 }
 
-// A transport error can contain the peer's endpoint or text supplied by the
-// peer. Log only a bounded category, even in metadata mode.
-func (s *Server) logHandshakeReadFailure(message string, remote net.Addr, err error) {
-	code := "read_error"
-	switch {
-	case errors.Is(err, context.Canceled):
-		code = "context_canceled"
-	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, os.ErrDeadlineExceeded):
-		code = "deadline_exceeded"
-	case errors.Is(err, protocol.ErrFrameTooLarge):
-		code = "frame_too_large"
-	case errors.Is(err, sni.ErrTooLarge), errors.Is(err, sni.ErrTooManyRecords):
-		code = "client_hello_over_limit"
-	case errors.Is(err, sni.ErrNoSNI):
-		code = "sni_missing"
-	case errors.Is(err, sni.ErrNotTLS), errors.Is(err, sni.ErrUnsupportedTLS), errors.Is(err, sni.ErrShortHello):
-		code = "malformed_client_hello"
-	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
-		code = "incomplete_frame"
+// logCarrierReadFailure logs one failure of each kind per sample interval, so an
+// internet-wide scan of the carrier port cannot flood the log.
+func (s *Server) logCarrierReadFailure(message string, remote net.Addr, err error) {
+	if s.carrierRejectLog.shouldLog(message + " " + handshakeFailureCode(err)) {
+		s.logHandshakeReadFailure(message, remote, err)
 	}
+}
+
+func (s *Server) logHandshakeReadFailure(message string, remote net.Addr, err error) {
+	code := handshakeFailureCode(err)
 	if s.redactConnLogs {
 		s.logger.Warn(message, "code", code)
 	} else {
 		s.logger.Warn(message, "remote", remote, "code", code)
+	}
+}
+
+// A transport error can contain the peer's endpoint or text supplied by the
+// peer. Log only a bounded category, even in metadata mode.
+func handshakeFailureCode(err error) string {
+	switch {
+	case errors.Is(err, context.Canceled):
+		return "context_canceled"
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, os.ErrDeadlineExceeded):
+		return "deadline_exceeded"
+	case errors.Is(err, protocol.ErrFrameTooLarge):
+		return "frame_too_large"
+	case errors.Is(err, sni.ErrTooLarge), errors.Is(err, sni.ErrTooManyRecords):
+		return "client_hello_over_limit"
+	case errors.Is(err, sni.ErrNoSNI):
+		return "sni_missing"
+	case errors.Is(err, sni.ErrNotTLS), errors.Is(err, sni.ErrUnsupportedTLS), errors.Is(err, sni.ErrShortHello):
+		return "malformed_client_hello"
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		return "incomplete_frame"
+	default:
+		return "read_error"
 	}
 }
 

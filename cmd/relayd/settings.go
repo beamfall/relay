@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net"
 	"os"
 	"strings"
 	"time"
@@ -37,6 +38,37 @@ func (p startupProblems) err() error {
 		return nil
 	}
 	return fmt.Errorf("relayd cannot start; fix these settings:\n  - %s", strings.Join(p, "\n  - "))
+}
+
+// checkListeners finds addresses relayd cannot listen on and an exposed admin
+// listener that relay.Start would refuse.
+func checkListeners(p *startupProblems, public, carrier, quic, admin string, adminAllowPublic, adminToken bool) {
+	for _, listener := range []struct{ env, address string }{
+		{"RELAYD_PUBLIC_ADDR", public}, {"RELAYD_CARRIER_ADDR", carrier}, {"RELAYD_QUIC_ADDR", quic}, {"RELAYD_ADMIN_ADDR", admin},
+	} {
+		if listener.address == "" || (listener.env == "RELAYD_QUIC_ADDR" && listener.address == carrier) {
+			continue
+		}
+		_, port, err := net.SplitHostPort(listener.address)
+		if err == nil {
+			_, err = net.LookupPort("tcp", port)
+		}
+		if err != nil {
+			p.addEnv(listener.env, "must be an address such as :9443 or 127.0.0.1:9443")
+			if listener.env == "RELAYD_ADMIN_ADDR" {
+				return
+			}
+		}
+	}
+	if admin == "" || config.AdminAddrIsLoopback(admin) {
+		return
+	}
+	if _, err := config.AdminExposureCheck(admin, adminAllowPublic); err != nil {
+		p.addEnv("RELAYD_ADMIN_ADDR", "is not a loopback or private address, which needs --admin-allow-public")
+	}
+	if !adminToken {
+		p.addEnv("RELAYD_ADMIN_ADDR", "is not a loopback address, which needs --admin-metrics-token-file")
+	}
 }
 
 // fromEnv parses an environment default, recording a value that does not parse.
