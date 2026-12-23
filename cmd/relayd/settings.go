@@ -108,22 +108,28 @@ func loadCarrierCertificate(p *startupProblems, certFile, keyFile string, logger
 type credentialSettings struct {
 	tokenMode, devMode string
 	token, tokenFile   string
+	hostedPubkeysFile  string
 	hostnames          []string
 	serversFile        string
 	nonceStorePath     string
 	nonceStoreCapacity int
+	logger             *slog.Logger
 }
 
 type credentials struct {
-	verifier relay.TokenVerifier
-	servers  *serversFile // nil with a shared token
+	verifier       relay.TokenVerifier
+	servers        *serversFile           // nil unless --servers-file is used
+	hostedReloader *hostedPubkeysReloader // nil unless --token-mode hosted
 }
 
-// loadCredentials builds the carrier verifier from a servers file or from the
-// shared token, recording every problem it finds.
+// loadCredentials builds the carrier verifier from hosted pubkeys, a servers
+// file, or from the shared token, recording every problem it finds.
 func loadCredentials(p *startupProblems, s credentialSettings) credentials {
 	if err := validateTokenMode(s.tokenMode, s.devMode); err != nil {
 		p.addEnv("RELAYD_TOKEN_MODE", err.Error())
+	}
+	if s.tokenMode == tokenModeHosted {
+		return loadHostedCredentials(p, s)
 	}
 	if s.serversFile != "" {
 		return loadServersCredentials(p, s)
@@ -175,6 +181,30 @@ func loadServersCredentials(p *startupProblems, s credentialSettings) credential
 		return credentials{}
 	}
 	return credentials{verifier: verifier, servers: &serversFile{path: s.serversFile, applied: raw, verifier: verifier}}
+}
+
+func loadHostedCredentials(p *startupProblems, s credentialSettings) credentials {
+	if s.serversFile != "" || s.token != "" || s.tokenFile != "" || len(s.hostnames) > 0 {
+		p.addEnv("RELAYD_TOKEN_MODE", "hosted mode cannot be combined with --servers-file, a shared token, or --hostnames")
+	}
+	store, err := relay.NewFileHMACNonceStoreWithCapacity(s.nonceStorePath, s.nonceStoreCapacity)
+	if err != nil {
+		p.addEnv("RELAYD_HMAC_NONCE_STORE", err.Error())
+		return credentials{}
+	}
+	hv := &relay.HostedTokenVerifier{
+		Issuer:     hostedIssuer,
+		Audience:   hostedAudience,
+		Purpose:    hostedPurpose,
+		NonceStore: store,
+		Logger:     s.logger,
+	}
+	reloader, err := newHostedPubkeysReloader(s.hostedPubkeysFile, hv, s.logger)
+	if err != nil {
+		p.addEnv("RELAYD_HOSTED_PUBKEYS_FILE", err.Error())
+		return credentials{}
+	}
+	return credentials{verifier: hv, hostedReloader: reloader}
 }
 
 func readServers(path string) ([]byte, servers.List, error) {

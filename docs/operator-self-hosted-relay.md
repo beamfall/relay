@@ -29,7 +29,9 @@ missing row as a doc bug, not a flag to skip.
 | `--carrier-cert` | `RELAYD_CARRIER_CERT` | *(empty; required)* | carrier TLS certificate file |
 | `--carrier-key` | `RELAYD_CARRIER_KEY` | *(empty; required)* | carrier TLS key file |
 | `--token-file` | `RELAYD_TOKEN_FILE` (value form: `RELAYD_TOKEN`) | *(empty)* | carrier token/secret file for self-hosted/test deployments (see `--token-mode`) |
-| `--token-mode` | `RELAYD_TOKEN_MODE` | `hmac` | `hmac` (production default) or `static` (insecure, dev-only, requires `BEAMFALL_RELAY_DEV=1`) |
+| `--token-mode` | `RELAYD_TOKEN_MODE` | `hmac` | `hmac` (production default), `hosted` (Ed25519 tokens from `beamfall-cloud`; requires `--hosted-pubkeys-file`), or `static` (insecure, dev-only, requires `BEAMFALL_RELAY_DEV=1`) |
+| `--hosted-pubkeys-file` | `RELAYD_HOSTED_PUBKEYS_FILE` | *(empty)* | hosted mode only: JSON map of `key_id` to base64 Ed25519 public key (reloaded on `SIGHUP` and 1m mtime poll) |
+| `--disable-reach-probe` | `RELAYD_DISABLE_REACH_PROBE` | `false` | disable the `SurfaceReachProbe` dial-back capability |
 | `--hmac-nonce-store` | `RELAYD_HMAC_NONCE_STORE` | `/var/lib/beamfall-relay/hmac-nonces.json` | hmac mode only: persistent replay-state file |
 | `--hmac-nonce-store-capacity` | `RELAYD_HMAC_NONCE_STORE_CAPACITY` | `259200` | hmac mode only: live replay nonces held before new carrier dials are refused (fail closed); accepted range `1`–`1000000`; see "Replay Nonce Store Sizing" |
 | `--servers-file` | `RELAYD_SERVERS_FILE` | *(empty)* | JSON file listing each home server's hostname with its own secret, mode `0600`, as written by `beamfall-relay add-server`. Changes apply within seconds, without a restart. Replaces `--token-file` and `--hostnames` and cannot be combined with them; see "One Secret per Home" |
@@ -76,6 +78,7 @@ above, started as `relayd cache-serve`.
 | `--cache-cert` | `RELAYD_CACHE_CERT` | *(empty; required)* | cache HTTPS certificate file |
 | `--cache-key` | `RELAYD_CACHE_KEY` | *(empty; required)* | cache HTTPS key file |
 | `--cache-token-key-file` | `RELAYD_CACHE_TOKEN_KEY_FILE` (value form: `RELAYD_CACHE_TOKEN_KEY`) | *(empty; required)* | CacheAccessToken HMAC verification key file |
+| `--cache-store-key-file` | `RELAYD_CACHE_STORE_KEY_FILE` (value form: `RELAYD_CACHE_STORE_KEY`) | *(empty; required)* | cache store metadata signing key file |
 | `--cache-store-dir` | `RELAYD_CACHE_STORE_DIR` | `/var/lib/beamfall-relay/cache` | cache segment store directory |
 | `--cache-tenant-cap-bytes` | `RELAYD_CACHE_TENANT_CAP_BYTES` | `0` (min of 25 GiB or 10% free disk) | per-tenant cache hard cap in bytes |
 | `--cache-max-conns` | `RELAYD_CACHE_MAX_CONNS` | `1024` | max concurrent HTTPS connections on the cache-serve listener; `0` uses the default |

@@ -234,8 +234,8 @@ func copyExactWithSHA256(dst io.Writer, src io.Reader, size int64) (string, erro
 	return hex.EncodeToString(hasher.Sum(nil)), nil
 }
 
-func spoolPushBody(size int64, body io.Reader) (*os.File, string, error) {
-	file, err := os.CreateTemp("", "beamfall-cache-stage-*")
+func spoolPushBody(root string, size int64, body io.Reader) (*os.File, string, error) {
+	file, err := os.CreateTemp(root, ".beamfall-cache-stage-*")
 	if err != nil {
 		return nil, "", fmt.Errorf("create cache spool file: %w", err)
 	}

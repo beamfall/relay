@@ -65,6 +65,7 @@ func main() {
 	expiredSessionDrainDefault := fromEnv(&problems, "RELAYD_EXPIRED_SESSION_DRAIN", config.DurationEnvOrDefault, 30*time.Second)
 	supersededStreamMaxAgeDefault := fromEnv(&problems, "RELAYD_SUPERSEDED_STREAM_MAX_AGE", config.DurationEnvOrDefault, 4*time.Hour)
 	yamuxStreamWindowBytesDefault := fromEnv(&problems, "RELAYD_YAMUX_STREAM_WINDOW_BYTES", config.IntEnvOrDefault, 0)
+	disableReachProbeDefault := fromEnv(&problems, "RELAYD_DISABLE_REACH_PROBE", config.BoolEnvOrDefault, false)
 
 	var (
 		publicAddr               = flag.String("public-addr", config.EnvOrDefault(os.Getenv("RELAYD_PUBLIC_ADDR"), ":8443"), "public TLS passthrough listener address")
@@ -76,8 +77,10 @@ func main() {
 		certFile                 = flag.String("carrier-cert", os.Getenv("RELAYD_CARRIER_CERT"), "carrier TLS certificate file")
 		keyFile                  = flag.String("carrier-key", os.Getenv("RELAYD_CARRIER_KEY"), "carrier TLS key file")
 		tokenFile                = flag.String("token-file", os.Getenv("RELAYD_TOKEN_FILE"), "carrier token/secret file for self-hosted/test deployments (see --token-mode)")
-		tokenMode                = flag.String("token-mode", config.EnvOrDefault(os.Getenv("RELAYD_TOKEN_MODE"), defaultTokenMode), "carrier token verification mode: 'hmac' (production default; the token file/env value is a shared SECRET and carriers present expiring, replay-resistant v2 tunnel tokens) or 'static' (insecure development only; requires BEAMFALL_RELAY_DEV=1)")
-		hmacNonceStorePath       = flag.String("hmac-nonce-store", config.EnvOrDefault(os.Getenv("RELAYD_HMAC_NONCE_STORE"), defaultHMACNonceStorePath), "hmac token mode only: persistent replay-state file. All relay instances must use the same path on storage with POSIX lock/atomic-rename semantics; startup fails closed if it cannot be initialized")
+		tokenMode                = flag.String("token-mode", config.EnvOrDefault(os.Getenv("RELAYD_TOKEN_MODE"), defaultTokenMode), "carrier token verification mode: 'hmac' (production default; the token file/env value is a shared SECRET and carriers present expiring, replay-resistant v2 tunnel tokens), 'hosted' (Ed25519 tokens minted by beamfall-cloud; requires --hosted-pubkeys-file), or 'static' (insecure development only; requires BEAMFALL_RELAY_DEV=1)")
+		hostedPubkeysFile        = flag.String("hosted-pubkeys-file", os.Getenv("RELAYD_HOSTED_PUBKEYS_FILE"), "hosted token mode only: JSON map of key_id to base64 Ed25519 public key (reloaded on SIGHUP and mtime poll)")
+		hmacNonceStorePath       = flag.String("hmac-nonce-store", config.EnvOrDefault(os.Getenv("RELAYD_HMAC_NONCE_STORE"), defaultHMACNonceStorePath), "hmac/hosted token mode: persistent replay-state file. All relay instances must use the same path on storage with POSIX lock/atomic-rename semantics; startup fails closed if it cannot be initialized")
+		disableReachProbe        = flag.Bool("disable-reach-probe", disableReachProbeDefault, "disable the SurfaceReachProbe dial-back capability")
 		hostnames                = flag.String("hostnames", os.Getenv("RELAYD_HOSTNAMES"), "comma-separated hostnames this relay accepts with the shared token; use --servers-file instead when homes should not be able to act for each other")
 		serversFile              = flag.String("servers-file", os.Getenv("RELAYD_SERVERS_FILE"), "file listing each home server's hostname with its own secret, as written by beamfall-relay add-server; changes apply without a restart. Replaces the shared token and --hostnames")
 		maxPublicConns           = flag.Int("max-public-conns", maxPublicConnsDefault, "max concurrently-handled public connections; over the cap accepts are closed; 0 uses the default")
@@ -127,10 +130,12 @@ func main() {
 		devMode:            os.Getenv(config.DevModeEnv),
 		token:              os.Getenv("RELAYD_TOKEN"),
 		tokenFile:          *tokenFile,
+		hostedPubkeysFile:  *hostedPubkeysFile,
 		hostnames:          config.SplitCSV(*hostnames),
 		serversFile:        *serversFile,
 		nonceStorePath:     *hmacNonceStorePath,
 		nonceStoreCapacity: *hmacNonceStoreCapacity,
+		logger:             logger,
 	})
 	checkListeners(&problems, *publicAddr, *carrierAddr, resolveQUICAddr(*quicAddr, *carrierAddr), *adminAddr,
 		*adminAllowPublic, len(adminMetricsToken) != 0 || *adminMetricsTokenFile != "")
@@ -157,6 +162,12 @@ func main() {
 		signal.Notify(serversSignals, syscall.SIGHUP)
 		defer signal.Stop(serversSignals)
 		go credentials.servers.watch(ctx, serversPollInterval, serversSignals, logger)
+	}
+	if credentials.hostedReloader != nil {
+		hostedSignals := make(chan os.Signal, 1)
+		signal.Notify(hostedSignals, syscall.SIGHUP)
+		defer signal.Stop(hostedSignals)
+		go credentials.hostedReloader.Watch(ctx, time.Minute, hostedSignals)
 	}
 	server, err := relay.Start(ctx, buildRelayConfig(relaydFlags{
 		publicAddr:               *publicAddr,
@@ -196,6 +207,7 @@ func main() {
 		yamuxStreamWindowBytes:   *yamuxStreamWindowBytes,
 		clientWriteStallTimeout:  *clientWriteStallTimeout,
 		streamMemoryBudgetBytes:  *streamMemoryBudgetBytes,
+		disableReachProbe:        *disableReachProbe,
 		logger:                   logger,
 	}))
 	if err != nil {
@@ -256,6 +268,7 @@ func runCacheServe(args []string) {
 	certFile := fs.String("cache-cert", os.Getenv("RELAYD_CACHE_CERT"), "cache HTTPS certificate file")
 	keyFile := fs.String("cache-key", os.Getenv("RELAYD_CACHE_KEY"), "cache HTTPS key file")
 	tokenKeyFile := fs.String("cache-token-key-file", os.Getenv("RELAYD_CACHE_TOKEN_KEY_FILE"), "CacheAccessToken HMAC verification key file")
+	storeKeyFile := fs.String("cache-store-key-file", os.Getenv("RELAYD_CACHE_STORE_KEY_FILE"), "cache store metadata signing key file")
 	storeDir := fs.String("cache-store-dir", config.EnvOrDefault(os.Getenv("RELAYD_CACHE_STORE_DIR"), "/var/lib/beamfall-relay/cache"), "cache segment store directory")
 	tenantCapBytes := fs.Int64("cache-tenant-cap-bytes", tenantCapDefault, "per-tenant cache hard cap in bytes; 0 = min(25 GiB, 10% free disk)")
 	maxConns := fs.Int("cache-max-conns", maxConnsDefault, "max concurrent HTTPS connections on the cache-serve listener; 0 uses the default")
@@ -266,28 +279,36 @@ func runCacheServe(args []string) {
 	if err != nil {
 		log.Fatalf("load cache token key: %v", err)
 	}
+	storeKey, err := config.SecretFromEnvOrFile(os.Getenv("RELAYD_CACHE_STORE_KEY"), *storeKeyFile)
+	if err != nil {
+		log.Fatalf("load cache store key: %v", err)
+	}
 	adminMetricsToken, err := config.OptionalSecretFromEnvOrFile(os.Getenv("RELAYD_CACHE_ADMIN_METRICS_TOKEN"), *adminMetricsTokenFile)
 	if err != nil {
 		log.Fatalf("load cache admin metrics token: %v", err)
 	}
-	cert, err := tls.LoadX509KeyPair(*certFile, *keyFile)
+	certReloader, err := config.NewCertificateReloader(*certFile, *keyFile, slog.Default())
 	if err != nil {
 		log.Fatalf("load cache TLS certificate: %v", err)
 	}
-	store, err := cache.NewStore(*storeDir, tokenKey, *tenantCapBytes)
+	store, err := cache.NewStore(*storeDir, storeKey, *tenantCapBytes)
 	if err != nil {
 		log.Fatalf("open cache store: %v", err)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	reloadSignals := make(chan os.Signal, 1)
+	signal.Notify(reloadSignals, syscall.SIGHUP)
+	defer signal.Stop(reloadSignals)
+	go certReloader.Watch(ctx, time.Minute, reloadSignals)
 	server, err := cache.Start(ctx, cache.Config{
 		Addr:              *addr,
 		AdminAddr:         *adminAddr,
 		AdminAllowPublic:  *adminAllowPublic,
 		AdminMetricsToken: string(adminMetricsToken),
 		TLSConfig: &tls.Config{
-			Certificates: []tls.Certificate{cert},
-			MinVersion:   tls.VersionTLS13,
+			GetCertificate: certReloader.GetCertificate,
+			MinVersion:     tls.VersionTLS13,
 		},
 		TokenVerifier: cache.HMACTokenVerifier{Key: tokenKey},
 		Store:         store,
@@ -500,6 +521,7 @@ type relaydFlags struct {
 	yamuxStreamWindowBytes   int
 	clientWriteStallTimeout  time.Duration
 	streamMemoryBudgetBytes  int64
+	disableReachProbe        bool
 	fairUseEnabled           bool
 	fairUseWindowDays        int
 	fairUseSoftLimitBytes    int64
@@ -521,17 +543,18 @@ type relaydFlags struct {
 const (
 	tokenModeStatic           = "static"
 	tokenModeHMAC             = "hmac"
+	tokenModeHosted           = "hosted"
 	defaultTokenMode          = tokenModeHMAC
 	defaultHMACNonceStorePath = "/var/lib/beamfall-relay/hmac-nonces.json"
 	defaultFairUseOutboxPath  = "/var/lib/beamfall-relay/fairuse-outbox.json"
 )
 
 func validateTokenMode(mode, devMode string) error {
-	if mode == tokenModeHMAC {
+	if mode == tokenModeHMAC || mode == tokenModeHosted {
 		return nil
 	}
 	if mode != tokenModeStatic {
-		return fmt.Errorf("unknown --token-mode %q (want %q or %q)", mode, tokenModeStatic, tokenModeHMAC)
+		return fmt.Errorf("unknown --token-mode %q (want %q, %q, or %q)", mode, tokenModeStatic, tokenModeHMAC, tokenModeHosted)
 	}
 	if devMode != "1" {
 		return fmt.Errorf("--token-mode %q is insecure-development-only and is refused in production because static bearer tokens never expire and are replayable if captured: set %s=1 to enable it", tokenModeStatic, config.DevModeEnv)
@@ -614,6 +637,7 @@ func buildRelayConfig(f relaydFlags) relay.Config {
 		YamuxStreamWindowBytes:          f.yamuxStreamWindowBytes,
 		ClientWriteStallTimeout:         f.clientWriteStallTimeout,
 		StreamMemoryBudgetBytes:         f.streamMemoryBudgetBytes,
+		DisableReachProbe:               f.disableReachProbe,
 		FairUse: relay.FairUseConfig{
 			Enabled:           f.fairUseEnabled,
 			WindowDays:        f.fairUseWindowDays,

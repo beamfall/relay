@@ -230,15 +230,40 @@ func validHMACNonce(nonce string) bool {
 	if len(nonce) != hex.EncodedLen(hmacNonceBytes) {
 		return false
 	}
-	var decoded [hmacNonceBytes]byte
-	_, err := hex.Decode(decoded[:], []byte(nonce))
-	return err == nil
+	for i := 0; i < len(nonce); i++ {
+		c := nonce[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func isCanonicalDecimal(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	if len(s) > 1 && s[0] == '0' {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func parseV2Times(issuedStr, expiresStr string) (issuedAt, expiresAt time.Time, err error) {
+	if !isCanonicalDecimal(issuedStr) {
+		return time.Time{}, time.Time{}, fmt.Errorf("%w: bad issued-at", ErrUnauthorized)
+	}
 	issuedUnix, errIssued := strconv.ParseInt(issuedStr, 10, 64)
 	if errIssued != nil {
 		return time.Time{}, time.Time{}, refuse(refusalMalformed, "bad issued-at")
+	}
+	if !isCanonicalDecimal(expiresStr) {
+		return time.Time{}, time.Time{}, fmt.Errorf("%w: bad expires-at", ErrUnauthorized)
 	}
 	expiresUnix, errExpires := strconv.ParseInt(expiresStr, 10, 64)
 	if errExpires != nil {

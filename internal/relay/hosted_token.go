@@ -87,6 +87,7 @@ type HostedTokenVerifier struct {
 	Logger *slog.Logger
 
 	mu       sync.Mutex
+	keysMu   sync.RWMutex
 	nonces   map[string]time.Time
 	expiries nonceExpiryHeap // min-heap of nonces keyed by expiry, for O(log n) eviction
 }
@@ -107,11 +108,34 @@ func (v *HostedTokenVerifier) Validate() error {
 	// Reject non-empty malformed keys at config validation time; nil/empty
 	// placeholders are tolerated here for claim-only unit tests and filtered
 	// out in verify() before delegating to ed25519.Verify.
+	v.keysMu.RLock()
 	for kid, pub := range v.PublicKeys {
 		if len(pub) > 0 && len(pub) != ed25519.PublicKeySize {
+			v.keysMu.RUnlock()
 			return fmt.Errorf("hosted token verifier public key %q has invalid length %d (want %d)", kid, len(pub), ed25519.PublicKeySize)
 		}
 	}
+	v.keysMu.RUnlock()
+	return nil
+}
+
+// SetPublicKeys atomically replaces the verifier's active Ed25519 keyset.
+func (v *HostedTokenVerifier) SetPublicKeys(keys map[string]ed25519.PublicKey) error {
+	if len(keys) == 0 {
+		return errors.New("hosted token verifier public keys must not be empty")
+	}
+	next := make(map[string]ed25519.PublicKey, len(keys))
+	for kid, pub := range keys {
+		if len(pub) != ed25519.PublicKeySize {
+			return fmt.Errorf("hosted token verifier public key %q has invalid length %d (want %d)", kid, len(pub), ed25519.PublicKeySize)
+		}
+		cp := make(ed25519.PublicKey, ed25519.PublicKeySize)
+		copy(cp, pub)
+		next[kid] = cp
+	}
+	v.keysMu.Lock()
+	v.PublicKeys = next
+	v.keysMu.Unlock()
 	return nil
 }
 
@@ -151,6 +175,7 @@ func (v *HostedTokenVerifier) verify(raw []byte) (hostedRelayClaims, error) {
 	// Fast path (zero-alloc) when every configured key is valid; otherwise
 	// filter to valid 32-byte keys so one bad entry cannot panic or break
 	// valid rotation siblings.
+	v.keysMu.RLock()
 	pubKeys := v.PublicKeys
 	allValid := true
 	for _, pub := range pubKeys {
@@ -167,7 +192,11 @@ func (v *HostedTokenVerifier) verify(raw []byte) (hostedRelayClaims, error) {
 			}
 		}
 		pubKeys = filtered
+	} else {
+		// Copy reference map under lock or clone only when needed; relaytoken.Verify
+		// only reads the map, and SetPublicKeys replaces v.PublicKeys with a new map.
 	}
+	v.keysMu.RUnlock()
 	// Structure, EdDSA signature, canonical-JSON re-encode, token type, and the
 	// header.KeyID == claims.KeyID integrity check are all owned by the
 	// single-owner relaytoken module (ORG-14). relaytoken.ErrUnauthorized is

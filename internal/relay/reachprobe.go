@@ -123,15 +123,48 @@ func reachProbeTarget(remote net.Addr, req *protocol.ReachProbe, allowPrivate bo
 	return netip.AddrPortFrom(want, req.Port), true
 }
 
-var reachProbeSharedPrefix = netip.MustParsePrefix("100.64.0.0/10")
+var reachProbeDeniedPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),       // RFC 1122 "this network"
+	netip.MustParsePrefix("10.0.0.0/8"),      // RFC 1918 private
+	netip.MustParsePrefix("100.64.0.0/10"),   // RFC 6598 CGNAT shared space
+	netip.MustParsePrefix("127.0.0.0/8"),     // RFC 1122 loopback
+	netip.MustParsePrefix("169.254.0.0/16"),  // RFC 3927 link-local
+	netip.MustParsePrefix("172.16.0.0/12"),   // RFC 1918 private
+	netip.MustParsePrefix("192.0.0.0/24"),    // RFC 6890 IETF protocol assignments
+	netip.MustParsePrefix("192.0.2.0/24"),    // RFC 5737 TEST-NET-1
+	netip.MustParsePrefix("192.88.99.0/24"),  // RFC 7526 6to4 relay anycast
+	netip.MustParsePrefix("192.168.0.0/16"),  // RFC 1918 private
+	netip.MustParsePrefix("198.18.0.0/15"),   // RFC 2544 benchmarking
+	netip.MustParsePrefix("198.51.100.0/24"), // RFC 5737 TEST-NET-2
+	netip.MustParsePrefix("203.0.113.0/24"),  // RFC 5737 TEST-NET-3
+	netip.MustParsePrefix("224.0.0.0/4"),     // RFC 5771 multicast
+	netip.MustParsePrefix("240.0.0.0/4"),     // RFC 1112 reserved / broadcast
+	netip.MustParsePrefix("::/128"),          // RFC 4291 unspecified
+	netip.MustParsePrefix("::1/128"),         // RFC 4291 loopback
+	netip.MustParsePrefix("::ffff:0:0/96"),   // RFC 4291 IPv4-mapped
+	netip.MustParsePrefix("64:ff9b::/96"),    // RFC 6052 NAT64 well-known
+	netip.MustParsePrefix("64:ff9b:1::/48"),  // RFC 8215 NAT64 local-use
+	netip.MustParsePrefix("100::/64"),        // RFC 6666 discard-only
+	netip.MustParsePrefix("2001::/32"),       // RFC 4380 Teredo
+	netip.MustParsePrefix("2001:2::/48"),     // RFC 5180 benchmarking
+	netip.MustParsePrefix("2001:db8::/32"),   // RFC 3849 documentation
+	netip.MustParsePrefix("fc00::/7"),        // RFC 4193 ULA
+	netip.MustParsePrefix("fe80::/10"),       // RFC 4291 link-local
+	netip.MustParsePrefix("ff00::/8"),        // RFC 4291 multicast
+}
 
 // publicReachTarget is false for any address that is not global unicast or
-// that is private or carrier-grade NAT shared space.
+// that falls in an IANA special-use / non-public prefix.
 func publicReachTarget(a netip.Addr) bool {
-	if !a.IsGlobalUnicast() || a.IsPrivate() {
+	if !a.IsGlobalUnicast() || a.IsPrivate() || a.IsLoopback() || a.IsLinkLocalUnicast() || a.IsLinkLocalMulticast() || a.IsMulticast() || a.IsUnspecified() {
 		return false
 	}
-	return !reachProbeSharedPrefix.Contains(a)
+	for _, p := range reachProbeDeniedPrefixes {
+		if p.Contains(a) {
+			return false
+		}
+	}
+	return true
 }
 
 func validReachNonce(nonce string) bool {

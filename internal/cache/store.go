@@ -420,7 +420,7 @@ func (s *Store) PutStream(segmentSetID, segment, contentType string, expiresAt t
 	}
 	// Spool network-backed streams before acquiring any store lock so a
 	// stalled upload cannot hold root LOCK_EX or block other tenants' reads.
-	spoolFile, blobSHA, err := spoolPushBody(size, body)
+	spoolFile, blobSHA, err := spoolPushBody(s.Root, size, body)
 	if err != nil {
 		return err
 	}

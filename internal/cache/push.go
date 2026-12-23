@@ -17,7 +17,12 @@ const (
 	// and pull so one oversized segment cannot buffer up to TenantCapBytes (25 GiB).
 	MaxSegmentBytes int64 = 64 * 1024 * 1024
 
-	rejectedPushDrainTimeout = 5 * time.Second
+	rejectedPushDrainTimeout  = 5 * time.Second
+	defaultCarrierMaxStreams  = 64
+	defaultFrameReadTimeout   = 5 * time.Second
+	defaultStreamIOTimeout    = 30 * time.Second
+	defaultMaxGovernorBuckets = 4096
+	defaultGovernorBucketTTL  = 10 * time.Minute
 )
 
 type PushRequest struct {
@@ -47,16 +52,19 @@ type PushGovernor struct {
 	burst int64
 	slots chan struct{}
 
-	mu      sync.Mutex
-	buckets map[string]*pushBucket
-	now     func() time.Time
-	sleep   func(context.Context, time.Duration) error
+	mu         sync.Mutex
+	buckets    map[string]*pushBucket
+	maxBuckets int
+	bucketTTL  time.Duration
+	now        func() time.Time
+	sleep      func(context.Context, time.Duration) error
 }
 
 type pushBucket struct {
 	mu     sync.Mutex
 	tokens float64
 	last   time.Time
+	seen   time.Time
 }
 
 func NewPushGovernor(rateBytesPerSecond, burstBytes int64, globalConcurrent int) *PushGovernor {
@@ -68,12 +76,14 @@ func NewPushGovernor(rateBytesPerSecond, burstBytes int64, globalConcurrent int)
 		slots = make(chan struct{}, globalConcurrent)
 	}
 	return &PushGovernor{
-		rate:    rateBytesPerSecond,
-		burst:   burstBytes,
-		slots:   slots,
-		buckets: make(map[string]*pushBucket),
-		now:     time.Now,
-		sleep:   sleepContext,
+		rate:       rateBytesPerSecond,
+		burst:      burstBytes,
+		slots:      slots,
+		buckets:    make(map[string]*pushBucket),
+		maxBuckets: defaultMaxGovernorBuckets,
+		bucketTTL:  defaultGovernorBucketTTL,
+		now:        time.Now,
+		sleep:      sleepContext,
 	}
 }
 
@@ -131,11 +141,40 @@ func (g *PushGovernor) release() {
 func (g *PushGovernor) bucket(tenant string) *pushBucket {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	b := g.buckets[tenant]
-	if b == nil {
-		b = &pushBucket{}
-		g.buckets[tenant] = b
+	now := g.now()
+	if b := g.buckets[tenant]; b != nil {
+		b.seen = now
+		return b
 	}
+	ttl := g.bucketTTL
+	if ttl <= 0 {
+		ttl = defaultGovernorBucketTTL
+	}
+	for k, existing := range g.buckets {
+		if now.Sub(existing.seen) > ttl {
+			delete(g.buckets, k)
+		}
+	}
+	maxB := g.maxBuckets
+	if maxB <= 0 {
+		maxB = defaultMaxGovernorBuckets
+	}
+	for len(g.buckets) >= maxB {
+		var oldestKey string
+		var oldestTime time.Time
+		for k, existing := range g.buckets {
+			if oldestKey == "" || existing.seen.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = existing.seen
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(g.buckets, oldestKey)
+	}
+	b := &pushBucket{seen: now}
+	g.buckets[tenant] = b
 	return b
 }
 
@@ -151,33 +190,69 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 }
 
 type CarrierHandler struct {
-	Store    *Store
-	Governor *PushGovernor
-	Pull     PullFetcher
+	Store            *Store
+	Governor         *PushGovernor
+	Pull             PullFetcher
+	MaxStreams       int
+	FrameReadTimeout time.Duration
+	StreamIOTimeout  time.Duration
+}
+
+func (h CarrierHandler) maxStreams() int {
+	if h.MaxStreams > 0 {
+		return h.MaxStreams
+	}
+	return defaultCarrierMaxStreams
+}
+
+func (h CarrierHandler) frameReadTimeout() time.Duration {
+	if h.FrameReadTimeout > 0 {
+		return h.FrameReadTimeout
+	}
+	return defaultFrameReadTimeout
+}
+
+func (h CarrierHandler) streamIOTimeout() time.Duration {
+	if h.StreamIOTimeout > 0 {
+		return h.StreamIOTimeout
+	}
+	return defaultStreamIOTimeout
 }
 
 func (h CarrierHandler) Serve(ctx context.Context, session protocol.Session) error {
 	if h.Store == nil && h.Pull == nil {
 		return errors.New("cache store is required")
 	}
+	sem := make(chan struct{}, h.maxStreams())
 	for {
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			return nil
+		}
 		conn, err := session.Accept()
 		if err != nil {
+			<-sem
 			if session.IsClosed() || ctx.Err() != nil {
 				return nil
 			}
 			return err
 		}
-		go h.handle(ctx, conn)
+		go func() {
+			defer func() { <-sem }()
+			h.handle(ctx, conn)
+		}()
 	}
 }
 
 func (h CarrierHandler) handle(ctx context.Context, conn net.Conn) {
 	defer conn.Close() //nolint:errcheck // stream cleanup.
+	_ = conn.SetReadDeadline(time.Now().Add(h.frameReadTimeout()))
 	frame, err := protocol.ReadFrame(conn)
 	if err != nil {
 		return
 	}
+	_ = conn.SetReadDeadline(time.Time{})
 	switch frame.Type {
 	case protocol.FrameCachePush:
 		h.handlePush(ctx, conn, frame.CachePush)
@@ -218,6 +293,9 @@ func (h CarrierHandler) handlePush(ctx context.Context, rw io.ReadWriter, push *
 		_ = writeCacheAck(rw, PushAck{Status: "rejected", Error: "rate_limited"})
 		return
 	}
+	if d, ok := rw.(interface{ SetDeadline(time.Time) error }); ok {
+		_ = d.SetDeadline(time.Now().Add(h.streamIOTimeout()))
+	}
 	err := h.Store.PutStream(
 		push.SegmentSetID, push.Segment, push.ContentType, push.ExpiresAt,
 		push.Bytes, io.LimitReader(rw, push.Bytes),
@@ -252,6 +330,9 @@ func (h CarrierHandler) handleInventory(rw io.Writer, req *protocol.CacheInvento
 }
 
 func (h CarrierHandler) handlePull(ctx context.Context, rw io.ReadWriter, req *protocol.CachePullRequest) {
+	if d, ok := rw.(interface{ SetDeadline(time.Time) error }); ok {
+		_ = d.SetDeadline(time.Now().Add(h.streamIOTimeout()))
+	}
 	if req == nil || h.Pull == nil {
 		_ = writeCachePullResponse(rw, protocol.CachePullResponse{Status: "rejected", Error: "pull_unavailable"})
 		return
@@ -380,7 +461,14 @@ func (c CarrierClient) Pull(ctx context.Context, req PullRequest) (Entry, bool, 
 	if resp.Bytes < 0 || resp.Bytes > MaxSegmentBytes {
 		return Entry{}, false, errors.New("invalid cache pull body")
 	}
+	deadline := time.Now().Add(defaultStreamIOTimeout)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+	_ = stream.SetReadDeadline(deadline)
+	stop := context.AfterFunc(ctx, func() { _ = stream.Close() })
 	body, err := io.ReadAll(io.LimitReader(stream, resp.Bytes))
+	stop()
 	if err != nil || int64(len(body)) != resp.Bytes {
 		return Entry{}, false, errors.New("invalid cache pull body")
 	}

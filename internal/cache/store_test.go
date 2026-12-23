@@ -1186,12 +1186,14 @@ func TestStorePutStreamStalledBodyDoesNotBlockOtherTenantReads(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("PutStream did not start reading body")
 	}
-	entries, err := os.ReadDir(spoolDir)
+	entries, err := os.ReadDir(store.Root)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) != 0 {
-		t.Errorf("active cache spool left %d named files vulnerable to crash remnants", len(entries))
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".beamfall-cache-stage-") {
+			t.Errorf("active cache spool left named file %q vulnerable to crash remnants", entry.Name())
+		}
 	}
 
 	readDone := make(chan error, 1)
