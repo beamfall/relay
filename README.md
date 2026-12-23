@@ -51,7 +51,8 @@ metadata, and traffic volume. Read the complete [threat model](docs/relay-threat
 
 | Goal | Documentation |
 | --- | --- |
-| Deploy a self-hosted relay | [Self-hosted operator guide](docs/operator-self-hosted-relay.md) |
+| Set up a self-hosted relay | [Quickstart](docs/quickstart.md) |
+| Run and tune a relay | [Self-hosted operator guide](docs/operator-self-hosted-relay.md) |
 | Understand ports, scaling, and failover | [Scaling and failover](docs/relay-scaling-and-failover.md) |
 | Run behind CGNAT | [CGNAT bootstrap](docs/relay-cgnat-bootstrap.md) |
 | Review the security model | [Threat model](docs/relay-threat-model.md) |
@@ -70,8 +71,8 @@ cd relay
 make build
 ```
 
-For a production deployment, continue with the [operator guide](docs/operator-self-hosted-relay.md).
-It covers certificates, replay-resistant tokens, firewall rules, Docker Compose, systemd, secret
+To set up a relay on a server, follow the [quickstart](docs/quickstart.md). The
+[operator guide](docs/operator-self-hosted-relay.md) covers certificates, replay-resistant tokens, firewall rules, Docker Compose, systemd, secret
 permissions, health checks, upgrades, and release-signature verification.
 
 ## What ships

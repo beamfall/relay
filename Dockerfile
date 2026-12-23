@@ -16,6 +16,7 @@ RUN --mount=type=secret,id=build_proxy_ca \
 
 COPY cmd ./cmd
 COPY internal ./internal
+COPY packaging ./packaging
 
 ARG TARGETOS
 ARG TARGETARCH
@@ -26,6 +27,8 @@ RUN GOPROXY=off GOVCS='*:off' GOENV=off \
 	go build -trimpath -ldflags="-s -w" -o /out/tunnel-client ./cmd/tunnel-client && \
 	CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
 	go build -trimpath -ldflags="-s -w" -o /out/relay-healthcheck ./cmd/relay-healthcheck && \
+	CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
+	go build -trimpath -ldflags="-s -w" -o /out/beamfall-relay ./cmd/beamfall-relay && \
 	install -d -m 0700 /out/relayd-state
 
 FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
@@ -33,6 +36,7 @@ FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c
 COPY --from=build /out/relayd /usr/local/bin/relayd
 COPY --from=build /out/tunnel-client /usr/local/bin/tunnel-client
 COPY --from=build /out/relay-healthcheck /usr/local/bin/relay-healthcheck
+COPY --from=build /out/beamfall-relay /usr/local/bin/beamfall-relay
 COPY --from=build --chown=nonroot:nonroot --chmod=0700 /out/relayd-state /var/lib/beamfall-relay
 
 EXPOSE 8443 9443 9443/udp 9080

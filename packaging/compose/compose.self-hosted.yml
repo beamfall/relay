@@ -3,6 +3,8 @@ services:
     image: ghcr.io/beamfall/relay@sha256:${BEAMFALL_RELAY_DIGEST:?set the verified 64-hex release digest}
     container_name: beamfall-relayd
     restart: unless-stopped
+    # relayd drains visitors for up to RELAYD_SHUTDOWN_GRACE (30s) when stopped.
+    stop_grace_period: 40s
     read_only: true
     cap_drop:
       - ALL
@@ -42,6 +44,9 @@ services:
       RELAYD_TOKEN_MODE: "${RELAYD_TOKEN_MODE:-hmac}"
       RELAYD_HMAC_NONCE_STORE: "${RELAYD_HMAC_NONCE_STORE:-/var/lib/beamfall-relay/hmac-nonces.json}"
       RELAYD_HOSTNAMES: "${RELAYD_HOSTNAMES:?set the comma-separated relay hostnames}"
+      RELAYD_QUIC_ADDR: "${RELAYD_QUIC_ADDR:-}"
+      RELAYD_MAX_PUBLIC_CONNS: "${RELAYD_MAX_PUBLIC_CONNS:-0}"
+      RELAYD_STREAM_CAP: "${RELAYD_STREAM_CAP:-64}"
       RELAYD_STREAM_MEMORY_BUDGET_BYTES: "${RELAYD_STREAM_MEMORY_BUDGET_BYTES:-335544320}"
       RELAYD_CLIENT_WRITE_STALL_TIMEOUT: "${RELAYD_CLIENT_WRITE_STALL_TIMEOUT:-5m}"
       RELAYD_FAIR_USE_ENABLED: "${RELAYD_FAIR_USE_ENABLED:-false}"

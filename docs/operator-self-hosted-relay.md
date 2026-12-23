@@ -4,6 +4,10 @@ Beamfall Relay is a byte-blind SNI relay for operators who want a public relay t
 Clients connect to the relay public listener, the home server opens an outbound carrier, and
 the relay forwards encrypted bytes without terminating client TLS.
 
+To set up a relay, follow the [quickstart](quickstart.md): `beamfall-relay setup` creates the
+certificates, secrets and settings described here. This guide is the reference for running and
+tuning a relay, and for deployments that manage those files themselves.
+
 ## Flag and Environment Variable Reference
 
 Every flag `relayd` accepts, generated from `go run ./cmd/relayd --help` (and, for the two
@@ -240,6 +244,27 @@ Create these files with mode `0600`:
 - `carrier.crt`: TLS certificate presented by the carrier listener.
 - `carrier.key`: private key for `carrier.crt`.
 - `token`: shared self-hosted token accepted by `relayd` and presented by the tunnel client.
+
+`carrier.crt` must name the hostname or IP address that home servers dial, and each home needs the
+CA that signed it (`--relay-ca`) unless that CA is publicly trusted. `beamfall-relay setup` creates
+both. If you create an EC key with macOS `openssl`, add `-pkeyopt ec_param_enc:named_curve`;
+`relayd` cannot read the format macOS writes by default.
+
+### One Secret per Home
+
+A shared token (`--token-file`) lets its holder connect as **any** hostname in `--hostnames`. Use it
+only when one person runs every home behind the relay. Otherwise use `--servers-file`, which gives
+each hostname its own secret: a home can then connect only as itself, and you can replace or remove
+one home without touching the others.
+
+`beamfall-relay add-server`, `add-server --replace` and `remove-server` maintain the file, and
+`relayd` applies changes within seconds. A file it cannot read or parse is logged and the last good
+one stays in use. A home that is connected when you remove it keeps its carrier until its current
+token expires, at most 5 minutes, and existing streams may drain after that
+(`--expired-session-drain`). Restart `relayd` to cut it off at once.
+
+To move from a shared token, set up the servers file, give each home its connection file, then
+replace `RELAYD_TOKEN_FILE` and `RELAYD_HOSTNAMES` with `RELAYD_SERVERS_FILE` and restart.
 
 ### Host-side ownership for Docker Compose
 
@@ -656,6 +681,11 @@ concurrency cannot exceed the lower of the two caps. Raising the per-IP limit al
 not raise that carrier's stream concurrency; raise `--stream-cap` too when legitimate shared-NAT
 or CDN traffic needs more than 64 simultaneous streams, while retaining an appropriate per-IP
 flood ceiling.
+
+The memory budget is usually the lower limit: at the defaults the whole relay carries 40 streams,
+and one source address can hold 16 of them on each carrier. A stream ends when either side closes
+it, so an idle visitor holds a slot for as long as the home's server allows. Beamfall Core closes
+idle connections after 2 minutes. Behind `tunnel-client`, set an idle timeout on your own server.
 
 ## Public-listener flood posture (defense-in-depth)
 

@@ -4,18 +4,22 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
 	"log/slog"
 	"os"
 	"os/signal"
+	"slices"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/beamfall/relay/internal/config"
 	"github.com/beamfall/relay/internal/protocol"
 	"github.com/beamfall/relay/internal/relay"
+	"github.com/beamfall/relay/internal/servers"
 	"github.com/beamfall/relay/internal/tunnel"
 )
 
@@ -29,6 +33,7 @@ func main() {
 		backendAddr            = flag.String("backend-addr", os.Getenv("TUNNEL_BACKEND_ADDR"), "home server TLS address")
 		hostnames              = flag.String("hostnames", os.Getenv("TUNNEL_HOSTNAMES"), "comma-separated hostnames served by this tunnel")
 		tokenFile              = flag.String("token-file", os.Getenv("TUNNEL_TOKEN_FILE"), "tunnel token/secret file (see --token-mode)")
+		connectionFile         = flag.String("connection-file", os.Getenv("TUNNEL_CONNECTION_FILE"), "connection file written by beamfall-relay add-server; supplies the relay address, CA, hostname and secret, and cannot be combined with those settings")
 		tokenMode              = flag.String("token-mode", config.EnvOrDefault(os.Getenv("TUNNEL_TOKEN_MODE"), defaultTokenMode), "carrier token mode: 'hmac' (production default; treat the token file/env value as a shared SECRET and mint a fresh expiring, replay-resistant v2 tunnel token on every carrier dial) or 'static' (insecure development only; requires BEAMFALL_RELAY_DEV=1 — relayd --token-mode must match)")
 		tokenTTL               = flag.Duration("token-ttl", tokenTTLDefault, "hmac token mode only: validity window of each minted v2 tunnel token. The client proactively establishes a fresh carrier halfway through this window while the old carrier drains")
 		caFile                 = flag.String("relay-ca", os.Getenv("TUNNEL_RELAY_CA"), "relay carrier CA PEM file")
@@ -50,13 +55,30 @@ func main() {
 		log.Fatalf("%v", err)
 	}
 
-	tokenBytes, err := config.SecretFromEnvOrFile(os.Getenv("TUNNEL_TOKEN"), *tokenFile)
-	if err != nil {
-		log.Fatalf("load token: %v", err)
-	}
-	tlsConfig, err := buildCarrierTLSConfig(*insecureTest, *caFile)
-	if err != nil {
-		log.Fatalf("build carrier TLS config: %v", err)
+	var (
+		tokenBytes []byte
+		tlsConfig  *tls.Config
+	)
+	if *connectionFile != "" {
+		if err := refuseMixedConnection(flag.CommandLine, os.Getenv); err != nil {
+			log.Fatalf("load connection file: %v", err)
+		}
+		connection, err := servers.LoadConnection(*connectionFile)
+		if err != nil {
+			log.Fatalf("load connection file: %v", err)
+		}
+		*relayAddr, *hostnames, *tokenMode = connection.Endpoint, connection.Hostname, tokenModeHMAC
+		tokenBytes = []byte(connection.Secret)
+		if tlsConfig, err = carrierTLSConfigFromCA([]byte(connection.CA)); err != nil {
+			log.Fatalf("load connection file: %v", err)
+		}
+	} else {
+		if tokenBytes, err = config.SecretFromEnvOrFile(os.Getenv("TUNNEL_TOKEN"), *tokenFile); err != nil {
+			log.Fatalf("load token: %v", err)
+		}
+		if tlsConfig, err = buildCarrierTLSConfig(*insecureTest, *caFile); err != nil {
+			log.Fatalf("build carrier TLS config: %v", err)
+		}
 	}
 	logger := slog.Default()
 	if *insecureTest {
@@ -176,11 +198,46 @@ func buildCarrierTLSConfig(insecure bool, caPath string) (*tls.Config, error) {
 		if err != nil {
 			return nil, fmt.Errorf("read relay CA: %w", err)
 		}
-		roots := x509.NewCertPool()
-		if ok := roots.AppendCertsFromPEM(pemBytes); !ok {
-			return nil, fmt.Errorf("relay CA file %q contained no certificates", caPath)
+		cfg, err = carrierTLSConfigFromCA(pemBytes)
+		if err != nil {
+			return nil, fmt.Errorf("relay CA file %q: %w", caPath, err)
 		}
-		cfg.RootCAs = roots
 	}
 	return cfg, nil
+}
+
+func carrierTLSConfigFromCA(pemBytes []byte) (*tls.Config, error) {
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(pemBytes) {
+		return nil, errors.New("contained no certificates")
+	}
+	return &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: roots}, nil
+}
+
+// refuseMixedConnection keeps a leftover setting from silently overriding, or
+// being overridden by, part of a connection file.
+func refuseMixedConnection(flags *flag.FlagSet, getenv func(string) string) error {
+	settings := map[string]string{
+		"relay-addr": "TUNNEL_RELAY_ADDR", "hostnames": "TUNNEL_HOSTNAMES", "relay-ca": "TUNNEL_RELAY_CA",
+		"token-file": "TUNNEL_TOKEN_FILE", "token-mode": "TUNNEL_TOKEN_MODE", "insecure-skip-verify": "",
+	}
+	var mixed []string
+	flags.Visit(func(f *flag.Flag) {
+		if _, ok := settings[f.Name]; ok {
+			mixed = append(mixed, "--"+f.Name)
+		}
+	})
+	for _, name := range settings {
+		if name != "" && getenv(name) != "" {
+			mixed = append(mixed, name)
+		}
+	}
+	if getenv("TUNNEL_TOKEN") != "" {
+		mixed = append(mixed, "TUNNEL_TOKEN")
+	}
+	if len(mixed) == 0 {
+		return nil
+	}
+	slices.Sort(mixed)
+	return fmt.Errorf("remove %s: the connection file already supplies it", strings.Join(mixed, ", "))
 }
