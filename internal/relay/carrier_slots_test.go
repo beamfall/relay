@@ -5,6 +5,8 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -13,11 +15,22 @@ import (
 )
 
 func slotTestServer(cap int) *Server {
-	return &Server{
+	s := &Server{
 		registry:         newRegistry(),
 		logger:           slog.New(slog.NewTextHandler(io.Discard, nil)),
 		maxCarriersPerID: cap,
 		carrierIDSlots:   make(map[string][]*carrier),
+	}
+	s.metrics.initSLIs()
+	return s
+}
+
+func wantRefusalCounted(t *testing.T, s *Server, reason string) {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	s.metrics.metricsHandler().ServeHTTP(rec, httptest.NewRequest("GET", "/metrics", nil))
+	if want := `beamfall_relay_carrier_refusals_total{reason="` + reason + `"} 1`; !strings.Contains(rec.Body.String(), want) {
+		t.Fatalf("metrics lack %s", want)
 	}
 }
 
@@ -145,6 +158,7 @@ func TestServeCarrierSessionRefusesOverSlotCap(t *testing.T) {
 	if !session.IsClosed() {
 		t.Fatal("over-cap carrier session not closed")
 	}
+	wantRefusalCounted(t, s, refusalOverCapacity)
 }
 
 func TestServeCarrierSessionRefusesZeroAcceptedHostnames(t *testing.T) {
@@ -169,6 +183,7 @@ func TestServeCarrierSessionRefusesZeroAcceptedHostnames(t *testing.T) {
 	if !session.IsClosed() {
 		t.Fatal("zero-hostname carrier session left open")
 	}
+	wantRefusalCounted(t, s, refusalConflict)
 	if n := len(s.carrierIDSlots["carrier-2"]); n != 0 {
 		t.Fatalf("slot leaked: %d", n)
 	}

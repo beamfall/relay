@@ -256,14 +256,14 @@ func isCanonicalDecimal(s string) bool {
 
 func parseV2Times(issuedStr, expiresStr string) (issuedAt, expiresAt time.Time, err error) {
 	if !isCanonicalDecimal(issuedStr) {
-		return time.Time{}, time.Time{}, fmt.Errorf("%w: bad issued-at", ErrUnauthorized)
+		return time.Time{}, time.Time{}, refuse(refusalMalformed, "bad issued-at")
 	}
 	issuedUnix, errIssued := strconv.ParseInt(issuedStr, 10, 64)
 	if errIssued != nil {
 		return time.Time{}, time.Time{}, refuse(refusalMalformed, "bad issued-at")
 	}
 	if !isCanonicalDecimal(expiresStr) {
-		return time.Time{}, time.Time{}, fmt.Errorf("%w: bad expires-at", ErrUnauthorized)
+		return time.Time{}, time.Time{}, refuse(refusalMalformed, "bad expires-at")
 	}
 	expiresUnix, errExpires := strconv.ParseInt(expiresStr, 10, 64)
 	if errExpires != nil {

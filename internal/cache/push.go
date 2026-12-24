@@ -480,14 +480,17 @@ func (c CarrierClient) open(ctx context.Context, timeout time.Duration) (net.Con
 	}, nil
 }
 
-// Push may wait on the relay's rate budget, so a caller deadline replaces the
-// default stream budget.
+// ErrPushDeadlineRequired reports a Push whose context has no deadline.
+var ErrPushDeadlineRequired = errors.New("cache push requires a context deadline")
+
+// Push requires a caller deadline: the relay's rate budget can make a valid
+// segment wait far longer than any fixed default, and only the caller knows
+// the segment size and rate.
 func (c CarrierClient) Push(ctx context.Context, req PushRequest) (ack PushAck, err error) {
-	timeout := defaultStreamIOTimeout
-	if _, ok := ctx.Deadline(); ok {
-		timeout = 0
+	if _, ok := ctx.Deadline(); !ok {
+		return PushAck{}, ErrPushDeadlineRequired
 	}
-	stream, finish, err := c.open(ctx, timeout)
+	stream, finish, err := c.open(ctx, 0)
 	if err != nil {
 		return PushAck{}, err
 	}

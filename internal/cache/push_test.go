@@ -108,7 +108,7 @@ func TestCarrierPushAndInventoryRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new store: %v", err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	errCh := make(chan error, 1)
 	go func() {
@@ -269,7 +269,7 @@ func TestCarrierPushQuotaAckRejectsWithoutEvicting(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new store: %v", err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	errCh := make(chan error, 1)
 	go func() {

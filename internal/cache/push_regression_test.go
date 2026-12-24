@@ -3,6 +3,7 @@ package cache
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"io"
 	"os"
 	"testing"
@@ -192,4 +193,10 @@ func TestCarrierYamuxCancellationUnblocksRead(t *testing.T) {
 		}
 		_, _ = io.Copy(io.Discard, stream)
 	})
+}
+
+func TestPushRefusesAContextWithoutADeadline(t *testing.T) {
+	if _, err := (CarrierClient{}).Push(context.Background(), PushRequest{}); !errors.Is(err, ErrPushDeadlineRequired) {
+		t.Fatalf("Push without a deadline = %v, want ErrPushDeadlineRequired", err)
+	}
 }

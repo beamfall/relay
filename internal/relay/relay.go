@@ -1469,6 +1469,7 @@ func (s *Server) serveCarrierSession(ctx context.Context, rw protocol.FrameReadW
 		revoked:       verified.Revoked,
 	}
 	if !s.acquireCarrierSlot(carrier) {
+		s.metrics.recordRefusal(refusalOverCapacity)
 		s.logger.Warn("carrier refused", "reason", "carrier_slot_cap")
 		_ = s.writeAckFrame(rw, protocol.Frame{Type: protocol.FrameError, Error: "carrier slot cap reached"})
 		_ = session.Close()
@@ -1499,6 +1500,7 @@ func (s *Server) serveCarrierSession(ctx context.Context, rw protocol.FrameReadW
 	}
 	if len(accepted) == 0 {
 		s.registry.unregister(carrier)
+		s.metrics.recordRefusal(refusalConflict)
 		s.logger.Warn("carrier refused", "reason", "no_accepted_hostnames")
 		_ = s.writeAckFrame(rw, protocol.Frame{Type: protocol.FrameError, Error: "no hostnames accepted"})
 		_ = session.Close()

@@ -24,12 +24,14 @@ const (
 	refusalVerifierError = "verifier_error"
 	refusalCanceled      = "canceled"
 	refusalOverCapacity  = "over_capacity"
+	refusalConflict      = "hostname_conflict"
 )
 
 var refusalReasons = []string{
 	refusalHostname, refusalNoHostname, refusalSecret, refusalMalformed, refusalLegacy,
 	refusalSurface, refusalExpired, refusalNotYetValid, refusalTTL, refusalReplayed,
 	refusalUnspecified, refusalNonceStore, refusalVerifierError, refusalCanceled, refusalOverCapacity,
+	refusalConflict,
 }
 
 // refusal is an ErrUnauthorized that carries a bounded reason. detail may hold
