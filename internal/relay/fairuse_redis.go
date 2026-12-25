@@ -29,6 +29,16 @@ const (
 	fairUseFenceMargin   = DefaultFairUseFenceMargin
 	fairUseCopyChunkMax  = int64(32 * 1024)
 	fairUseCrashLossMax  = 2 * fairUseBatchBytes
+
+	// Production-tuned go-redis defaults applied when unset in the URL.
+	fairUseRedisDialTimeout     = 2 * time.Second
+	fairUseRedisReadTimeout     = 1500 * time.Millisecond
+	fairUseRedisWriteTimeout    = 1500 * time.Millisecond
+	fairUseRedisPoolTimeout     = 2 * time.Second
+	fairUseRedisMinIdleConns    = 2
+	fairUseRedisConnMaxIdleTime = 5 * time.Minute
+	fairUseRedisConnMaxLifetime = 30 * time.Minute
+	fairUseRedisMaxRetries      = 1
 )
 
 func fairUseAllowInsecureRedis(allow bool) bool {
@@ -73,21 +83,35 @@ local hour = math.floor(now_sec / 3600)
 local cutoff = hour - tonumber(ARGV[3]) + 1
 local record_hour = tonumber(ARGV[4])
 if record_hour < 0 then record_hour = hour end
+-- Prune expired batch dedup entries strictly outside the rolling window so
+-- :batches:v2 stays bounded on continuously active tunnels while preserving
+-- exact-once outbox replay semantics across the full window.
+redis.call('ZREMRANGEBYSCORE', KEYS[3], '-inf', cutoff - 1)
 local expired = redis.call('ZRANGEBYSCORE', KEYS[2], '-inf', cutoff - 1)
 local total = tonumber(redis.call('HGET', KEYS[1], 'total') or '0')
-if redis.call('HEXISTS', KEYS[3], ARGV[1]) == 1 then return total end
-for _, h in ipairs(expired) do
-  local field = 'b:' .. h
-  total = total - tonumber(redis.call('HGET', KEYS[1], field) or '0')
-  redis.call('HDEL', KEYS[1], field)
+if redis.call('ZSCORE', KEYS[3], ARGV[1]) ~= false then return total end
+if #expired > 0 then
+  for i = 1, #expired, 512 do
+    local j = math.min(i + 511, #expired)
+    local fields = {}
+    for k = i, j do
+      fields[#fields + 1] = 'b:' .. expired[k]
+    end
+    local vals = redis.call('HMGET', KEYS[1], unpack(fields))
+    for k = 1, #vals do
+      total = total - tonumber(vals[k] or '0')
+    end
+    redis.call('HDEL', KEYS[1], unpack(fields))
+  end
+  if total < 0 then total = 0 end
+  redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', cutoff - 1)
 end
-if #expired > 0 then redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', cutoff - 1) end
 if record_hour < cutoff then return total end
 local field = 'b:' .. record_hour
 redis.call('HINCRBY', KEYS[1], field, ARGV[2])
 total = total + tonumber(ARGV[2])
 redis.call('HSET', KEYS[1], 'total', total)
-redis.call('HSET', KEYS[3], ARGV[1], 1)
+redis.call('ZADD', KEYS[3], record_hour, ARGV[1])
 redis.call('ZADD', KEYS[2], record_hour, record_hour)
 local remaining_hours = record_hour + tonumber(ARGV[3]) - hour + 1
 local ttl = remaining_hours * 3600 * 1000
@@ -109,12 +133,22 @@ local hour = math.floor(now_sec / 3600)
 local cutoff = hour - tonumber(ARGV[2]) + 1
 local expired = redis.call('ZRANGEBYSCORE', KEYS[2], '-inf', cutoff - 1)
 local total = tonumber(redis.call('HGET', KEYS[1], 'total') or '0')
-for _, h in ipairs(expired) do
-  local field = 'b:' .. h
-  total = total - tonumber(redis.call('HGET', KEYS[1], field) or '0')
-  redis.call('HDEL', KEYS[1], field)
+if #expired > 0 then
+  for i = 1, #expired, 512 do
+    local j = math.min(i + 511, #expired)
+    local fields = {}
+    for k = i, j do
+      fields[#fields + 1] = 'b:' .. expired[k]
+    end
+    local vals = redis.call('HMGET', KEYS[1], unpack(fields))
+    for k = 1, #vals do
+      total = total - tonumber(vals[k] or '0')
+    end
+    redis.call('HDEL', KEYS[1], unpack(fields))
+  end
+  if total < 0 then total = 0 end
+  redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', cutoff - 1)
 end
-if #expired > 0 then redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', cutoff - 1) end
 redis.call('HSET', KEYS[1], 'total', total)
 redis.call('ZREMRANGEBYSCORE', KEYS[3], '-inf', now_ms)
 local cap = tonumber(ARGV[4])
@@ -159,13 +193,48 @@ func newRedisFairUseStoreWithPolicy(ctx context.Context, rawURL string, windowHo
 	}
 	// Lease refreshes must respect the local fence even during socket I/O.
 	options.ContextTimeoutEnabled = true
+	applyFairUseRedisDefaults(options)
 	store := &redisFairUseStore{client: redis.NewClient(options), prefix: "beamfall:fairuse:", windowHours: windowHours}
 	store.plaintextRemote = plaintext
 	if err := store.Ping(ctx); err != nil {
 		_ = store.client.Close()
 		return nil, fmt.Errorf("connect fair-use redis store: %w", err)
 	}
+	preloadFairUseScripts(ctx, store.client)
 	return store, nil
+}
+
+func applyFairUseRedisDefaults(options *redis.Options) {
+	if options.DialTimeout <= 0 {
+		options.DialTimeout = fairUseRedisDialTimeout
+	}
+	if options.ReadTimeout <= 0 {
+		options.ReadTimeout = fairUseRedisReadTimeout
+	}
+	if options.WriteTimeout <= 0 {
+		options.WriteTimeout = fairUseRedisWriteTimeout
+	}
+	if options.PoolTimeout <= 0 {
+		options.PoolTimeout = fairUseRedisPoolTimeout
+	}
+	if options.MinIdleConns <= 0 {
+		options.MinIdleConns = fairUseRedisMinIdleConns
+	}
+	if options.ConnMaxIdleTime <= 0 {
+		options.ConnMaxIdleTime = fairUseRedisConnMaxIdleTime
+	}
+	if options.ConnMaxLifetime <= 0 {
+		options.ConnMaxLifetime = fairUseRedisConnMaxLifetime
+	}
+	if options.MaxRetries == 0 {
+		options.MaxRetries = fairUseRedisMaxRetries
+	}
+}
+
+func preloadFairUseScripts(ctx context.Context, client *redis.Client) {
+	for _, script := range []*redis.Script{redisAddScript, redisReserveScript, redisRefreshScript} {
+		_ = script.Load(ctx, client).Err()
+	}
 }
 
 // plaintextRemoteRedis reports whether options dial a non-loopback Redis host
@@ -192,7 +261,7 @@ func (s *redisFairUseStore) keys(id string) (string, string, string, string) {
 
 func (s *redisFairUseStore) keysDigest(digest string) (string, string, string, string) {
 	base := s.prefix + digest
-	return base + ":bytes", base + ":hours", base + ":leases", base + ":batches"
+	return base + ":bytes", base + ":hours", base + ":leases", base + ":batches:v2"
 }
 
 func (s *redisFairUseStore) Add(ctx context.Context, id, batchID string, n int64) (int64, error) {

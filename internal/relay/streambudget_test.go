@@ -189,13 +189,23 @@ func TestGlobalPerSourceStreamCapPreventsMultiCarrierStarvation(t *testing.T) {
 	for _, d := range []<-chan struct{}{attackerD1, victimDone, v6D0, v6D1, reopenedDone} {
 		waitDone(t, d, "stream teardown")
 	}
-	if len(s.streamSlots) != 0 {
-		t.Fatalf("streamSlots leaked = %d, want 0", len(s.streamSlots))
-	}
-	s.streamPerIP.mu.Lock()
-	remaining := len(s.streamPerIP.counts)
-	s.streamPerIP.mu.Unlock()
-	if remaining != 0 {
-		t.Fatalf("streamPerIP retained %d entries after full release, want 0", remaining)
+	// On abrupt disconnect, releaseSlot runs in a background DiscardAbortedStream
+	// goroutine; poll briefly for full release instead of racing that goroutine.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		slotsLeft := len(s.streamSlots)
+		s.streamPerIP.mu.Lock()
+		remaining := len(s.streamPerIP.counts)
+		s.streamPerIP.mu.Unlock()
+		if slotsLeft == 0 && remaining == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			if slotsLeft != 0 {
+				t.Fatalf("streamSlots leaked = %d, want 0", slotsLeft)
+			}
+			t.Fatalf("streamPerIP retained %d entries after full release, want 0", remaining)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

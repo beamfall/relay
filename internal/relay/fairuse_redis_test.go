@@ -953,3 +953,89 @@ func TestFairUseRedactsRedisParseURLError(t *testing.T) {
 		t.Fatalf("newRedisFairUseStore err = %q, want redacted message", err.Error())
 	}
 }
+
+func TestRedisFairUseBatchesZSetPrunesExpiredWindow(t *testing.T) {
+	backend := miniredis.RunT(t)
+	base := time.Unix(1_800_000_000, 0).UTC().Truncate(time.Hour)
+	backend.SetTime(base)
+	store := newTestRedisFairUseStore(t, backend, 24)
+	ctx := context.Background()
+
+	const rawID = "prune-batches-tunnel"
+	digest := fairUseTunnelDigest(rawID)
+	_, _, _, batchesKey := store.keysDigest(digest)
+	if !strings.HasSuffix(batchesKey, ":batches:v2") {
+		t.Fatalf("batchesKey = %q, want :batches:v2 suffix", batchesKey)
+	}
+	// Pre-upgrade :batches HASH keys must coexist without WRONGTYPE errors.
+	backend.HSet(store.prefix+digest+":batches", "legacy-batch", "1")
+
+	if total, err := store.Add(ctx, rawID, "old-batch-1", 100); err != nil || total != 100 {
+		t.Fatalf("Add old-batch-1 = %d, %v; want 100", total, err)
+	}
+	// Duplicate inside the active window stays idempotent.
+	if total, err := store.Add(ctx, rawID, "old-batch-1", 100); err != nil || total != 100 {
+		t.Fatalf("duplicate Add old-batch-1 = %d, %v; want 100", total, err)
+	}
+	if typ := backend.Type(batchesKey); typ != "zset" {
+		t.Fatalf("batchesKey type = %q, want zset", typ)
+	}
+
+	// Advance past the 24-hour rolling window and add a new batch; old entry must be pruned.
+	later := base.Add(25 * time.Hour)
+	backend.SetTime(later)
+	if total, err := store.Add(ctx, rawID, "new-batch-1", 250); err != nil || total != 250 {
+		t.Fatalf("Add new-batch-1 = %d, %v; want 250", total, err)
+	}
+	members, err := backend.ZMembers(batchesKey)
+	if err != nil {
+		t.Fatalf("ZMembers(%s): %v", batchesKey, err)
+	}
+	if len(members) != 1 || members[0] != "new-batch-1" {
+		t.Fatalf("batchesKey members after window rollover = %v, want [new-batch-1]", members)
+	}
+}
+
+func TestRedisFairUseAppliesPoolDefaultsAndPreloadsScripts(t *testing.T) {
+	opts := &redis.Options{}
+	applyFairUseRedisDefaults(opts)
+	if opts.DialTimeout != fairUseRedisDialTimeout ||
+		opts.ReadTimeout != fairUseRedisReadTimeout ||
+		opts.WriteTimeout != fairUseRedisWriteTimeout ||
+		opts.PoolTimeout != fairUseRedisPoolTimeout ||
+		opts.MinIdleConns != fairUseRedisMinIdleConns ||
+		opts.ConnMaxIdleTime != fairUseRedisConnMaxIdleTime ||
+		opts.ConnMaxLifetime != fairUseRedisConnMaxLifetime ||
+		opts.MaxRetries != fairUseRedisMaxRetries {
+		t.Fatalf("applyFairUseRedisDefaults = %+v, unexpected defaults", opts)
+	}
+
+	explicit := &redis.Options{DialTimeout: 9 * time.Second, MaxRetries: 3}
+	applyFairUseRedisDefaults(explicit)
+	if explicit.DialTimeout != 9*time.Second || explicit.MaxRetries != 3 {
+		t.Fatalf("applyFairUseRedisDefaults overwrote explicit values: %+v", explicit)
+	}
+
+	disabledRetries := &redis.Options{MaxRetries: -1}
+	applyFairUseRedisDefaults(disabledRetries)
+	if disabledRetries.MaxRetries != -1 {
+		t.Fatalf("applyFairUseRedisDefaults overwrote MaxRetries=-1: %d", disabledRetries.MaxRetries)
+	}
+
+	backend := miniredis.RunT(t)
+	store := newTestRedisFairUseStore(t, backend, 24)
+	ctx := context.Background()
+	exists, err := store.client.ScriptExists(ctx,
+		redisAddScript.Hash(),
+		redisReserveScript.Hash(),
+		redisRefreshScript.Hash(),
+	).Result()
+	if err != nil {
+		t.Fatalf("ScriptExists: %v", err)
+	}
+	for i, ok := range exists {
+		if !ok {
+			t.Fatalf("script %d was not preloaded on connect", i)
+		}
+	}
+}
