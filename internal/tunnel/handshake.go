@@ -501,63 +501,384 @@ func (c *Client) dialQUIC(ctx context.Context, attempt *carrierAttempt, token []
 	return conn, conn.Session(), nil
 }
 
-type realQUICCarrier struct {
-	packet net.PacketConn
-	remote net.Addr
+const defaultQUICFallbackDelay = 300 * time.Millisecond
 
-	mu        sync.Mutex
-	conn      *quic.Conn
-	closeConn func() error
-	closed    bool
-	once      sync.Once
-	err       error
+type quicCandidate struct {
+	network string
+	remote  *net.UDPAddr
+}
+
+type quicSocketDialer struct {
+	lookupPort    func(ctx context.Context, network, service string) (int, error)
+	lookupIPAddr  func(ctx context.Context, host string) ([]net.IPAddr, error)
+	listenPacket  func(ctx context.Context, network, address string) (net.PacketConn, error)
+	dialQUIC      func(ctx context.Context, c net.PacketConn, addr net.Addr, tlsConf *tls.Config, conf *quic.Config) (*quic.Conn, error)
+	fallbackDelay time.Duration
+}
+
+var defaultQUICSocketDialer = quicSocketDialer{}
+
+func (d quicSocketDialer) resolvePort(ctx context.Context, service string) (int, error) {
+	if d.lookupPort != nil {
+		return d.lookupPort(ctx, "udp", service)
+	}
+	return net.DefaultResolver.LookupPort(ctx, "udp", service)
+}
+
+func (d quicSocketDialer) resolveIPAddrs(ctx context.Context, host string) ([]net.IPAddr, error) {
+	if d.lookupIPAddr != nil {
+		return d.lookupIPAddr(ctx, host)
+	}
+	return net.DefaultResolver.LookupIPAddr(ctx, host)
+}
+
+func (d quicSocketDialer) openPacket(ctx context.Context, network string) (net.PacketConn, error) {
+	if d.listenPacket != nil {
+		return d.listenPacket(ctx, network, ":0")
+	}
+	return (&net.ListenConfig{}).ListenPacket(ctx, network, ":0")
+}
+
+// orderQUICCandidates deduplicates resolved IPs and interleaves address
+// families (RFC 8305) so a dual-stack hostname tries the alternate family on
+// its first fallback rather than exhausting every record of a broken family.
+func orderQUICCandidates(addrs []net.IPAddr, port int) []quicCandidate {
+	var primary, secondary []quicCandidate
+	var primaryNetwork string
+	seen := make([]quicCandidate, 0, len(addrs))
+	for _, addr := range addrs {
+		network := "udp6"
+		ip := addr.IP
+		zone := addr.Zone
+		if ip4 := addr.IP.To4(); ip4 != nil {
+			network = "udp4"
+			ip = ip4
+			zone = ""
+		}
+		dup := false
+		for _, prev := range seen {
+			if prev.network == network && prev.remote.Zone == zone && prev.remote.IP.Equal(ip) {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			continue
+		}
+		cand := quicCandidate{
+			network: network,
+			remote:  &net.UDPAddr{IP: ip, Port: port, Zone: zone},
+		}
+		seen = append(seen, cand)
+		if primaryNetwork == "" {
+			primaryNetwork = network
+		}
+		if network == primaryNetwork {
+			primary = append(primary, cand)
+		} else {
+			secondary = append(secondary, cand)
+		}
+	}
+	ordered := make([]quicCandidate, 0, len(seen))
+	for i := 0; i < len(primary) || i < len(secondary); i++ {
+		if i < len(primary) {
+			ordered = append(ordered, primary[i])
+		}
+		if i < len(secondary) {
+			ordered = append(ordered, secondary[i])
+		}
+	}
+	return ordered
+}
+
+type realQUICCarrier struct {
+	candidates    []quicCandidate
+	listenPacket  func(ctx context.Context, network, address string) (net.PacketConn, error)
+	dialQUIC      func(ctx context.Context, c net.PacketConn, addr net.Addr, tlsConf *tls.Config, conf *quic.Config) (*quic.Conn, error)
+	fallbackDelay time.Duration
+
+	mu              sync.Mutex
+	prebound        net.PacketConn
+	packet          net.PacketConn
+	conn            *quic.Conn
+	closeConn       func() error
+	cancelHandshake context.CancelFunc
+	closed          bool
+	once            sync.Once
+	err             error
 }
 
 func dialQUICSocket(ctx context.Context, address string) (quicCarrier, error) {
+	return defaultQUICSocketDialer.dial(ctx, address)
+}
+
+func (d quicSocketDialer) dial(ctx context.Context, address string) (quicCarrier, error) {
 	host, service, err := net.SplitHostPort(address)
 	if err != nil {
 		return nil, err
 	}
-	port, err := net.DefaultResolver.LookupPort(ctx, "udp", service)
+	port, err := d.resolvePort(ctx, service)
 	if err != nil {
 		return nil, err
 	}
-	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	addrs, err := d.resolveIPAddrs(ctx, host)
 	if err != nil {
 		return nil, err
 	}
 	if len(addrs) == 0 {
 		return nil, errors.New("relay address resolved to no IPs")
 	}
-	network := "udp6"
-	if addrs[0].IP.To4() != nil {
-		network = "udp4"
+	candidates := orderQUICCandidates(addrs, port)
+	var (
+		prebound      net.PacketConn
+		preboundIdx   = -1
+		failedNetwork = make(map[string]error)
+		firstBindErr  error
+	)
+	for i, cand := range candidates {
+		if _, failed := failedNetwork[cand.network]; failed {
+			continue
+		}
+		packet, err := d.openPacket(ctx, cand.network)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, err
+			}
+			failedNetwork[cand.network] = err
+			if firstBindErr == nil {
+				firstBindErr = err
+			}
+			continue
+		}
+		prebound = packet
+		preboundIdx = i
+		break
 	}
-	packet, err := (&net.ListenConfig{}).ListenPacket(ctx, network, ":0")
-	if err != nil {
-		return nil, err
+	if prebound == nil {
+		return nil, firstBindErr
+	}
+	bindable := make([]quicCandidate, 0, len(candidates)-preboundIdx)
+	for _, cand := range candidates[preboundIdx:] {
+		if _, failed := failedNetwork[cand.network]; failed {
+			continue
+		}
+		bindable = append(bindable, cand)
 	}
 	return &realQUICCarrier{
-		packet: packet,
-		remote: &net.UDPAddr{IP: addrs[0].IP, Port: port, Zone: addrs[0].Zone},
+		candidates:    bindable,
+		listenPacket:  d.listenPacket,
+		dialQUIC:      d.dialQUIC,
+		fallbackDelay: d.fallbackDelay,
+		prebound:      prebound,
 	}, nil
 }
 
+func (q *realQUICCarrier) openPacket(ctx context.Context, network string) (net.PacketConn, error) {
+	if q.listenPacket != nil {
+		return q.listenPacket(ctx, network, ":0")
+	}
+	return (&net.ListenConfig{}).ListenPacket(ctx, network, ":0")
+}
+
+func (q *realQUICCarrier) dial(ctx context.Context, packet net.PacketConn, remote net.Addr, cfg *tls.Config, quicCfg *quic.Config) (*quic.Conn, error) {
+	if q.dialQUIC != nil {
+		return q.dialQUIC(ctx, packet, remote, cfg, quicCfg)
+	}
+	return quic.Dial(ctx, packet, remote, cfg, quicCfg)
+}
+
+func (q *realQUICCarrier) stepDelay(ctx context.Context, remainingCandidates int) time.Duration {
+	delay := q.fallbackDelay
+	if delay <= 0 {
+		delay = defaultQUICFallbackDelay
+	}
+	if deadline, ok := ctx.Deadline(); ok && remainingCandidates > 0 {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return 0
+		}
+		if share := remaining / time.Duration(remainingCandidates); share < delay {
+			delay = share
+		}
+	}
+	return delay
+}
+
+func (q *realQUICCarrier) installConn(ctx context.Context, conn *quic.Conn, packet net.PacketConn) error {
+	q.mu.Lock()
+	if q.closed {
+		q.mu.Unlock()
+		if conn != nil {
+			_ = conn.CloseWithError(0, "")
+		}
+		if packet != nil {
+			_ = packet.Close()
+		}
+		return contextError(ctx)
+	}
+	q.conn = conn
+	q.packet = packet
+	if conn != nil {
+		q.closeConn = func() error { return conn.CloseWithError(0, "") }
+	}
+	q.mu.Unlock()
+	return nil
+}
+
+type quicDialResult struct {
+	conn   *quic.Conn
+	packet net.PacketConn
+	err    error
+}
+
 func (q *realQUICCarrier) Handshake(ctx context.Context, cfg *tls.Config) error {
-	conn, err := quic.Dial(ctx, q.packet, q.remote, cfg, protocol.QUICConfig())
-	if err != nil {
-		return err
+	if len(q.candidates) == 0 {
+		return errors.New("no QUIC carrier addresses to dial")
 	}
 	q.mu.Lock()
 	if q.closed {
 		q.mu.Unlock()
-		_ = conn.CloseWithError(0, "")
 		return contextError(ctx)
 	}
-	q.conn = conn
-	q.closeConn = func() error { return conn.CloseWithError(0, "") }
+	prebound := q.prebound
+	q.prebound = nil
+	dialCtx, cancel := context.WithCancel(ctx)
+	q.cancelHandshake = cancel
 	q.mu.Unlock()
-	return nil
+
+	defer func() {
+		cancel()
+		q.mu.Lock()
+		q.cancelHandshake = nil
+		q.mu.Unlock()
+	}()
+
+	if len(q.candidates) == 1 {
+		packet := prebound
+		if packet == nil {
+			var err error
+			packet, err = q.openPacket(dialCtx, q.candidates[0].network)
+			if err != nil {
+				return err
+			}
+		}
+		conn, err := q.dial(dialCtx, packet, q.candidates[0].remote, cfg, protocol.QUICConfig())
+		if err != nil {
+			_ = packet.Close()
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return err
+		}
+		return q.installConn(ctx, conn, packet)
+	}
+
+	return q.handshakeMulti(ctx, dialCtx, cancel, cfg, prebound)
+}
+
+func (q *realQUICCarrier) handshakeMulti(ctx, dialCtx context.Context, cancel context.CancelFunc, cfg *tls.Config, prebound net.PacketConn) error {
+	if dialCtx.Err() != nil {
+		if prebound != nil {
+			_ = prebound.Close()
+		}
+		return contextError(ctx)
+	}
+	results := make(chan quicDialResult, len(q.candidates))
+	inFlight := 0
+	nextIdx := 0
+	var firstErr error
+
+	startNext := func() {
+		idx := nextIdx
+		nextIdx++
+		cand := q.candidates[idx]
+		var pkt net.PacketConn
+		if idx == 0 {
+			pkt = prebound
+			prebound = nil
+		}
+		inFlight++
+		attemptTLS := cfg.Clone()
+		go func() {
+			if pkt == nil {
+				var err error
+				pkt, err = q.openPacket(dialCtx, cand.network)
+				if err != nil {
+					results <- quicDialResult{err: err}
+					return
+				}
+			}
+			conn, err := q.dial(dialCtx, pkt, cand.remote, attemptTLS, protocol.QUICConfig())
+			if err != nil {
+				_ = pkt.Close()
+				results <- quicDialResult{err: err}
+				return
+			}
+			results <- quicDialResult{conn: conn, packet: pkt}
+		}()
+	}
+
+	drainRemaining := func() {
+		cancel()
+		for inFlight > 0 {
+			res := <-results
+			inFlight--
+			if res.conn != nil {
+				_ = res.conn.CloseWithError(0, "")
+			}
+			if res.packet != nil {
+				_ = res.packet.Close()
+			}
+		}
+	}
+
+	startNext()
+	for inFlight > 0 || nextIdx < len(q.candidates) {
+		var timer *time.Timer
+		var timerC <-chan time.Time
+		if nextIdx < len(q.candidates) {
+			delay := q.stepDelay(dialCtx, len(q.candidates)-nextIdx+1)
+			timer = time.NewTimer(delay)
+			timerC = timer.C
+		}
+		select {
+		case res := <-results:
+			if timer != nil {
+				timer.Stop()
+			}
+			inFlight--
+			if res.err == nil {
+				drainRemaining()
+				return q.installConn(ctx, res.conn, res.packet)
+			}
+			if firstErr == nil {
+				firstErr = res.err
+			}
+			if nextIdx < len(q.candidates) && dialCtx.Err() == nil {
+				startNext()
+			}
+		case <-timerC:
+			if nextIdx < len(q.candidates) && dialCtx.Err() == nil {
+				startNext()
+			}
+		case <-dialCtx.Done():
+			if timer != nil {
+				timer.Stop()
+			}
+			drainRemaining()
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return contextError(ctx)
+		}
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if firstErr != nil {
+		return firstErr
+	}
+	return contextError(ctx)
 }
 
 func (q *realQUICCarrier) OpenHandshakeStream(ctx context.Context) (protocol.FrameReadWriter, error) {
@@ -584,12 +905,25 @@ func (q *realQUICCarrier) Close() error {
 		q.mu.Lock()
 		q.closed = true
 		closeQUIC := q.closeConn
+		packet := q.packet
+		prebound := q.prebound
+		q.prebound = nil
+		cancelHandshake := q.cancelHandshake
 		q.mu.Unlock()
-		var closeQUICErr error
+		if cancelHandshake != nil {
+			cancelHandshake()
+		}
+		var closeQUICErr, packetErr, preboundErr error
 		if closeQUIC != nil {
 			closeQUICErr = closeQUIC()
 		}
-		q.err = errors.Join(closeQUICErr, q.packet.Close())
+		if packet != nil {
+			packetErr = packet.Close()
+		}
+		if prebound != nil {
+			preboundErr = prebound.Close()
+		}
+		q.err = errors.Join(closeQUICErr, packetErr, preboundErr)
 	})
 	return q.err
 }

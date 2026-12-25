@@ -2,6 +2,7 @@ package relay
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -90,7 +91,8 @@ func TestDrainingCarriersDoNotBlockRenewal(t *testing.T) {
 		if f := readFrameWithin(t, client); f.Type != protocol.FrameAck {
 			t.Fatalf("generation %d: frame = %#v, want ack", i+1, f)
 		}
-		if err := s.registry.lookup("a.example").activate(); err != nil {
+		cur := waitActiveCarrier(t, s, "a.example", session)
+		if err := cur.activate(); err != nil {
 			t.Fatal(err)
 		}
 		// The newest carrier and at most limit superseded ones stay open.
@@ -187,4 +189,112 @@ func TestServeCarrierSessionRefusesZeroAcceptedHostnames(t *testing.T) {
 	if n := len(s.carrierIDSlots["carrier-2"]); n != 0 {
 		t.Fatalf("slot leaked: %d", n)
 	}
+}
+
+func waitActiveCarrier(t *testing.T, s *Server, host string, session protocol.Session) *carrier {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if cur := s.registry.lookup(host); cur != nil {
+			if gated, ok := cur.session.(*ackGatedSession); ok && gated.Session == session {
+				select {
+				case <-gated.acked:
+					return cur
+				case <-time.After(time.Until(deadline)):
+				}
+			}
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("carrier for %s did not finish post-Ack commit", host)
+	return nil
+}
+
+type failWriteFrameRW struct{}
+
+func (failWriteFrameRW) Read([]byte) (int, error)         { return 0, io.EOF }
+func (failWriteFrameRW) Write([]byte) (int, error)        { return 0, errors.New("ack write failed") }
+func (failWriteFrameRW) SetReadDeadline(time.Time) error  { return nil }
+func (failWriteFrameRW) SetWriteDeadline(time.Time) error { return nil }
+
+func TestReplacementCarrierAckFailureLeavesIncumbentServing(t *testing.T) {
+	s := slotTestServer(4)
+	ctx, cancel := context.WithCancel(context.Background())
+	var served sync.WaitGroup
+
+	client1, peer1 := net.Pipe()
+	defer client1.Close() //nolint:errcheck // test pipe cleanup.
+	defer peer1.Close()   //nolint:errcheck // test pipe cleanup.
+	session1 := newCloseTrackingSession()
+	defer func() {
+		cancel()
+		_ = session1.Close()
+		served.Wait()
+	}()
+
+	served.Go(func() {
+		s.serveCarrierSession(ctx, peer1, session1, VerifiedCarrier{ID: "srv", Hostnames: []string{"a.example"}})
+	})
+	if f := readFrameWithin(t, client1); f.Type != protocol.FrameAck {
+		t.Fatalf("incumbent frame = %#v, want ack", f)
+	}
+	incumbent := waitActiveCarrier(t, s, "a.example", session1)
+
+	// Replacement carrier of the same identity fails during writeAckFrame,
+	// claiming both the incumbent's host and an additional unclaimed host.
+	session2 := newCloseTrackingSession()
+	done2 := make(chan struct{})
+	go func() {
+		defer close(done2)
+		s.serveCarrierSession(ctx, failWriteFrameRW{}, session2, VerifiedCarrier{
+			ID:        "srv",
+			Hostnames: []string{"a.example", "b.example"},
+		})
+	}()
+	select {
+	case <-done2:
+	case <-time.After(2 * time.Second):
+		t.Fatal("failed replacement carrier did not exit")
+	}
+
+	if !session2.IsClosed() {
+		t.Fatal("failed replacement carrier session was not closed")
+	}
+	if got := s.registry.lookup("a.example"); got != incumbent {
+		t.Fatalf("lookup(a.example) = %p, want incumbent %p", got, incumbent)
+	}
+	if got := s.registry.lookup("b.example"); got != nil {
+		t.Fatalf("lookup(b.example) = %p, want nil after failed Ack", got)
+	}
+	if incumbent.isDraining() {
+		t.Fatal("incumbent carrier was marked draining despite failed replacement Ack")
+	}
+	if session1.IsClosed() {
+		t.Fatal("incumbent carrier session was closed despite failed replacement Ack")
+	}
+	if err := incumbent.activate(); err != nil {
+		t.Fatalf("incumbent carrier refused new stream after failed replacement Ack: %v", err)
+	}
+	incumbent.release()
+
+	// A subsequent replacement whose Ack succeeds must still take over and drain C1.
+	client3, peer3 := net.Pipe()
+	defer client3.Close() //nolint:errcheck // test pipe cleanup.
+	defer peer3.Close()   //nolint:errcheck // test pipe cleanup.
+	session3 := newCloseTrackingSession()
+	defer func() { _ = session3.Close() }()
+	served.Go(func() {
+		s.serveCarrierSession(ctx, peer3, session3, VerifiedCarrier{ID: "srv", Hostnames: []string{"a.example"}})
+	})
+	if f := readFrameWithin(t, client3); f.Type != protocol.FrameAck {
+		t.Fatalf("replacement frame = %#v, want ack", f)
+	}
+	replacement := waitActiveCarrier(t, s, "a.example", session3)
+	if replacement == incumbent {
+		t.Fatal("successful replacement did not take over a.example")
+	}
+	if !incumbent.isDraining() {
+		t.Fatal("incumbent carrier was not drained after successful replacement Ack")
+	}
+	waitClosed(t, session1, 2*time.Second, "idle incumbent carrier did not close after successful replacement Ack")
 }
