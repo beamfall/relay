@@ -60,7 +60,12 @@ for _, h in ipairs(expired) do
   total = total - tonumber(redis.call('HGET', KEYS[1], field) or '0')
   redis.call('HDEL', KEYS[1], field)
 end
-if #expired > 0 then redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', cutoff - 1) end
+if #expired > 0 then
+  redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', cutoff - 1)
+  if redis.call('EXISTS', KEYS[1]) == 1 then
+    redis.call('HSET', KEYS[1], 'total', total)
+  end
+end
 if record_hour < cutoff then return total end
 local field = 'b:' .. record_hour
 redis.call('HINCRBY', KEYS[1], field, ARGV[2])
