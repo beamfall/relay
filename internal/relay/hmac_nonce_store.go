@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -228,13 +229,8 @@ func (s *FileHMACNonceStore) initialize() error {
 	if walToken != "" {
 		state.WALToken = walToken
 	}
-	if err := s.writeStateInRoot(root, state); err != nil {
+	if err := s.persistSnapshotAndWALTokenInRoot(root, state, state.WALToken); err != nil {
 		return err
-	}
-	if state.WALToken != "" {
-		if err := s.writeWALTokenInRoot(root, state.WALToken); err != nil {
-			return err
-		}
 	}
 	if err := s.removeWALLocked(root); err != nil {
 		return err
@@ -448,15 +444,9 @@ func (s *FileHMACNonceStore) compactWithNewNonceLocked(root *os.Root, nonce stri
 	}
 	next[nonce] = expiryUnixNano
 	snapWALToken := s.walToken
-	if err := s.writeStateInRoot(root, fileHMACNonceState{Version: 1, Nonces: next}); err != nil {
+	if err := s.persistSnapshotAndWALTokenInRoot(root, fileHMACNonceState{Version: 1, Nonces: next}, snapWALToken); err != nil {
 		s.hydrated = false
 		return err
-	}
-	if snapWALToken != "" {
-		if err := s.writeWALTokenInRoot(root, snapWALToken); err != nil {
-			s.hydrated = false
-			return err
-		}
 	}
 	if err := s.removeWALLocked(root); err != nil {
 		s.hydrated = false
@@ -896,7 +886,8 @@ func (s *FileHMACNonceStore) readStateInRoot(root *os.Root) (fileHMACNonceState,
 	if state.Version != 1 || state.Nonces == nil {
 		return fileHMACNonceState{}, errors.New("decode hmac nonce store: unsupported state")
 	}
-	if sidecarToken, err := s.readWALTokenInRoot(root); err != nil {
+	snapHash := sha256.Sum256(raw)
+	if sidecarToken, err := s.readWALTokenInRoot(root, hex.EncodeToString(snapHash[:])); err != nil {
 		return fileHMACNonceState{}, err
 	} else if sidecarToken != "" {
 		state.WALToken = sidecarToken
@@ -904,7 +895,20 @@ func (s *FileHMACNonceStore) readStateInRoot(root *os.Root) (fileHMACNonceState,
 	return state, nil
 }
 
-func (s *FileHMACNonceStore) readWALTokenInRoot(root *os.Root) (string, error) {
+func isLowerHex64(s string) bool {
+	if len(s) != sha256.Size*2 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *FileHMACNonceStore) readWALTokenInRoot(root *os.Root, actualSnapHashHex string) (string, error) {
 	f, err := root.OpenFile(s.walTokenName, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if errors.Is(err, os.ErrNotExist) {
 		return "", nil
@@ -920,20 +924,44 @@ func (s *FileHMACNonceStore) readWALTokenInRoot(root *os.Root) (string, error) {
 	if !info.Mode().IsRegular() {
 		return "", errors.New("hmac nonce wal token must be a regular file")
 	}
-	raw, err := io.ReadAll(io.LimitReader(f, int64(hmacNonceBytes*2)+2))
+	const maxWALTokenBytes = 128
+	raw, err := io.ReadAll(io.LimitReader(f, maxWALTokenBytes+1))
 	if err != nil {
 		return "", fmt.Errorf("read hmac nonce wal token: %w", err)
 	}
-	token := strings.TrimSpace(string(raw))
-	if !validHMACNonce(token) {
+	if len(raw) > maxWALTokenBytes {
+		return "", errors.New("decode hmac nonce wal token: exceeds byte limit")
+	}
+	fields := strings.Fields(string(raw))
+	switch len(fields) {
+	case 1:
+		// Legacy sidecar format without a snapshot hash binding.
+		if !validHMACNonce(fields[0]) {
+			return "", errors.New("decode hmac nonce wal token: invalid token")
+		}
+		return fields[0], nil
+	case 2:
+		if !validHMACNonce(fields[0]) || !isLowerHex64(fields[1]) {
+			return "", errors.New("decode hmac nonce wal token: invalid token")
+		}
+		// If the hash does not match the snapshot currently on disk, a crash
+		// occurred after writing the marker and before renaming the new
+		// snapshot; the WAL is still live and must be replayed.
+		if fields[1] != actualSnapHashHex {
+			return "", nil
+		}
+		return fields[0], nil
+	default:
 		return "", errors.New("decode hmac nonce wal token: invalid token")
 	}
-	return token, nil
 }
 
-func (s *FileHMACNonceStore) writeWALTokenInRoot(root *os.Root, token string) error {
+func (s *FileHMACNonceStore) writeWALTokenInRoot(root *os.Root, token, snapHashHex string) error {
 	if !validHMACNonce(token) {
 		return errors.New("invalid hmac nonce wal token")
+	}
+	if !isLowerHex64(snapHashHex) {
+		return errors.New("invalid hmac nonce wal token snapshot hash")
 	}
 	var randBytes [16]byte
 	if _, err := rand.Read(randBytes[:]); err != nil {
@@ -946,7 +974,7 @@ func (s *FileHMACNonceStore) writeWALTokenInRoot(root *os.Root, token string) er
 	}
 	defer func() { _ = root.Remove(tmpName) }()
 
-	_, writeErr := io.WriteString(tmp, token+"\n")
+	_, writeErr := io.WriteString(tmp, token+" "+snapHashHex+"\n")
 	syncErr := tmp.Sync()
 	closeErr := tmp.Close()
 	if writeErr != nil {
@@ -1057,7 +1085,47 @@ func (s *FileHMACNonceStore) writeState(state fileHMACNonceState) error {
 	return s.writeStateInRoot(root, state)
 }
 
+func (s *FileHMACNonceStore) marshalSnapshot(state fileHMACNonceState) ([]byte, error) {
+	// Never emit wal_token in the JSON snapshot so older decoders (which reject
+	// unknown fields) can still read the snapshot before and after compaction.
+	persisted := fileHMACNonceState{Version: state.Version, Nonces: state.Nonces}
+	if persisted.Nonces == nil {
+		persisted.Nonces = map[string]int64{}
+	}
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(persisted); err != nil {
+		return nil, fmt.Errorf("encode hmac nonce store: %w", err)
+	}
+	return buf.Bytes(), nil
+}
+
+func (s *FileHMACNonceStore) persistSnapshotAndWALTokenInRoot(root *os.Root, state fileHMACNonceState, walToken string) error {
+	snapBytes, err := s.marshalSnapshot(state)
+	if err != nil {
+		return err
+	}
+	// Write and fsync the hash-bound marker BEFORE renaming the snapshot so a
+	// crash between snapshot rename and WAL removal can safely discard the
+	// superseded WAL (hash matches), while a crash before snapshot rename
+	// safely replays the live WAL (hash mismatch).
+	if walToken != "" {
+		snapHash := sha256.Sum256(snapBytes)
+		if err := s.writeWALTokenInRoot(root, walToken, hex.EncodeToString(snapHash[:])); err != nil {
+			return err
+		}
+	}
+	return s.writeStateBytesInRoot(root, snapBytes)
+}
+
 func (s *FileHMACNonceStore) writeStateInRoot(root *os.Root, state fileHMACNonceState) error {
+	snapBytes, err := s.marshalSnapshot(state)
+	if err != nil {
+		return err
+	}
+	return s.writeStateBytesInRoot(root, snapBytes)
+}
+
+func (s *FileHMACNonceStore) writeStateBytesInRoot(root *os.Root, snapBytes []byte) error {
 	var randBytes [16]byte
 	if _, err := rand.Read(randBytes[:]); err != nil {
 		return fmt.Errorf("create hmac nonce store temp name: %w", err)
@@ -1069,17 +1137,11 @@ func (s *FileHMACNonceStore) writeStateInRoot(root *os.Root, state fileHMACNonce
 	}
 	defer func() { _ = root.Remove(tmpName) }()
 
-	// Never emit wal_token in the JSON snapshot so older decoders (which reject
-	// unknown fields) can still read the snapshot before and after compaction.
-	persisted := fileHMACNonceState{Version: state.Version, Nonces: state.Nonces}
-	if persisted.Nonces == nil {
-		persisted.Nonces = map[string]int64{}
-	}
-	encodeErr := json.NewEncoder(tmp).Encode(persisted)
+	_, writeErr := tmp.Write(snapBytes)
 	syncErr := tmp.Sync()
 	closeErr := tmp.Close()
-	if encodeErr != nil {
-		return fmt.Errorf("encode hmac nonce store: %w", encodeErr)
+	if writeErr != nil {
+		return fmt.Errorf("encode hmac nonce store: %w", writeErr)
 	}
 	if syncErr != nil {
 		return fmt.Errorf("sync hmac nonce store: %w", syncErr)

@@ -720,3 +720,100 @@ func TestFileHMACNonceStoreSnapshotCompatAndSnapshotSync(t *testing.T) {
 		t.Fatalf("post-compaction snapshot JSON must not emit wal_token: %s", string(raw))
 	}
 }
+
+func TestFileHMACNonceStoreCrashBeforeSnapshotRenameReplaysWAL(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hmac-nonces.json")
+	store, err := NewFileHMACNonceStoreWithCapacity(path, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.compactThreshold = 100
+	now := time.Now()
+	exp := now.Add(time.Minute)
+	walNonce := strings.Repeat("aa", hmacNonceBytes)
+	if ok, err := store.Admit(context.Background(), walNonce, exp, now); err != nil || !ok {
+		t.Fatalf("admit walNonce = %t, %v", ok, err)
+	}
+	// Simulate crashing after writing .wal.token bound to the next snapshot's
+	// hash, but BEFORE renaming the new snapshot over the old one on disk.
+	walTokenRaw, err := os.ReadFile(path + ".wal")
+	if err != nil {
+		t.Fatalf("read WAL: %v", err)
+	}
+	firstLine, _, _ := strings.Cut(string(walTokenRaw), "\n")
+	token := strings.TrimPrefix(firstLine, walHeaderPrefix)
+	futureHash := strings.Repeat("0", 64)
+	if err := os.WriteFile(path+".wal.token", []byte(token+" "+futureHash+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := NewFileHMACNonceStoreWithCapacity(path, 10)
+	if err != nil {
+		t.Fatalf("reopen after pre-rename crash: %v", err)
+	}
+	// Hash mismatch must ignore the premature .wal.token and replay the WAL.
+	if ok, err := reopened.Admit(context.Background(), walNonce, exp, now); err != nil || ok {
+		t.Fatalf("replay walNonce after pre-rename crash = %t, %v; want false, nil", ok, err)
+	}
+}
+
+func TestFileHMACNonceStoreCrashAfterSnapshotRenameAtCapacity(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hmac-nonces.json")
+	token := strings.Repeat("cd", hmacNonceBytes)
+	now := time.Now()
+	liveExp := now.Add(time.Minute).UnixNano()
+	expiredExp := now.Add(-time.Hour).UnixNano()
+
+	store, err := NewFileHMACNonceStoreWithCapacity(path, MaxNonceStoreCapacity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	full := fileHMACNonceState{
+		Version: 1,
+		Nonces:  make(map[string]int64, MaxNonceStoreCapacity),
+	}
+	for i := 0; i < MaxNonceStoreCapacity; i++ {
+		full.Nonces[fmt.Sprintf("%032x", i)] = liveExp
+	}
+	root, err := store.openRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.persistSnapshotAndWALTokenInRoot(root, full, token); err != nil {
+		_ = root.Close()
+		t.Fatal(err)
+	}
+	_ = root.Close()
+
+	// Snapshot JSON must stay free of wal_token for legacy readers.
+	snapRaw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(snapRaw), "wal_token") {
+		t.Fatalf("snapshot JSON unexpectedly contains wal_token")
+	}
+
+	// Simulate crash after snapshot rename and before WAL removal: the old WAL
+	// still holds an expired nonce that would push cardinality over the limit
+	// if replayed.
+	extraExpired := strings.Repeat("ee", hmacNonceBytes)
+	walContent := walHeaderPrefix + token + "\n" + extraExpired + " " + strconv.FormatInt(expiredExp, 10) + "\n"
+	if err := os.WriteFile(path+".wal", []byte(walContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := NewFileHMACNonceStoreWithCapacity(path, MaxNonceStoreCapacity)
+	if err != nil {
+		t.Fatalf("reopen after post-rename crash at capacity failed: %v", err)
+	}
+	if _, err := os.Stat(path + ".wal"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected superseded WAL removed on recovery, got err=%v", err)
+	}
+	if got := reopened.fill(now).Entries; got != MaxNonceStoreCapacity {
+		t.Fatalf("recovered fill entries = %d, want %d", got, MaxNonceStoreCapacity)
+	}
+	if ok, err := reopened.Admit(context.Background(), fmt.Sprintf("%032x", 0), now.Add(time.Minute), now); err != nil || ok {
+		t.Fatalf("live snapshot nonce replay = %t, %v; want false, nil", ok, err)
+	}
+}
