@@ -237,7 +237,7 @@ func (i *Installation) stageFile(path string, contents []byte, mode os.FileMode,
 	if err = errors.Join(err, temp.Close()); err != nil {
 		return "", fmt.Errorf("write %s: %w", path, err)
 	}
-	if err := i.host.Chown(temp.Name(), uid, gid); err != nil {
+	if err = i.host.Chown(temp.Name(), uid, gid); err != nil {
 		return "", fmt.Errorf("set the owner of %s: %w", path, err)
 	}
 	return temp.Name(), nil
