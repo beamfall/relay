@@ -1,7 +1,5 @@
-GOCACHE ?= $(CURDIR)/.cache/go-build
-GOMODCACHE ?= $(CURDIR)/.cache/go-mod
 GOLANGCI_LINT_CACHE := $(CURDIR)/.cache/golangci-lint
-GOENV := GOCACHE=$(GOCACHE) GOMODCACHE=$(GOMODCACHE) GOLANGCI_LINT_CACHE=$(GOLANGCI_LINT_CACHE)
+GOENV := $(if $(GOCACHE),GOCACHE=$(GOCACHE) )$(if $(GOMODCACHE),GOMODCACHE=$(GOMODCACHE) )GOLANGCI_LINT_CACHE=$(GOLANGCI_LINT_CACHE)
 
 # Coverage floor (ADR-0121 §4). Baseline measured at 73%; floor set at 70%.
 COVERAGE_FLOOR ?= 70
@@ -152,12 +150,13 @@ gen-vectors:
 # regenerating (regen was blind), or the contract moved (internal/protocol or
 # the token spec) without updating the committed vectors via `make gen-vectors`.
 verify-vectors:
-	@tmp=$$(mktemp); \
-	trap 'rm -f "$$tmp"' EXIT; \
+	@tmp=$$(mktemp); bin=$$(mktemp); \
+	trap 'rm -f "$$tmp" "$$bin"' EXIT; \
+	$(GOENV) go build -o "$$bin" ./cmd/gen-vectors || exit 1; \
 	status=0; \
 	for pair in $(VECTOR_SETS); do \
 	  golden=$${pair#*=}; \
-	  $(GOENV) go run ./cmd/gen-vectors -set "$${pair%%=*}" > "$$tmp" || exit 1; \
+	  "$$bin" -set "$${pair%%=*}" > "$$tmp" || exit 1; \
 	  if ! diff -u "$$golden" "$$tmp" >/dev/null 2>&1; then \
 	    echo "FAIL: $$golden is stale — regen was blind or the contract moved."; \
 	    echo "Run 'make gen-vectors' and commit the result if the change is intentional."; \
