@@ -2498,6 +2498,9 @@ func (r *registry) registerLocked(c *carrier, hostnames []string, immediate bool
 		if existing != nil && existing != c && existing.id == c.id {
 			existing.beginDrain()
 		}
+		if p := r.pending[host]; p != nil && p != c {
+			delete(r.pending, host)
+		}
 		r.byHost[host] = c
 		activeHosts = append(activeHosts, host)
 		accepted = append(accepted, host)

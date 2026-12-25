@@ -378,4 +378,41 @@ func TestCommitPendingRejectsOverlappingDrainedAndReplacedClaims(t *testing.T) {
 			t.Fatal("c1 was drained despite keeping b.example")
 		}
 	})
+
+	t.Run("active assignment after incumbent disconnect clears older pending claim", func(t *testing.T) {
+		r := newRegistry()
+		c0Session := newCloseTrackingSession()
+		c0 := &carrier{id: "srv", session: c0Session}
+		c1 := &carrier{id: "srv", session: newCloseTrackingSession()}
+		c2 := &carrier{id: "srv", session: newCloseTrackingSession()}
+
+		r.registerPending(c0, []string{"a.example"})
+		if !r.commitPending(c0) {
+			t.Fatal("c0 commit failed")
+		}
+		// C1 reserves a.example while C0 is still live.
+		r.registerPending(c1, []string{"a.example"})
+		// C0 disconnects, so a.example becomes free for active assignment.
+		_ = c0Session.Close()
+		// C2 claims the free host actively and commits before C1 finishes.
+		r.registerPending(c2, []string{"a.example"})
+		if !r.commitPending(c2) {
+			t.Fatal("c2 commit failed")
+		}
+
+		// C1's delayed commit must not steal a.example back or drain C2.
+		if r.commitPending(c1) {
+			t.Fatal("stale pending c1 commit succeeded after c2 took active route")
+		}
+		if got := r.lookup("a.example"); got != c2 {
+			t.Fatalf("lookup(a.example) = %p, want c2 %p", got, c2)
+		}
+		if c2.isDraining() {
+			t.Fatal("c2 was drained by stale pending c1 commit")
+		}
+		if err := c2.activate(); err != nil {
+			t.Fatalf("c2 refused stream after stale pending c1 commit: %v", err)
+		}
+		c2.release()
+	})
 }
