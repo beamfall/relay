@@ -135,6 +135,7 @@ func TestBuildRelayConfigHonorsPublicPeekHardening(t *testing.T) {
 	cfg := buildRelayConfig(relaydFlags{
 		maxPublicConnsPerIP:    8,
 		maxStreamsPerCarrierIP: 2,
+		maxStreamsPerIP:        6,
 		publicPeekTimeout:      2 * time.Second,
 	})
 	if cfg.MaxPublicConnsPerIP != 8 {
@@ -142,6 +143,9 @@ func TestBuildRelayConfigHonorsPublicPeekHardening(t *testing.T) {
 	}
 	if cfg.MaxStreamsPerIPPerCarrier != 2 {
 		t.Fatalf("MaxStreamsPerIPPerCarrier = %d, want 2 (operator override must be honored)", cfg.MaxStreamsPerIPPerCarrier)
+	}
+	if cfg.MaxStreamsPerIP != 6 {
+		t.Fatalf("MaxStreamsPerIP = %d, want 6 (operator override must be honored)", cfg.MaxStreamsPerIP)
 	}
 	if cfg.PublicPeekTimeout != 2*time.Second {
 		t.Fatalf("PublicPeekTimeout = %v, want 2s (operator override must be honored)", cfg.PublicPeekTimeout)

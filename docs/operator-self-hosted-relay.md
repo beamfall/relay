@@ -35,6 +35,7 @@ missing row as a doc bug, not a flag to skip.
 | `--disable-reach-probe` | `RELAYD_DISABLE_REACH_PROBE` | `false` | disable the `SurfaceReachProbe` dial-back capability |
 | `--hmac-nonce-store` | `RELAYD_HMAC_NONCE_STORE` | `/var/lib/beamfall-relay/hmac-nonces.json` | hmac mode only: persistent replay-state file |
 | `--hmac-nonce-store-capacity` | `RELAYD_HMAC_NONCE_STORE_CAPACITY` | `259200` | hmac mode only: live replay nonces held before new carrier dials are refused (fail closed); accepted range `1`–`1000000`; see "Replay Nonce Store Sizing" |
+| `--hmac-nonce-snapshot-sync` | `RELAYD_HMAC_NONCE_SNAPSHOT_SYNC` | `false` | hmac mode only: compact every admission into the JSON snapshot instead of WAL-only appends (enable during rolling upgrades while older replicas that do not read `.wal` share the path) |
 | `--servers-file` | `RELAYD_SERVERS_FILE` | *(empty)* | JSON file listing each home server's hostname with its own secret, mode `0600`, as written by `beamfall-relay add-server`. Changes apply within seconds, without a restart. Replaces `--token-file` and `--hostnames` and cannot be combined with them; see "One Secret per Home" |
 | `--hostnames` | `RELAYD_HOSTNAMES` | *(empty; required with a shared token)* | comma-separated hostnames this relay accepts with the shared token |
 | `--max-public-conns` | `RELAYD_MAX_PUBLIC_CONNS` | `1024` | global concurrent public-connection cap; `0` uses the default |
@@ -42,6 +43,7 @@ missing row as a doc bug, not a flag to skip.
 | `--stream-memory-budget-bytes` | `RELAYD_STREAM_MEMORY_BUDGET_BYTES` | `335544320` (320 MiB) | memory relayed streams may buffer in total. The relay carries at most budget ÷ per-stream cost streams at once, across all homes, and refuses the rest; the cost is twice `--yamux-stream-window-bytes` (8 MiB at the default), or the 8 MiB QUIC stream window if larger and the QUIC carrier is on. 40 streams at the defaults. Keep the host memory limit at least 128 MiB above it; `0` uses the default |
 | `--client-write-stall-timeout` | `RELAYD_CLIENT_WRITE_STALL_TIMEOUT` | `5m` | close a stream whose public client accepts no bytes for this long while the relay holds data for it. A client that takes any bytes inside the period keeps its stream, so a slow or briefly paused player is not cut; `0` uses the default |
 | `--max-streams-per-ip-per-carrier` | `RELAYD_MAX_STREAMS_PER_IP_PER_CARRIER` | one quarter of `--stream-cap`, min 1 | per-source-prefix, per-carrier concurrent-stream cap; `0` uses the derived default |
+| `--max-streams-per-ip` | `RELAYD_MAX_STREAMS_PER_IP` | one quarter of the stream memory budget's stream limit, min 1 | per-source-prefix concurrent-stream cap across all carriers; `0` uses the derived default |
 | `--public-peek-timeout` | `RELAYD_PUBLIC_PEEK_TIMEOUT` | `3s` | how long the public listener waits to read a ClientHello before closing; `0` uses the default |
 | `--max-carrier-conns` | `RELAYD_MAX_CARRIER_CONNS` | `256` | max authenticated carrier sessions; a connection takes a slot only after its token verifies. Core rotates its carrier every two minutes and the old one stays until its streams drain, so size this for at least **twice** the number of home servers (the default fits about 128 carriers; the 40 streams of the default `--stream-memory-budget-bytes` are shared by all of them and are usually the limit you reach first). Long streams can keep up to 8 slots per home server: 4 current plus 4 draining, after which the oldest draining carrier and its streams are closed. Over the cap an authenticated carrier is refused with `"over capacity"` and retries; `0` uses the default |
 | `--max-pending-carrier-conns` | `RELAYD_MAX_PENDING_CARRIER_CONNS` | `64` | max carrier connections not yet authenticated (in handshake back-off or the handshake itself). When the budget is full a new connection is admitted and the oldest pending connection of the source holding the most is closed, so idle connections cannot keep a valid carrier out; a connection that sends no hello is closed after 5 s. `0` uses the default |
@@ -399,9 +401,13 @@ at the fleet-wide dial rate and drains as the retention window ends.
   carrier dials/s across all instances before the default fills.
 - To resize: capacity = retention seconds × peak fleet-wide dials/s × 1.5. Startup fails
   outside `1`–`1000000`. Set the same value on every instance sharing `--hmac-nonce-store`.
-- The file store rewrites its whole state file on every admission (about 56 bytes per live entry),
-  so a large, busy store costs proportionally more I/O per dial. Deployments sustaining hundreds of
-  dials per second should implement `HMACNonceStore` on a transactional database instead.
+- By default, the file store appends and fsyncs one short line (up to 54 bytes) to a sidecar `.wal`
+  file on each admission and compacts into the JSON snapshot (about 56 bytes per live entry) on
+  reopen, after capacity sweeps, every 1,024 WAL entries, when the WAL reaches its size cap, or at
+  most once every 30 seconds once entries expire. Full snapshot rewrites on every admission apply only
+  when `--hmac-nonce-snapshot-sync` (`RELAYD_HMAC_NONCE_SNAPSHOT_SYNC`) is enabled (for rolling
+  upgrades while older replicas that do not read `.wal` share the path). Deployments sustaining
+  hundreds of dials per second should implement `HMACNonceStore` on a transactional database instead.
 - Lowering the capacity below the current live entry count does not fail startup: new dials are
   refused and the fill ratio reads above `1` until enough entries expire.
 
@@ -940,9 +946,11 @@ partial batches stay in memory and only full 1 MiB batches are written to the ou
 Before Redis receives a batch, the relay durably appends it to the local outbox with a stable
 batch id and relay-recorded creation hour: one newline-terminated log entry, written and fsynced
 before the append reports success. The outbox file is a base state object followed by those
-entries (outbox format version 2), periodically compacted back to a single object through a
-same-directory rename. A clean shutdown compacts it once more, to a single version-1 object with no
-entries, the only shape that relay builds from before the append log can read. If an
+entries (outbox format version 3, paired with Redis `:batches:v2` dedup keys), periodically compacted
+back to a single object through a same-directory rename. A clean shutdown compacts it once more:
+when no records remain it writes a single version-1 object with no entries (accepted by earlier
+relay builds); when pending records remain it keeps version 3 so older builds checking only legacy
+`:batches` refuse startup rather than double-counting commits made to `:batches:v2`. If an
 append fails part-way (for example, a full disk), the relay truncates the file back to its length
 before that append, keeps the batch in memory, and holds readiness red until restart; on restart
 an unterminated final entry is discarded, because its append never reported success, while a
@@ -961,15 +969,16 @@ its record limit (8192 batches), readiness turns red and stays red until replay 
 limit minus a 1/64 band (under 8064 records), so readiness does not flip with each batch while the
 outbox sits at the limit; admission of new batches still follows the limit alone.
 
-**Outbox rollback rule: clean shutdown first.** Before downgrading to a relay build that predates
-the append-log outbox, stop the running relay cleanly (SIGTERM or SIGINT, then wait for the
-process to exit) so it leaves the single version-1 object. A crash, a `SIGKILL`, or a shutdown
-after an outbox write failure (readiness already red) leaves the version-2 file with its entries;
-the older build refuses that file at startup (`unsupported state` or `trailing state data`) and
-fails closed without dropping any record. To recover, start the current build once on the same
-file, which replays every record, stop it cleanly, and then start the older build. A clean
-shutdown whose final compaction fails logs `fair_use_outbox_close_failed` and needs the same
-recovery. Upgrading needs no step: current builds read version-1 files.
+**Outbox rollback rule: clean shutdown and drain first.** Before downgrading to a relay build that
+predates `:batches:v2` dedup (or the append-log outbox), stop the running relay cleanly (SIGTERM or
+SIGINT, then wait for the process to exit) with the outbox drained so it leaves the single empty
+version-1 object. A crash, a `SIGKILL`, a shutdown with pending records, or a shutdown after an
+outbox write failure (readiness already red) leaves the version-3 file; older builds refuse that
+file at startup (`unsupported state` or `trailing state data`) and fail closed without dropping or
+double-counting any record. To recover, start the current build once on the same file, let it
+replay every record, stop it cleanly, and then start the older build. A clean shutdown whose final
+compaction fails logs `fair_use_outbox_close_failed` and needs the same recovery. Upgrading needs
+no step: current builds read version-1 and version-2 files.
 
 Redis `TIME` remains authoritative for the rolling-window cutoff; both the initial write and a
 delayed outbox replay retain the batch's original relay-recorded hour. Keep Relay and Redis host

@@ -45,7 +45,7 @@ func TestPersistedSchemaHasNoCirclePairEdge(t *testing.T) {
 		{"fair-use outbox log entry", reflect.TypeOf(fairUseOutboxLogEntry{}),
 			[]string{"op", "record", "batch_id", "tunnel_digest", "bytes", "created_at", "expires_at"}},
 		{"hmac nonce store state", reflect.TypeOf(fileHMACNonceState{}),
-			[]string{"version", "nonces"}},
+			[]string{"version", "nonces", "wal_token"}},
 	}
 	for _, s := range surfaces {
 		t.Run(s.name, func(t *testing.T) {
@@ -153,7 +153,7 @@ func TestRedisKeyspaceHasNoPairEdgeAndDrainsAfterRetention(t *testing.T) {
 	for _, id := range ids {
 		digests[fairUseTunnelDigest(id)] = true
 	}
-	suffixes := map[string]bool{"bytes": true, "hours": true, "leases": true, "batches": true}
+	suffixes := map[string]bool{"bytes": true, "hours": true, "leases": true, "batches:v2": true}
 	keys := backend.Keys()
 	if len(keys) == 0 {
 		t.Fatal("expected fair-use keys")
@@ -163,23 +163,24 @@ func TestRedisKeyspaceHasNoPairEdgeAndDrainsAfterRetention(t *testing.T) {
 		if !ok {
 			t.Fatalf("key %q is outside the fair-use prefix", key)
 		}
-		parts := strings.Split(rest, ":")
-		if len(parts) != 2 || !digests[parts[0]] || !suffixes[parts[1]] {
+		digest, suffix, ok := strings.Cut(rest, ":")
+		if !ok || !digests[digest] || !suffixes[suffix] {
 			t.Fatalf("key %q is not <single tunnel digest>:<fixed suffix>", key)
 		}
-		assertNoPairVocabulary(t, "redis key suffix", []string{parts[1]})
+		assertNoPairVocabulary(t, "redis key suffix", []string{suffix})
 	}
 	// Every member of every structure is opaque: byte counters per hour,
 	// numeric hours, random lease IDs and the caller's batch IDs. None may
 	// carry a second identifier.
 	batches := map[string]bool{"a-batch": true, "b-batch": true}
 	for _, key := range keys {
-		suffix := key[strings.LastIndexByte(key, ':')+1:]
+		rest, _ := strings.CutPrefix(key, store.prefix)
+		_, suffix, _ := strings.Cut(rest, ":")
 		var members []string
 		switch suffix {
-		case "bytes", "batches":
+		case "bytes":
 			members, _ = backend.HKeys(key)
-		case "hours", "leases":
+		case "hours", "leases", "batches:v2":
 			members, _ = backend.ZMembers(key)
 		}
 		if len(members) == 0 {
@@ -195,7 +196,7 @@ func TestRedisKeyspaceHasNoPairEdgeAndDrainsAfterRetention(t *testing.T) {
 				ok = isDecimal(m)
 			case "leases":
 				ok = validLowerHex(m, 32)
-			case "batches":
+			case "batches:v2":
 				ok = batches[m]
 			}
 			if !ok {

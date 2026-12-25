@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -17,6 +18,10 @@ import (
 )
 
 const (
+	// FairUseAllowInsecureRedisEnv opts in to plaintext redis:// URLs for
+	// non-loopback fair-use Redis hosts when set to exactly "1".
+	FairUseAllowInsecureRedisEnv = "RELAYD_FAIR_USE_ALLOW_INSECURE_REDIS"
+
 	fairUseBatchBytes    = int64(1 << 20)
 	fairUseFlushInterval = 250 * time.Millisecond
 	fairUseLeaseTTL      = DefaultFairUseLeaseTTL
@@ -24,7 +29,33 @@ const (
 	fairUseFenceMargin   = DefaultFairUseFenceMargin
 	fairUseCopyChunkMax  = int64(32 * 1024)
 	fairUseCrashLossMax  = 2 * fairUseBatchBytes
+
+	// Production-tuned go-redis defaults applied when unset in the URL.
+	fairUseRedisDialTimeout     = 2 * time.Second
+	fairUseRedisReadTimeout     = 1500 * time.Millisecond
+	fairUseRedisWriteTimeout    = 1500 * time.Millisecond
+	fairUseRedisPoolTimeout     = 2 * time.Second
+	fairUseRedisMinIdleConns    = 2
+	fairUseRedisConnMaxIdleTime = 5 * time.Minute
+	fairUseRedisConnMaxLifetime = 30 * time.Minute
+	fairUseRedisMaxRetries      = 1
 )
+
+func fairUseAllowInsecureRedis(allow bool) bool {
+	return allow || os.Getenv(FairUseAllowInsecureRedisEnv) == "1"
+}
+
+func validateFairUseRedisURL(rawURL string, allowInsecure bool) error {
+	options, err := redis.ParseURL(rawURL)
+	if err != nil {
+		// Never repeat rawURL or any embedded credentials.
+		return errors.New("fair-use redis URL could not be parsed")
+	}
+	if plaintextRemoteRedis(options) && !allowInsecure {
+		return fmt.Errorf("redis fair-use store refuses plaintext redis:// URL to a non-loopback host; use rediss:// or set %s=1", FairUseAllowInsecureRedisEnv)
+	}
+	return nil
+}
 
 type sharedFairUseStore interface {
 	Add(context.Context, string, string, int64) (int64, error)
@@ -52,15 +83,28 @@ local hour = math.floor(now_sec / 3600)
 local cutoff = hour - tonumber(ARGV[3]) + 1
 local record_hour = tonumber(ARGV[4])
 if record_hour < 0 then record_hour = hour end
+-- Prune expired batch dedup entries strictly outside the rolling window so
+-- :batches:v2 stays bounded on continuously active tunnels while preserving
+-- exact-once outbox replay semantics across the full window.
+redis.call('ZREMRANGEBYSCORE', KEYS[3], '-inf', cutoff - 1)
 local expired = redis.call('ZRANGEBYSCORE', KEYS[2], '-inf', cutoff - 1)
 local total = tonumber(redis.call('HGET', KEYS[1], 'total') or '0')
-if redis.call('HEXISTS', KEYS[3], ARGV[1]) == 1 then return total end
-for _, h in ipairs(expired) do
-  local field = 'b:' .. h
-  total = total - tonumber(redis.call('HGET', KEYS[1], field) or '0')
-  redis.call('HDEL', KEYS[1], field)
-end
+if redis.call('ZSCORE', KEYS[3], ARGV[1]) ~= false then return total end
+if KEYS[4] and redis.call('EXISTS', KEYS[4]) == 1 and redis.call('HEXISTS', KEYS[4], ARGV[1]) == 1 then return total end
 if #expired > 0 then
+  for i = 1, #expired, 512 do
+    local j = math.min(i + 511, #expired)
+    local fields = {}
+    for k = i, j do
+      fields[#fields + 1] = 'b:' .. expired[k]
+    end
+    local vals = redis.call('HMGET', KEYS[1], unpack(fields))
+    for k = 1, #vals do
+      total = total - tonumber(vals[k] or '0')
+    end
+    redis.call('HDEL', KEYS[1], unpack(fields))
+  end
+  if total < 0 then total = 0 end
   redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', cutoff - 1)
   if redis.call('EXISTS', KEYS[1]) == 1 then
     redis.call('HSET', KEYS[1], 'total', total)
@@ -71,7 +115,7 @@ local field = 'b:' .. record_hour
 redis.call('HINCRBY', KEYS[1], field, ARGV[2])
 total = total + tonumber(ARGV[2])
 redis.call('HSET', KEYS[1], 'total', total)
-redis.call('HSET', KEYS[3], ARGV[1], 1)
+redis.call('ZADD', KEYS[3], record_hour, ARGV[1])
 redis.call('ZADD', KEYS[2], record_hour, record_hour)
 local remaining_hours = record_hour + tonumber(ARGV[3]) - hour + 1
 local ttl = remaining_hours * 3600 * 1000
@@ -93,12 +137,22 @@ local hour = math.floor(now_sec / 3600)
 local cutoff = hour - tonumber(ARGV[2]) + 1
 local expired = redis.call('ZRANGEBYSCORE', KEYS[2], '-inf', cutoff - 1)
 local total = tonumber(redis.call('HGET', KEYS[1], 'total') or '0')
-for _, h in ipairs(expired) do
-  local field = 'b:' .. h
-  total = total - tonumber(redis.call('HGET', KEYS[1], field) or '0')
-  redis.call('HDEL', KEYS[1], field)
+if #expired > 0 then
+  for i = 1, #expired, 512 do
+    local j = math.min(i + 511, #expired)
+    local fields = {}
+    for k = i, j do
+      fields[#fields + 1] = 'b:' .. expired[k]
+    end
+    local vals = redis.call('HMGET', KEYS[1], unpack(fields))
+    for k = 1, #vals do
+      total = total - tonumber(vals[k] or '0')
+    end
+    redis.call('HDEL', KEYS[1], unpack(fields))
+  end
+  if total < 0 then total = 0 end
+  redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', cutoff - 1)
 end
-if #expired > 0 then redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', cutoff - 1) end
 redis.call('HSET', KEYS[1], 'total', total)
 redis.call('ZREMRANGEBYSCORE', KEYS[3], '-inf', now_ms)
 local cap = tonumber(ARGV[4])
@@ -125,22 +179,66 @@ return {1, now_ms}
 `)
 
 func newRedisFairUseStore(ctx context.Context, rawURL string, windowHours int64) (*redisFairUseStore, error) {
+	return newRedisFairUseStoreWithPolicy(ctx, rawURL, windowHours, fairUseAllowInsecureRedis(false))
+}
+
+func newRedisFairUseStoreWithPolicy(ctx context.Context, rawURL string, windowHours int64, allowInsecure bool) (*redisFairUseStore, error) {
 	if rawURL == "" {
 		return nil, errors.New("redis fair-use store requires a URL")
 	}
 	options, err := redis.ParseURL(rawURL)
 	if err != nil {
-		return nil, fmt.Errorf("parse fair-use redis URL: %w", err)
+		// Never repeat rawURL or any embedded credentials.
+		return nil, errors.New("fair-use redis URL could not be parsed")
+	}
+	plaintext := plaintextRemoteRedis(options)
+	if plaintext && !allowInsecure {
+		return nil, fmt.Errorf("redis fair-use store refuses plaintext redis:// URL to a non-loopback host; use rediss:// or set %s=1", FairUseAllowInsecureRedisEnv)
 	}
 	// Lease refreshes must respect the local fence even during socket I/O.
 	options.ContextTimeoutEnabled = true
+	applyFairUseRedisDefaults(options)
 	store := &redisFairUseStore{client: redis.NewClient(options), prefix: "beamfall:fairuse:", windowHours: windowHours}
-	store.plaintextRemote = plaintextRemoteRedis(options)
+	store.plaintextRemote = plaintext
 	if err := store.Ping(ctx); err != nil {
 		_ = store.client.Close()
 		return nil, fmt.Errorf("connect fair-use redis store: %w", err)
 	}
+	preloadFairUseScripts(ctx, store.client)
 	return store, nil
+}
+
+func applyFairUseRedisDefaults(options *redis.Options) {
+	if options.DialTimeout <= 0 {
+		options.DialTimeout = fairUseRedisDialTimeout
+	}
+	if options.ReadTimeout <= 0 {
+		options.ReadTimeout = fairUseRedisReadTimeout
+	}
+	if options.WriteTimeout <= 0 {
+		options.WriteTimeout = fairUseRedisWriteTimeout
+	}
+	if options.PoolTimeout <= 0 {
+		options.PoolTimeout = fairUseRedisPoolTimeout
+	}
+	if options.MinIdleConns <= 0 {
+		options.MinIdleConns = fairUseRedisMinIdleConns
+	}
+	if options.ConnMaxIdleTime <= 0 {
+		options.ConnMaxIdleTime = fairUseRedisConnMaxIdleTime
+	}
+	if options.ConnMaxLifetime <= 0 {
+		options.ConnMaxLifetime = fairUseRedisConnMaxLifetime
+	}
+	if options.MaxRetries == 0 {
+		options.MaxRetries = fairUseRedisMaxRetries
+	}
+}
+
+func preloadFairUseScripts(ctx context.Context, client *redis.Client) {
+	for _, script := range []*redis.Script{redisAddScript, redisReserveScript, redisRefreshScript} {
+		_ = script.Load(ctx, client).Err()
+	}
 }
 
 // plaintextRemoteRedis reports whether options dial a non-loopback Redis host
@@ -167,12 +265,18 @@ func (s *redisFairUseStore) keys(id string) (string, string, string, string) {
 
 func (s *redisFairUseStore) keysDigest(digest string) (string, string, string, string) {
 	base := s.prefix + digest
-	return base + ":bytes", base + ":hours", base + ":leases", base + ":batches"
+	return base + ":bytes", base + ":hours", base + ":leases", base + ":batches:v2"
+}
+
+func (s *redisFairUseStore) legacyBatchesKeyDigest(digest string) string {
+	return s.prefix + digest + ":batches"
 }
 
 func (s *redisFairUseStore) Add(ctx context.Context, id, batchID string, n int64) (int64, error) {
-	bytesKey, hoursKey, _, batchesKey := s.keys(id)
-	result, err := redisAddScript.Run(ctx, s.client, []string{bytesKey, hoursKey, batchesKey}, batchID, n, s.windowHours, -1).Int64()
+	digest := fairUseTunnelDigest(id)
+	bytesKey, hoursKey, _, batchesKey := s.keysDigest(digest)
+	legacyKey := s.legacyBatchesKeyDigest(digest)
+	result, err := redisAddScript.Run(ctx, s.client, []string{bytesKey, hoursKey, batchesKey, legacyKey}, batchID, n, s.windowHours, -1).Int64()
 	s.mark(err)
 	return result, err
 }
@@ -182,8 +286,9 @@ func (s *redisFairUseStore) AddDigestAt(ctx context.Context, digest, batchID str
 		return 0, errors.New("invalid fair-use tunnel digest")
 	}
 	bytesKey, hoursKey, _, batchesKey := s.keysDigest(digest)
+	legacyKey := s.legacyBatchesKeyDigest(digest)
 	recordHour := createdAt.UTC().Unix() / int64(time.Hour/time.Second)
-	result, err := redisAddScript.Run(ctx, s.client, []string{bytesKey, hoursKey, batchesKey}, batchID, n, s.windowHours, recordHour).Int64()
+	result, err := redisAddScript.Run(ctx, s.client, []string{bytesKey, hoursKey, batchesKey, legacyKey}, batchID, n, s.windowHours, recordHour).Int64()
 	s.mark(err)
 	return result, err
 }

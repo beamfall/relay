@@ -38,6 +38,10 @@ type FairUseConfig struct {
 	Store      string
 	RedisURL   string
 	OutboxPath string
+	// AllowInsecureRedis permits plaintext redis:// URLs to non-loopback hosts.
+	// Without it (or RELAYD_FAIR_USE_ALLOW_INSECURE_REDIS=1), Validate and
+	// initialization fail closed.
+	AllowInsecureRedis bool
 	// LeaseTTL and FenceMargin size the redis-mode stream lease; zero selects
 	// DefaultFairUseLeaseTTL and DefaultFairUseFenceMargin.
 	LeaseTTL    time.Duration
@@ -153,6 +157,11 @@ func (cfg FairUseConfig) Validate() error {
 	case fairUseOutageBudget(leaseTTL, fenceMargin) <= 0:
 		return fmt.Errorf("fair-use lease TTL must exceed the fence margin plus two %s heartbeats", fairUseHeartbeat)
 	}
+	if cfg.Store == "redis" {
+		if err := validateFairUseRedisURL(cfg.RedisURL, fairUseAllowInsecureRedis(cfg.AllowInsecureRedis)); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -205,7 +214,7 @@ func newFairUseLimiterContext(ctx context.Context, cfg FairUseConfig, logger *sl
 		fenceMargin:       cfg.FenceMargin,
 	}
 	if cfg.Store == "redis" {
-		store, err := newRedisFairUseStore(ctx, cfg.RedisURL, limiter.windowHours)
+		store, err := newRedisFairUseStoreWithPolicy(ctx, cfg.RedisURL, limiter.windowHours, fairUseAllowInsecureRedis(cfg.AllowInsecureRedis))
 		if err != nil {
 			cancel()
 			return nil, err

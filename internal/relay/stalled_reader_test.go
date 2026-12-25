@@ -291,6 +291,7 @@ func TestStalledReadersStayInsideStreamMemoryBudget(t *testing.T) {
 		StreamCap:                 1024,
 		MaxPublicConnsPerIP:       1024,
 		MaxStreamsPerIPPerCarrier: 1024,
+		MaxStreamsPerIP:           1024,
 	})
 	// startRelay turns the QUIC carrier on, so the limit counts its window.
 	limit := relay.StreamMemoryStreamLimit(budget, 0, true)

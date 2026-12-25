@@ -5,20 +5,42 @@ import (
 	"net"
 )
 
+var awsEC2MetadataIPv6 = mustParseCIDR("fd00:ec2::/32")
+
+func mustParseCIDR(s string) *net.IPNet {
+	_, ipNet, err := net.ParseCIDR(s)
+	if err != nil {
+		panic(err)
+	}
+	return ipNet
+}
+
+func isPrivateNonMetadata(ip net.IP) bool {
+	if !ip.IsPrivate() {
+		return false
+	}
+	// AWS EC2's IPv6 metadata/instance-local range (IMDSv2, DNS, NTP) falls
+	// inside ULA fc00::/7 so net.IP.IsPrivate returns true for it.
+	if awsEC2MetadataIPv6.Contains(ip) {
+		return false
+	}
+	return true
+}
+
 // AdminExposureCheck classifies a "host:port" admin listener address
-// (e.g. --admin-addr) as loopback/private, unparseable, or public, and
-// returns:
-//   - err non-nil: addr is bound to a non-local, non-private address and
-//     allowPublic is false. The caller must refuse to start (SECREV-RELAY-5:
-//     hard-fail by default; the operator must pass --admin-allow-public to
-//     opt in).
-//   - warning non-empty: addr could not be classified (unparseable
-//     host:port, or a hostname rather than a literal IP), so exposure can't
-//     be verified either way. This is advisory only, never a startup
+// (e.g. --admin-addr) as loopback/private, unparseable, hostname, or public,
+// and returns:
+//   - err non-nil: addr is bound to a non-local, non-private address (or a
+//     non-IP hostname, which cannot be proven local/private without a DNS
+//     lookup vulnerable to rebinding/TOCTOU) and allowPublic is false. The
+//     caller must refuse to start (SECREV-RELAY-5 / L9a: hard-fail by default;
+//     the operator must pass --admin-allow-public to opt in).
+//   - warning non-empty: addr could not be parsed as host:port, so exposure
+//     can't be verified either way. This is advisory only, never a startup
 //     failure.
 //
-// Both are empty/nil when addr is "" (admin listener disabled), resolves to
-// loopback/private, or allowPublic is true. The admin endpoints (/healthz,
+// Both are empty/nil when addr is "" (admin listener disabled), is a literal
+// loopback/private IP, or allowPublic is true. The admin endpoints (/healthz,
 // /metrics) are aggregate-only per ADR-0103, so there is no per-user data
 // leak from broader exposure — but an operator could unknowingly expose them
 // beyond the intended local/private network.
@@ -40,11 +62,15 @@ func AdminExposureCheck(addr string, allowPublic bool) (warning string, err erro
 	}
 	ip := net.ParseIP(host)
 	if ip == nil {
-		// A hostname rather than a literal IP: can't classify loopback/private
-		// without a DNS lookup, so warn conservatively instead of hard-failing.
-		return fmt.Sprintf("admin listener %q uses a hostname, not a loopback/private literal; exposure cannot be verified as local-only", addr), nil
+		// A hostname rather than a literal IP cannot be proven loopback or
+		// private without DNS resolution (which is vulnerable to rebinding and
+		// TOCTOU), so fail closed unless --admin-allow-public is set.
+		if allowPublic {
+			return "", nil
+		}
+		return "", fmt.Errorf("admin listener %q uses a hostname, not a loopback or private IP literal; refusing to start without --admin-allow-public", addr)
 	}
-	if ip.IsLoopback() || ip.IsPrivate() {
+	if ip.IsLoopback() || isPrivateNonMetadata(ip) {
 		return "", nil
 	}
 	if allowPublic {

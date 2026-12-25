@@ -870,6 +870,212 @@ func TestPlaintextRemoteRedis(t *testing.T) {
 	}
 }
 
+func TestFairUseRefusesPlaintextRemoteRedisWithoutOptIn(t *testing.T) {
+	const remoteURL = "redis://user:canary-password@10.0.0.5:6379/0"
+	t.Setenv(FairUseAllowInsecureRedisEnv, "")
+
+	cfg := FairUseConfig{
+		Enabled:  true,
+		Store:    "redis",
+		RedisURL: remoteURL,
+	}
+	err := cfg.Validate()
+	if err == nil {
+		t.Fatal("Validate accepted plaintext remote redis:// URL without opt-in")
+	}
+	if strings.Contains(err.Error(), "canary-password") {
+		t.Fatalf("error leaked Redis credential: %q", err.Error())
+	}
+	if !strings.Contains(err.Error(), FairUseAllowInsecureRedisEnv) {
+		t.Fatalf("error should mention %s, got %q", FairUseAllowInsecureRedisEnv, err.Error())
+	}
+
+	if _, err := newFairUseLimiterContext(context.Background(), cfg, nil); err == nil {
+		t.Fatal("newFairUseLimiterContext accepted plaintext remote redis:// URL without opt-in")
+	}
+	if _, err := newRedisFairUseStore(context.Background(), remoteURL, 24); err == nil {
+		t.Fatal("newRedisFairUseStore accepted plaintext remote redis:// URL without opt-in")
+	}
+
+	// Only exact "1" unlocks via environment variable.
+	for _, v := range []string{"0", "true", "yes", " 1"} {
+		t.Setenv(FairUseAllowInsecureRedisEnv, v)
+		if err := cfg.Validate(); err == nil {
+			t.Fatalf("Validate accepted %s=%q", FairUseAllowInsecureRedisEnv, v)
+		}
+	}
+
+	// Explicit config opt-in passes URL validation.
+	t.Setenv(FairUseAllowInsecureRedisEnv, "")
+	optInCfg := cfg
+	optInCfg.AllowInsecureRedis = true
+	if err := optInCfg.Validate(); err != nil {
+		t.Fatalf("Validate rejected AllowInsecureRedis=true: %v", err)
+	}
+
+	// Explicit env opt-in passes URL validation.
+	t.Setenv(FairUseAllowInsecureRedisEnv, "1")
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate rejected %s=1: %v", FairUseAllowInsecureRedisEnv, err)
+	}
+
+	// Loopback, TLS, and unix URLs pass without opt-in.
+	t.Setenv(FairUseAllowInsecureRedisEnv, "")
+	for _, safeURL := range []string{
+		"redis://127.0.0.1:6379",
+		"redis://localhost:6379",
+		"redis://[::1]:6379",
+		"rediss://redis.example:6380",
+		"unix:///var/run/redis.sock",
+	} {
+		safeCfg := FairUseConfig{Enabled: true, Store: "redis", RedisURL: safeURL}
+		if err := safeCfg.Validate(); err != nil {
+			t.Errorf("Validate rejected safe URL %q: %v", safeURL, err)
+		}
+	}
+}
+
+func TestFairUseRedactsRedisParseURLError(t *testing.T) {
+	const badURL = "redis://user:canary-secret@127.0.0.1:notaport/0"
+	cfg := FairUseConfig{Enabled: true, Store: "redis", RedisURL: badURL}
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("Validate accepted malformed Redis URL")
+	} else if strings.Contains(err.Error(), "canary-secret") || strings.Contains(err.Error(), "notaport") {
+		t.Fatalf("Validate leaked malformed Redis URL details: %q", err.Error())
+	} else if !strings.Contains(err.Error(), "fair-use redis URL could not be parsed") {
+		t.Fatalf("Validate unexpected error: %q", err.Error())
+	}
+
+	if _, err := newRedisFairUseStore(context.Background(), badURL, 24); err == nil {
+		t.Fatal("newRedisFairUseStore accepted malformed Redis URL")
+	} else if strings.Contains(err.Error(), "canary-secret") || strings.Contains(err.Error(), "notaport") {
+		t.Fatalf("newRedisFairUseStore leaked malformed Redis URL details: %q", err.Error())
+	} else if err.Error() != "fair-use redis URL could not be parsed" {
+		t.Fatalf("newRedisFairUseStore err = %q, want redacted message", err.Error())
+	}
+}
+
+func TestRedisFairUseBatchesZSetPrunesExpiredWindow(t *testing.T) {
+	backend := miniredis.RunT(t)
+	base := time.Unix(1_800_000_000, 0).UTC().Truncate(time.Hour)
+	backend.SetTime(base)
+	store := newTestRedisFairUseStore(t, backend, 24)
+	ctx := context.Background()
+
+	const rawID = "prune-batches-tunnel"
+	digest := fairUseTunnelDigest(rawID)
+	_, _, _, batchesKey := store.keysDigest(digest)
+	if !strings.HasSuffix(batchesKey, ":batches:v2") {
+		t.Fatalf("batchesKey = %q, want :batches:v2 suffix", batchesKey)
+	}
+	// Pre-upgrade :batches HASH keys must coexist without WRONGTYPE errors.
+	backend.HSet(store.prefix+digest+":batches", "legacy-batch", "1")
+
+	if total, err := store.Add(ctx, rawID, "old-batch-1", 100); err != nil || total != 100 {
+		t.Fatalf("Add old-batch-1 = %d, %v; want 100", total, err)
+	}
+	// Duplicate inside the active window stays idempotent.
+	if total, err := store.Add(ctx, rawID, "old-batch-1", 100); err != nil || total != 100 {
+		t.Fatalf("duplicate Add old-batch-1 = %d, %v; want 100", total, err)
+	}
+	if typ := backend.Type(batchesKey); typ != "zset" {
+		t.Fatalf("batchesKey type = %q, want zset", typ)
+	}
+
+	// Advance past the 24-hour rolling window and add a new batch; old entry must be pruned.
+	later := base.Add(25 * time.Hour)
+	backend.SetTime(later)
+	if total, err := store.Add(ctx, rawID, "new-batch-1", 250); err != nil || total != 250 {
+		t.Fatalf("Add new-batch-1 = %d, %v; want 250", total, err)
+	}
+	members, err := backend.ZMembers(batchesKey)
+	if err != nil {
+		t.Fatalf("ZMembers(%s): %v", batchesKey, err)
+	}
+	if len(members) != 1 || members[0] != "new-batch-1" {
+		t.Fatalf("batchesKey members after window rollover = %v, want [new-batch-1]", members)
+	}
+}
+
+func TestRedisFairUseAddSkipsLegacyBatchesHashEntry(t *testing.T) {
+	backend := miniredis.RunT(t)
+	base := time.Unix(1_800_000_000, 0).UTC().Truncate(time.Hour)
+	backend.SetTime(base)
+	store := newTestRedisFairUseStore(t, backend, 24)
+	ctx := context.Background()
+
+	const rawID = "upgrade-legacy-batch-tunnel"
+	digest := fairUseTunnelDigest(rawID)
+	bytesKey, hoursKey, _, _ := store.keysDigest(digest)
+	legacyKey := store.legacyBatchesKeyDigest(digest)
+	hourStr := strconv.FormatInt(base.Unix()/3600, 10)
+	backend.HSet(bytesKey, "total", "500", "b:"+hourStr, "500")
+	if _, err := backend.ZAdd(hoursKey, float64(base.Unix()/3600), hourStr); err != nil {
+		t.Fatal(err)
+	}
+	backend.HSet(legacyKey, "legacy-committed-batch", "1")
+
+	total, err := store.Add(ctx, rawID, "legacy-committed-batch", 500)
+	if err != nil {
+		t.Fatalf("replay legacy batch: %v", err)
+	}
+	if total != 500 {
+		t.Fatalf("replayed legacy batch total = %d, want 500 (must not double-count)", total)
+	}
+	// A brand-new batch ID still increments normally.
+	total, err = store.Add(ctx, rawID, "new-batch-after-upgrade", 125)
+	if err != nil {
+		t.Fatalf("new batch after legacy replay: %v", err)
+	}
+	if total != 625 {
+		t.Fatalf("new batch total = %d, want 625", total)
+	}
+}
+
+func TestRedisFairUseAppliesPoolDefaultsAndPreloadsScripts(t *testing.T) {
+	opts := &redis.Options{}
+	applyFairUseRedisDefaults(opts)
+	if opts.DialTimeout != fairUseRedisDialTimeout ||
+		opts.ReadTimeout != fairUseRedisReadTimeout ||
+		opts.WriteTimeout != fairUseRedisWriteTimeout ||
+		opts.PoolTimeout != fairUseRedisPoolTimeout ||
+		opts.MinIdleConns != fairUseRedisMinIdleConns ||
+		opts.ConnMaxIdleTime != fairUseRedisConnMaxIdleTime ||
+		opts.ConnMaxLifetime != fairUseRedisConnMaxLifetime ||
+		opts.MaxRetries != fairUseRedisMaxRetries {
+		t.Fatalf("applyFairUseRedisDefaults = %+v, unexpected defaults", opts)
+	}
+
+	explicit := &redis.Options{DialTimeout: 9 * time.Second, MaxRetries: 3}
+	applyFairUseRedisDefaults(explicit)
+	if explicit.DialTimeout != 9*time.Second || explicit.MaxRetries != 3 {
+		t.Fatalf("applyFairUseRedisDefaults overwrote explicit values: %+v", explicit)
+	}
+
+	disabledRetries := &redis.Options{MaxRetries: -1}
+	applyFairUseRedisDefaults(disabledRetries)
+	if disabledRetries.MaxRetries != -1 {
+		t.Fatalf("applyFairUseRedisDefaults overwrote MaxRetries=-1: %d", disabledRetries.MaxRetries)
+	}
+
+	backend := miniredis.RunT(t)
+	store := newTestRedisFairUseStore(t, backend, 24)
+	ctx := context.Background()
+	exists, err := store.client.ScriptExists(ctx,
+		redisAddScript.Hash(),
+		redisReserveScript.Hash(),
+		redisRefreshScript.Hash(),
+	).Result()
+	if err != nil {
+		t.Fatalf("ScriptExists: %v", err)
+	}
+	for i, ok := range exists {
+		if !ok {
+			t.Fatalf("script %d was not preloaded on connect", i)
+		}
+	}
+}
+
 func TestFairUseRedisExpiredAddPersistsPrunedTotal(t *testing.T) {
 	t.Run("retains live buckets and persists pruned total", func(t *testing.T) {
 		backend := miniredis.RunT(t)

@@ -659,46 +659,50 @@ func TestFairUseOutboxReadinessHysteresisAtRecordLimit(t *testing.T) {
 }
 
 // TestFairUseOutboxLoadsSingleObjectVersionFile confirms this binary still
-// starts from a version-1 file, the single-object format a pre-append binary
-// wrote, and that the running file then carries the append format's version.
+// starts from version-1 and version-2 files written by earlier binaries, and
+// that the running file then carries the current format's version.
 func TestFairUseOutboxLoadsSingleObjectVersionFile(t *testing.T) {
-	records := []fairUseOutboxRecord{
-		testFairUseOutboxRecord("single-object-a", 10, 1),
-		testFairUseOutboxRecord("single-object-b", 20, 2),
-	}
-	raw, err := json.Marshal(fairUseOutboxState{Version: 1, Records: records})
-	if err != nil {
-		t.Fatal(err)
-	}
-	path := testFairUseOutboxPath(t)
-	if err := os.WriteFile(path, append(raw, '\n'), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	outbox := openTestFairUseOutbox(t, path)
-	loaded, err := outbox.records()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !slices.Equal(loaded, records) {
-		t.Fatalf("version-1 file loaded %v, want %v", loaded, records)
-	}
-	running, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	base, _, err := decodeFairUseOutboxBase(running)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if base.Version != fairUseOutboxVersion {
-		t.Fatalf("running outbox base version = %d, want the append format's %d", base.Version, fairUseOutboxVersion)
+	for _, version := range []int{1, 2} {
+		t.Run(fmt.Sprintf("v%d", version), func(t *testing.T) {
+			records := []fairUseOutboxRecord{
+				testFairUseOutboxRecord("single-object-a", 10, 1),
+				testFairUseOutboxRecord("single-object-b", 20, 2),
+			}
+			raw, err := json.Marshal(fairUseOutboxState{Version: version, Records: records})
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := testFairUseOutboxPath(t)
+			if err := os.WriteFile(path, append(raw, '\n'), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			outbox := openTestFairUseOutbox(t, path)
+			loaded, err := outbox.records()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(loaded, records) {
+				t.Fatalf("version-%d file loaded %v, want %v", version, loaded, records)
+			}
+			running, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			base, _, err := decodeFairUseOutboxBase(running)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if base.Version != fairUseOutboxVersion {
+				t.Fatalf("running outbox base version = %d, want the current format's %d", base.Version, fairUseOutboxVersion)
+			}
+		})
 	}
 }
 
 // TestFairUseOutboxCleanCloseLeavesSingleObjectFile confirms that a clean
-// close compacts every log entry into one version-1 base object, which the
-// pre-append binary's reader accepts, and which this binary reopens to the
-// same records.
+// close compacts log entries into one base object: pending records keep the
+// current version so older binaries checking only :batches refuse to replay
+// them, and an empty drained outbox writes version 1 for rollback.
 func TestFairUseOutboxCleanCloseLeavesSingleObjectFile(t *testing.T) {
 	path := testFairUseOutboxPath(t)
 	outbox := openTestFairUseOutbox(t, path)
@@ -733,12 +737,21 @@ func TestFairUseOutboxCleanCloseLeavesSingleObjectFile(t *testing.T) {
 	if lines := bytes.Count(closed, []byte("\n")); lines != 1 {
 		t.Fatalf("clean close left %d lines, want one base object and no log entries", lines)
 	}
-	state, err := decodePreAppendFairUseOutbox(closed)
-	if err != nil {
-		t.Fatalf("pre-append reader refused a cleanly closed outbox: %v", err)
+	if _, err := decodePreAppendFairUseOutbox(closed); err == nil {
+		t.Fatal("pre-append reader accepted a non-empty v3 outbox; rollback could double-count :batches:v2 commits")
 	}
-	if !slices.Equal(state.Records, remaining) {
-		t.Fatalf("cleanly closed outbox holds %v, want %v", state.Records, remaining)
+	base, tail, err := decodeFairUseOutboxBase(closed)
+	if err != nil {
+		t.Fatalf("decode closed non-empty outbox: %v", err)
+	}
+	if len(bytes.TrimSpace(tail)) != 0 {
+		t.Fatalf("closed non-empty outbox retained trailing log bytes: %q", tail)
+	}
+	if base.Version != fairUseOutboxVersion {
+		t.Fatalf("closed non-empty outbox version = %d, want %d", base.Version, fairUseOutboxVersion)
+	}
+	if !slices.Equal(base.Records, remaining) {
+		t.Fatalf("cleanly closed outbox holds %v, want %v", base.Records, remaining)
 	}
 	reopened := openTestFairUseOutbox(t, path)
 	loaded, err := reopened.records()
@@ -747,6 +760,28 @@ func TestFairUseOutboxCleanCloseLeavesSingleObjectFile(t *testing.T) {
 	}
 	if !slices.Equal(loaded, remaining) {
 		t.Fatalf("reopened outbox loaded %v, want %v", loaded, remaining)
+	}
+	for _, record := range remaining {
+		if err := reopened.remove(record.BatchID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := reopened.close(); err != nil {
+		t.Fatal(err)
+	}
+	drained, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lines := bytes.Count(drained, []byte("\n")); lines != 1 {
+		t.Fatalf("drained clean close left %d lines, want one base object and no log entries", lines)
+	}
+	state, err := decodePreAppendFairUseOutbox(drained)
+	if err != nil {
+		t.Fatalf("pre-append reader refused a cleanly closed drained outbox: %v", err)
+	}
+	if len(state.Records) != 0 {
+		t.Fatalf("drained clean close holds %v, want empty", state.Records)
 	}
 }
 

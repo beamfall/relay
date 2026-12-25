@@ -1298,6 +1298,7 @@ func TestPerCarrierCapLeavesCapacityForSecondIPv4(t *testing.T) {
 		},
 		StreamCap:           64,
 		MaxPublicConnsPerIP: 64,
+		MaxStreamsPerIP:     64, // keep this test scoped to the per-carrier cap
 	})
 	defer node.Close()
 
