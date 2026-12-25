@@ -997,6 +997,41 @@ func TestRedisFairUseBatchesZSetPrunesExpiredWindow(t *testing.T) {
 	}
 }
 
+func TestRedisFairUseAddSkipsLegacyBatchesHashEntry(t *testing.T) {
+	backend := miniredis.RunT(t)
+	base := time.Unix(1_800_000_000, 0).UTC().Truncate(time.Hour)
+	backend.SetTime(base)
+	store := newTestRedisFairUseStore(t, backend, 24)
+	ctx := context.Background()
+
+	const rawID = "upgrade-legacy-batch-tunnel"
+	digest := fairUseTunnelDigest(rawID)
+	bytesKey, hoursKey, _, _ := store.keysDigest(digest)
+	legacyKey := store.legacyBatchesKeyDigest(digest)
+	hourStr := strconv.FormatInt(base.Unix()/3600, 10)
+	backend.HSet(bytesKey, "total", "500", "b:"+hourStr, "500")
+	if _, err := backend.ZAdd(hoursKey, float64(base.Unix()/3600), hourStr); err != nil {
+		t.Fatal(err)
+	}
+	backend.HSet(legacyKey, "legacy-committed-batch", "1")
+
+	total, err := store.Add(ctx, rawID, "legacy-committed-batch", 500)
+	if err != nil {
+		t.Fatalf("replay legacy batch: %v", err)
+	}
+	if total != 500 {
+		t.Fatalf("replayed legacy batch total = %d, want 500 (must not double-count)", total)
+	}
+	// A brand-new batch ID still increments normally.
+	total, err = store.Add(ctx, rawID, "new-batch-after-upgrade", 125)
+	if err != nil {
+		t.Fatalf("new batch after legacy replay: %v", err)
+	}
+	if total != 625 {
+		t.Fatalf("new batch total = %d, want 625", total)
+	}
+}
+
 func TestRedisFairUseAppliesPoolDefaultsAndPreloadsScripts(t *testing.T) {
 	opts := &redis.Options{}
 	applyFairUseRedisDefaults(opts)

@@ -114,6 +114,7 @@ type credentialSettings struct {
 	serversFile        string
 	nonceStorePath     string
 	nonceStoreCapacity int
+	nonceSnapshotSync  bool
 	logger             *slog.Logger
 }
 
@@ -159,6 +160,10 @@ func loadCredentials(p *startupProblems, s credentialSettings) credentials {
 	verifier, err := buildTokenVerifier(s.tokenMode, token, s.hostnames, s.nonceStorePath, s.nonceStoreCapacity)
 	if err != nil {
 		p.addEnv("RELAYD_HMAC_NONCE_STORE", err.Error())
+	} else if hmacVerifier, ok := verifier.(*relay.HMACTokenVerifier); ok {
+		if fileStore, ok := hmacVerifier.NonceStore.(*relay.FileHMACNonceStore); ok {
+			fileStore.SetSnapshotSync(s.nonceSnapshotSync)
+		}
 	}
 	return credentials{verifier: verifier}
 }
@@ -177,6 +182,7 @@ func loadServersCredentials(p *startupProblems, s credentialSettings) credential
 		p.addEnv("RELAYD_HMAC_NONCE_STORE", err.Error())
 		return credentials{}
 	}
+	store.SetSnapshotSync(s.nonceSnapshotSync)
 	verifier, err := relay.NewServersTokenVerifier(store, list.Secrets())
 	if err != nil {
 		p.addEnv(setting, err.Error())

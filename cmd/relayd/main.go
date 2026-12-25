@@ -41,6 +41,8 @@ func main() {
 	maxPublicConnsDefault := fromEnv(&problems, "RELAYD_MAX_PUBLIC_CONNS", config.IntEnvOrDefault, 1024)
 	maxPublicConnsPerIPDefault := fromEnv(&problems, "RELAYD_MAX_PUBLIC_CONNS_PER_IP", config.IntEnvOrDefault, 64)
 	maxStreamsPerCarrierIPDefault := fromEnv(&problems, "RELAYD_MAX_STREAMS_PER_IP_PER_CARRIER", config.IntEnvOrDefault, 0)
+	maxStreamsPerIPDefault := fromEnv(&problems, "RELAYD_MAX_STREAMS_PER_IP", config.IntEnvOrDefault, 0)
+	hmacNonceSnapshotSyncDefault := fromEnv(&problems, "RELAYD_HMAC_NONCE_SNAPSHOT_SYNC", config.BoolEnvOrDefault, false)
 	clientWriteStallTimeoutDefault := fromEnv(&problems, "RELAYD_CLIENT_WRITE_STALL_TIMEOUT", config.DurationEnvOrDefault, relay.DefaultClientWriteStallTimeout)
 	streamMemoryBudgetDefault := fromEnv(&problems, "RELAYD_STREAM_MEMORY_BUDGET_BYTES", config.Int64EnvOrDefault, relay.DefaultStreamMemoryBudgetBytes)
 	streamCap, err := registerStreamCapFlag(flag.CommandLine, os.Getenv("RELAYD_STREAM_CAP"))
@@ -80,12 +82,14 @@ func main() {
 		tokenMode                = flag.String("token-mode", config.EnvOrDefault(os.Getenv("RELAYD_TOKEN_MODE"), defaultTokenMode), "carrier token verification mode: 'hmac' (production default; the token file/env value is a shared SECRET and carriers present expiring, replay-resistant v2 tunnel tokens), 'hosted' (Ed25519 tokens minted by beamfall-cloud; requires --hosted-pubkeys-file), or 'static' (insecure development only; requires BEAMFALL_RELAY_DEV=1)")
 		hostedPubkeysFile        = flag.String("hosted-pubkeys-file", os.Getenv("RELAYD_HOSTED_PUBKEYS_FILE"), "hosted token mode only: JSON map of key_id to base64 Ed25519 public key (reloaded on SIGHUP and keyset poll)")
 		hmacNonceStorePath       = flag.String("hmac-nonce-store", config.EnvOrDefault(os.Getenv("RELAYD_HMAC_NONCE_STORE"), defaultHMACNonceStorePath), "hmac token mode: persistent replay-state file. All relay instances must use the same path on storage with POSIX lock/atomic-rename semantics; hosted mode requires RELAYD_HOSTED_REDIS_URL instead")
+		hmacNonceSnapshotSync    = flag.Bool("hmac-nonce-snapshot-sync", hmacNonceSnapshotSyncDefault, "hmac token mode: compact every admission into the JSON snapshot instead of WAL-only appends (enable during rolling upgrades while older replicas that do not read .wal share the path)")
 		disableReachProbe        = flag.Bool("disable-reach-probe", disableReachProbeDefault, "disable the SurfaceReachProbe dial-back capability")
 		hostnames                = flag.String("hostnames", os.Getenv("RELAYD_HOSTNAMES"), "comma-separated hostnames this relay accepts with the shared token; use --servers-file instead when homes should not be able to act for each other")
 		serversFile              = flag.String("servers-file", os.Getenv("RELAYD_SERVERS_FILE"), "file listing each home server's hostname with its own secret, as written by beamfall-relay add-server; changes apply without a restart. Replaces the shared token and --hostnames")
 		maxPublicConns           = flag.Int("max-public-conns", maxPublicConnsDefault, "max concurrently-handled public connections; over the cap accepts are closed; 0 uses the default")
 		maxPublicConnsPerIP      = flag.Int("max-public-conns-per-ip", maxPublicConnsPerIPDefault, "max concurrently-handled public connections from one IPv4 /32 or IPv6 /64 (defense-in-depth against partial-record floods); over the cap accepts are closed; 0 uses the default")
 		maxStreamsPerCarrierIP   = flag.Int("max-streams-per-ip-per-carrier", maxStreamsPerCarrierIPDefault, "max concurrent streams from one IPv4 /32 or IPv6 /64 to one carrier; 0 uses one quarter of --stream-cap (minimum 1)")
+		maxStreamsPerIP          = flag.Int("max-streams-per-ip", maxStreamsPerIPDefault, "max concurrent streams from one IPv4 /32 or IPv6 /64 across all carriers; 0 uses one quarter of the stream memory budget's stream limit (minimum 1)")
 		publicPeekTimeout        = flag.Duration("public-peek-timeout", publicPeekTimeoutDefault, "how long the public listener waits to read a client's TLS ClientHello for SNI-blind routing before closing the connection; shorter shrinks the partial-record flood window; 0 uses the default")
 		maxCarrierConns          = flag.Int("max-carrier-conns", maxCarrierConnsDefault, "max authenticated carrier sessions; size for twice the number of home servers (carrier rotation briefly holds two each); over the cap an authenticated carrier is refused with \"over capacity\"; 0 uses the default")
 		maxPendingCarrierConns   = flag.Int("max-pending-carrier-conns", maxPendingCarrierConnsDefault, "max carrier connections that have not yet authenticated (in backoff or handshake); when full a new connection replaces the oldest pending one of the source holding the most; 0 uses the default")
@@ -136,6 +140,7 @@ func main() {
 		serversFile:        *serversFile,
 		nonceStorePath:     *hmacNonceStorePath,
 		nonceStoreCapacity: *hmacNonceStoreCapacity,
+		nonceSnapshotSync:  *hmacNonceSnapshotSync,
 		logger:             logger,
 	})
 	if credentials.hostedStore != nil {
@@ -188,6 +193,7 @@ func main() {
 		maxPublicConns:           *maxPublicConns,
 		maxPublicConnsPerIP:      *maxPublicConnsPerIP,
 		maxStreamsPerCarrierIP:   *maxStreamsPerCarrierIP,
+		maxStreamsPerIP:          *maxStreamsPerIP,
 		publicPeekTimeout:        *publicPeekTimeout,
 		maxCarrierConns:          *maxCarrierConns,
 		maxPendingCarrierConns:   *maxPendingCarrierConns,
@@ -512,6 +518,7 @@ type relaydFlags struct {
 	maxPublicConns           int
 	maxPublicConnsPerIP      int
 	maxStreamsPerCarrierIP   int
+	maxStreamsPerIP          int
 	publicPeekTimeout        time.Duration
 	maxCarrierConns          int
 	maxPendingCarrierConns   int
@@ -657,6 +664,7 @@ func buildRelayConfig(f relaydFlags) relay.Config {
 		Logger: f.logger,
 	}
 	cfg.MaxStreamsPerIPPerCarrier = f.maxStreamsPerCarrierIP
+	cfg.MaxStreamsPerIP = f.maxStreamsPerIP
 	return cfg
 }
 

@@ -90,6 +90,7 @@ redis.call('ZREMRANGEBYSCORE', KEYS[3], '-inf', cutoff - 1)
 local expired = redis.call('ZRANGEBYSCORE', KEYS[2], '-inf', cutoff - 1)
 local total = tonumber(redis.call('HGET', KEYS[1], 'total') or '0')
 if redis.call('ZSCORE', KEYS[3], ARGV[1]) ~= false then return total end
+if KEYS[4] and redis.call('EXISTS', KEYS[4]) == 1 and redis.call('HEXISTS', KEYS[4], ARGV[1]) == 1 then return total end
 if #expired > 0 then
   for i = 1, #expired, 512 do
     local j = math.min(i + 511, #expired)
@@ -267,9 +268,15 @@ func (s *redisFairUseStore) keysDigest(digest string) (string, string, string, s
 	return base + ":bytes", base + ":hours", base + ":leases", base + ":batches:v2"
 }
 
+func (s *redisFairUseStore) legacyBatchesKeyDigest(digest string) string {
+	return s.prefix + digest + ":batches"
+}
+
 func (s *redisFairUseStore) Add(ctx context.Context, id, batchID string, n int64) (int64, error) {
-	bytesKey, hoursKey, _, batchesKey := s.keys(id)
-	result, err := redisAddScript.Run(ctx, s.client, []string{bytesKey, hoursKey, batchesKey}, batchID, n, s.windowHours, -1).Int64()
+	digest := fairUseTunnelDigest(id)
+	bytesKey, hoursKey, _, batchesKey := s.keysDigest(digest)
+	legacyKey := s.legacyBatchesKeyDigest(digest)
+	result, err := redisAddScript.Run(ctx, s.client, []string{bytesKey, hoursKey, batchesKey, legacyKey}, batchID, n, s.windowHours, -1).Int64()
 	s.mark(err)
 	return result, err
 }
@@ -279,8 +286,9 @@ func (s *redisFairUseStore) AddDigestAt(ctx context.Context, digest, batchID str
 		return 0, errors.New("invalid fair-use tunnel digest")
 	}
 	bytesKey, hoursKey, _, batchesKey := s.keysDigest(digest)
+	legacyKey := s.legacyBatchesKeyDigest(digest)
 	recordHour := createdAt.UTC().Unix() / int64(time.Hour/time.Second)
-	result, err := redisAddScript.Run(ctx, s.client, []string{bytesKey, hoursKey, batchesKey}, batchID, n, s.windowHours, recordHour).Int64()
+	result, err := redisAddScript.Run(ctx, s.client, []string{bytesKey, hoursKey, batchesKey, legacyKey}, batchID, n, s.windowHours, recordHour).Int64()
 	s.mark(err)
 	return result, err
 }

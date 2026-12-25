@@ -615,3 +615,108 @@ func TestFileHMACNonceStoreFillDeduplicatesUpdatedNonces(t *testing.T) {
 		t.Fatalf("fill entries after re-admit = %d, want 1", got)
 	}
 }
+
+func TestFileHMACNonceStoreRecoversEmptyWALAndProtectsReplay(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hmac-nonces.json")
+	store, err := NewFileHMACNonceStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.compactThreshold = 100
+	// Simulate a peer crashing between O_CREAT|O_EXCL and writing the w1 header.
+	if err := os.WriteFile(path+".wal", nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	exp := now.Add(time.Minute)
+	nonce := strings.Repeat("77", hmacNonceBytes)
+	if ok, err := store.Admit(context.Background(), nonce, exp, now); err != nil || !ok {
+		t.Fatalf("admit after empty WAL = %t, %v; want true, nil", ok, err)
+	}
+	reopened, err := NewFileHMACNonceStore(path)
+	if err != nil {
+		t.Fatalf("reopen after empty WAL recovery: %v", err)
+	}
+	if ok, err := reopened.Admit(context.Background(), nonce, exp, now); err != nil || ok {
+		t.Fatalf("replay after reopen = %t, %v; want false, nil", ok, err)
+	}
+}
+
+func TestFileHMACNonceStoreCompactsAfterCapacitySweep(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hmac-nonces.json")
+	store, err := NewFileHMACNonceStoreWithCapacity(path, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.compactThreshold = 100
+	now := time.Now()
+	exp1 := now.Add(10 * time.Second)
+	n1 := strings.Repeat("11", hmacNonceBytes)
+	n2 := strings.Repeat("22", hmacNonceBytes)
+	n3 := strings.Repeat("33", hmacNonceBytes)
+	if ok, err := store.Admit(context.Background(), n1, exp1, now); err != nil || !ok {
+		t.Fatalf("admit n1 = %t, %v", ok, err)
+	}
+	if ok, err := store.Admit(context.Background(), n2, exp1, now); err != nil || !ok {
+		t.Fatalf("admit n2 = %t, %v", ok, err)
+	}
+	// Advance just past retention skew while staying within defaultWALCompactInterval (30s)
+	// relative to lastCompactNow; capacity sweep deletes n1/n2 and must compact before adding n3.
+	later := exp1.Add(2*MaxIssuedAtSkew + time.Millisecond)
+	store.lastCompactNow = later
+	if ok, err := store.Admit(context.Background(), n3, later.Add(time.Minute), later); err != nil || !ok {
+		t.Fatalf("admit n3 after sweep = %t, %v", ok, err)
+	}
+	if _, err := os.Stat(path + ".wal"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected WAL to be compacted away after capacity sweep, stat err = %v", err)
+	}
+	reopened, err := NewFileHMACNonceStoreWithCapacity(path, 2)
+	if err != nil {
+		t.Fatalf("reopen after capacity sweep compaction: %v", err)
+	}
+	if ok, err := reopened.Admit(context.Background(), n3, later.Add(time.Minute), later); err != nil || ok {
+		t.Fatalf("replay n3 after reopen = %t, %v; want false, nil", ok, err)
+	}
+}
+
+func TestFileHMACNonceStoreSnapshotCompatAndSnapshotSync(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hmac-nonces.json")
+	store, err := NewFileHMACNonceStoreWithCapacity(path, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.SetSnapshotSync(true)
+	now := time.Now()
+	exp := now.Add(time.Minute)
+	n1 := strings.Repeat("aa", hmacNonceBytes)
+	if ok, err := store.Admit(context.Background(), n1, exp, now); err != nil || !ok {
+		t.Fatalf("snapshot-sync admit = %t, %v", ok, err)
+	}
+	if _, err := os.Stat(path + ".wal"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected no WAL file in snapshot-sync mode, stat err = %v", err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "wal_token") {
+		t.Fatalf("snapshot JSON must not emit wal_token for legacy decoder compatibility: %s", string(raw))
+	}
+	if !strings.Contains(string(raw), n1) {
+		t.Fatalf("snapshot JSON missing admitted nonce %s: %s", n1, string(raw))
+	}
+	// Switching to WAL mode compacts without emitting wal_token in JSON either.
+	store.SetSnapshotSync(false)
+	store.compactThreshold = 1
+	n2 := strings.Repeat("bb", hmacNonceBytes)
+	if ok, err := store.Admit(context.Background(), n2, exp, now); err != nil || !ok {
+		t.Fatalf("wal admit = %t, %v", ok, err)
+	}
+	raw, err = os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "wal_token") {
+		t.Fatalf("post-compaction snapshot JSON must not emit wal_token: %s", string(raw))
+	}
+}
