@@ -298,3 +298,84 @@ func TestReplacementCarrierAckFailureLeavesIncumbentServing(t *testing.T) {
 	}
 	waitClosed(t, session1, 2*time.Second, "idle incumbent carrier did not close after successful replacement Ack")
 }
+
+func TestCommitPendingRejectsOverlappingDrainedAndReplacedClaims(t *testing.T) {
+	t.Run("full overlap drains earlier carrier", func(t *testing.T) {
+		r := newRegistry()
+		c0 := &carrier{id: "srv", session: newCloseTrackingSession()}
+		c1 := &carrier{id: "srv", session: newCloseTrackingSession()}
+		c2 := &carrier{id: "srv", session: newCloseTrackingSession()}
+
+		r.registerPending(c0, []string{"a.example"})
+		if !r.commitPending(c0) {
+			t.Fatal("c0 commit failed")
+		}
+		// C1 reserves a.example (pending) and claims b.example immediately,
+		// but its commit is delayed.
+		r.registerPending(c1, []string{"a.example", "b.example"})
+		// C2 reserves both a.example and b.example and commits first,
+		// draining C0 (via a) and C1 (via b).
+		r.registerPending(c2, []string{"a.example", "b.example"})
+		if !r.commitPending(c2) {
+			t.Fatal("c2 commit failed")
+		}
+		if !c0.isDraining() || !c1.isDraining() {
+			t.Fatalf("expected c0 and c1 draining, got c0=%v c1=%v", c0.isDraining(), c1.isDraining())
+		}
+
+		// C1's delayed commit must be rejected without stealing a.example or draining C2.
+		if r.commitPending(c1) {
+			t.Fatal("delayed draining c1 commit succeeded")
+		}
+		if got := r.lookup("a.example"); got != c2 {
+			t.Fatalf("lookup(a.example) = %p, want c2 %p", got, c2)
+		}
+		if got := r.lookup("b.example"); got != c2 {
+			t.Fatalf("lookup(b.example) = %p, want c2 %p", got, c2)
+		}
+		if c2.isDraining() {
+			t.Fatal("c2 was drained by delayed c1 commit")
+		}
+		if err := c2.activate(); err != nil {
+			t.Fatalf("c2 refused stream after delayed c1 commit: %v", err)
+		}
+		c2.release()
+	})
+
+	t.Run("partial overlap skips stolen pending host", func(t *testing.T) {
+		r := newRegistry()
+		c0 := &carrier{id: "srv", session: newCloseTrackingSession()}
+		c1 := &carrier{id: "srv", session: newCloseTrackingSession()}
+		c2 := &carrier{id: "srv", session: newCloseTrackingSession()}
+
+		r.registerPending(c0, []string{"a.example"})
+		if !r.commitPending(c0) {
+			t.Fatal("c0 commit failed")
+		}
+		// C1 reserves a.example (pending) and claims b.example immediately.
+		r.registerPending(c1, []string{"a.example", "b.example"})
+		// C2 claims only a.example and commits before C1.
+		r.registerPending(c2, []string{"a.example"})
+		if !r.commitPending(c2) {
+			t.Fatal("c2 commit failed")
+		}
+
+		// C1 still owns b.example, so its commit succeeds for b.example only,
+		// leaving a.example on C2 and C2 undrained.
+		if !r.commitPending(c1) {
+			t.Fatal("c1 commit failed despite keeping b.example")
+		}
+		if got := r.lookup("a.example"); got != c2 {
+			t.Fatalf("lookup(a.example) = %p, want c2 %p", got, c2)
+		}
+		if got := r.lookup("b.example"); got != c1 {
+			t.Fatalf("lookup(b.example) = %p, want c1 %p", got, c1)
+		}
+		if c2.isDraining() {
+			t.Fatal("c2 was drained by delayed c1 commit for a.example")
+		}
+		if c1.isDraining() {
+			t.Fatal("c1 was drained despite keeping b.example")
+		}
+	})
+}

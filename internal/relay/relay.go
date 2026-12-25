@@ -2511,23 +2511,24 @@ func (r *registry) registerLocked(c *carrier, hostnames []string, immediate bool
 	return accepted, refused
 }
 
-// commitPending promotes any same-identity hostnames reserved by registerPending
-// into byHost and begins draining the superseded incumbents. It returns false
-// (and cleans up c's reservations) if c was revoked before commit or no longer
-// holds any route.
+// commitPending promotes any same-identity hostnames still reserved by c in
+// pending into byHost and begins draining the superseded incumbents. It returns
+// false (and cleans up c's remaining reservations) if c was revoked or began
+// draining before commit, or no longer holds any route.
 func (r *registry) commitPending(c *carrier) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if isRevoked(c.revoked) {
+	if isRevoked(c.revoked) || c.isDraining() {
 		r.unregisterLocked(c)
 		return false
 	}
 	if pending := r.pendingHosts[c]; len(pending) > 0 {
 		hosts := r.hostsFor[c]
 		for _, host := range pending {
-			if r.pending[host] == c {
-				delete(r.pending, host)
+			if r.pending[host] != c {
+				continue
 			}
+			delete(r.pending, host)
 			existing := r.byHost[host]
 			if existing != nil && existing.id != c.id && !existing.session.IsClosed() {
 				continue
