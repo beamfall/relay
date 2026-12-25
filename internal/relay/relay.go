@@ -1495,8 +1495,7 @@ func (s *Server) serveCarrierSession(ctx context.Context, rw protocol.FrameReadW
 		carrier.usage = s.fairUse.attachCarrier(verified.ID)
 		defer carrier.usage.detachCarrier()
 	}
-	accepted, refused := s.registry.register(carrier, verified.Hostnames)
-	s.retireDrainingCarriers(verified.ID)
+	accepted, refused := s.registry.registerPending(carrier, verified.Hostnames)
 	if len(accepted) == 0 && isRevoked(verified.Revoked) {
 		s.registry.unregister(carrier)
 		s.refuseRevokedCarrier(rw, session, verified)
@@ -1525,6 +1524,11 @@ func (s *Server) serveCarrierSession(ctx context.Context, rw protocol.FrameReadW
 		_ = session.Close()
 		return
 	}
+	if !s.registry.commitPending(carrier) {
+		_ = session.Close()
+		return
+	}
+	s.retireDrainingCarriers(verified.ID)
 	finishHandshakeStream(rw)
 	session.release()
 	// The carrier is public-route ready only after registration produced at
@@ -2414,13 +2418,20 @@ func (c *carrier) recordBytes(n int64) bool {
 }
 
 type registry struct {
-	mu       sync.RWMutex
-	byHost   map[string]*carrier
-	hostsFor map[*carrier][]string
+	mu           sync.RWMutex
+	byHost       map[string]*carrier
+	hostsFor     map[*carrier][]string
+	pending      map[string]*carrier
+	pendingHosts map[*carrier][]string
 }
 
 func newRegistry() *registry {
-	return &registry{byHost: make(map[string]*carrier), hostsFor: make(map[*carrier][]string)}
+	return &registry{
+		byHost:       make(map[string]*carrier),
+		hostsFor:     make(map[*carrier][]string),
+		pending:      make(map[string]*carrier),
+		pendingHosts: make(map[*carrier][]string),
+	}
 }
 
 // register claims hostnames for carrier c on a first-writer-wins basis. A host
@@ -2436,12 +2447,37 @@ func newRegistry() *registry {
 func (r *registry) register(c *carrier, hostnames []string) (accepted, refused []string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.registerLocked(c, hostnames, true)
+}
+
+// registerPending reserves hostnames for carrier c before its FrameAck is
+// written. Hostnames without a live same-identity incumbent are installed in
+// byHost immediately (behind ackGatedSession) so the route is ready as soon as
+// the peer reads Ack. Hostnames currently served by a live same-identity
+// carrier stay routed to that incumbent until commitPending runs after FrameAck
+// succeeds, so a failed Ack write neither drains the incumbent nor drops its
+// route.
+func (r *registry) registerPending(c *carrier, hostnames []string) (accepted, refused []string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.registerLocked(c, hostnames, false)
+}
+
+func (r *registry) registerLocked(c *carrier, hostnames []string, immediate bool) (accepted, refused []string) {
 	// Checked under the lock that assigns routes, so a revoked credential cannot
 	// take the route back from the carrier that replaced it.
 	if isRevoked(c.revoked) {
 		return nil, nil
 	}
+	if r.pending == nil {
+		r.pending = make(map[string]*carrier)
+	}
+	if r.pendingHosts == nil {
+		r.pendingHosts = make(map[*carrier][]string)
+	}
 	accepted = make([]string, 0, len(hostnames))
+	var activeHosts []string
+	var pendingHosts []string
 	for _, host := range hostnames {
 		host = normalizeHost(host)
 		existing := r.byHost[host]
@@ -2449,19 +2485,82 @@ func (r *registry) register(c *carrier, hostnames []string) (accepted, refused [
 			refused = append(refused, host)
 			continue
 		}
+		if pending := r.pending[host]; pending != nil && pending.id != c.id && !pending.session.IsClosed() {
+			refused = append(refused, host)
+			continue
+		}
+		if !immediate && existing != nil && existing != c && existing.id == c.id && !existing.session.IsClosed() {
+			r.pending[host] = c
+			pendingHosts = append(pendingHosts, host)
+			accepted = append(accepted, host)
+			continue
+		}
 		if existing != nil && existing != c && existing.id == c.id {
 			existing.beginDrain()
 		}
+		if p := r.pending[host]; p != nil && p != c {
+			delete(r.pending, host)
+		}
 		r.byHost[host] = c
+		activeHosts = append(activeHosts, host)
 		accepted = append(accepted, host)
 	}
-	r.hostsFor[c] = accepted
+	if len(activeHosts) > 0 {
+		r.hostsFor[c] = activeHosts
+	}
+	if len(pendingHosts) > 0 {
+		r.pendingHosts[c] = pendingHosts
+	}
 	return accepted, refused
+}
+
+// commitPending promotes any same-identity hostnames still reserved by c in
+// pending into byHost and begins draining the superseded incumbents. It returns
+// false (and cleans up c's remaining reservations) if c was revoked or began
+// draining before commit, or no longer holds any route.
+func (r *registry) commitPending(c *carrier) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if isRevoked(c.revoked) || c.isDraining() {
+		r.unregisterLocked(c)
+		return false
+	}
+	if pending := r.pendingHosts[c]; len(pending) > 0 {
+		hosts := r.hostsFor[c]
+		for _, host := range pending {
+			if r.pending[host] != c {
+				continue
+			}
+			delete(r.pending, host)
+			existing := r.byHost[host]
+			if existing != nil && existing.id != c.id && !existing.session.IsClosed() {
+				continue
+			}
+			if existing != nil && existing != c && existing.id == c.id {
+				existing.beginDrain()
+			}
+			r.byHost[host] = c
+			hosts = append(hosts, host)
+		}
+		delete(r.pendingHosts, c)
+		if len(hosts) > 0 {
+			r.hostsFor[c] = hosts
+		}
+	}
+	if len(r.hostsFor[c]) == 0 {
+		r.unregisterLocked(c)
+		return false
+	}
+	return true
 }
 
 func (r *registry) unregister(c *carrier) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.unregisterLocked(c)
+}
+
+func (r *registry) unregisterLocked(c *carrier) {
 	for _, host := range r.hostsFor[c] {
 		if r.byHost[host] == c {
 			// r.mu orders register/unregister. Pointer equality is the TOCTOU
@@ -2470,6 +2569,12 @@ func (r *registry) unregister(c *carrier) {
 		}
 	}
 	delete(r.hostsFor, c)
+	for _, host := range r.pendingHosts[c] {
+		if r.pending[host] == c {
+			delete(r.pending, host)
+		}
+	}
+	delete(r.pendingHosts, c)
 }
 
 // hasLiveSuccessor reports whether a different carrier of c's identity that
@@ -2503,6 +2608,9 @@ func (r *registry) close() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for c := range r.hostsFor {
+		_ = c.session.Close()
+	}
+	for c := range r.pendingHosts {
 		_ = c.session.Close()
 	}
 }
