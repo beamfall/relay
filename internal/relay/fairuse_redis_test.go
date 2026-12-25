@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1038,4 +1039,112 @@ func TestRedisFairUseAppliesPoolDefaultsAndPreloadsScripts(t *testing.T) {
 			t.Fatalf("script %d was not preloaded on connect", i)
 		}
 	}
+}
+
+func TestFairUseRedisExpiredAddPersistsPrunedTotal(t *testing.T) {
+	t.Run("retains live buckets and persists pruned total", func(t *testing.T) {
+		backend := miniredis.RunT(t)
+		base := time.Unix(1_800_000_000, 0).UTC().Truncate(time.Hour)
+		backend.SetTime(base)
+		store := newTestRedisFairUseStore(t, backend, 24)
+		ctx := context.Background()
+
+		const rawID = "expired-prune-server"
+		digest := fairUseTunnelDigest(rawID)
+		bytesKey, hoursKey, _, _ := store.keysDigest(digest)
+
+		if total, err := store.Add(ctx, rawID, "batch-h0", 40); err != nil || total != 40 {
+			t.Fatalf("initial add: total=%d err=%v, want 40", total, err)
+		}
+
+		backend.FastForward(20 * time.Hour)
+		backend.SetTime(base.Add(20 * time.Hour))
+		if total, err := store.Add(ctx, rawID, "batch-h20", 15); err != nil || total != 55 {
+			t.Fatalf("second add: total=%d err=%v, want 55", total, err)
+		}
+
+		// Advance past h0's 24-hour window while h0+20 stays live, then replay a
+		// batch whose record_hour is expired (h0 < cutoff).
+		backend.FastForward(4 * time.Hour)
+		backend.SetTime(base.Add(24 * time.Hour))
+		total, err := store.AddDigestAt(ctx, digest, "batch-expired-replay", 999, base)
+		if err != nil {
+			t.Fatalf("expired AddDigestAt: %v", err)
+		}
+		if total != 15 {
+			t.Fatalf("expired AddDigestAt returned total = %d, want 15", total)
+		}
+
+		if got := backend.HGet(bytesKey, "total"); got != "15" {
+			t.Fatalf("persisted Redis total = %q, want %q", got, "15")
+		}
+		expiredField := "b:" + strconv.FormatInt(base.Unix()/3600, 10)
+		if got := backend.HGet(bytesKey, expiredField); got != "" {
+			t.Fatalf("expired bucket %s still present in Redis hash: %q", expiredField, got)
+		}
+		liveHour := strconv.FormatInt(base.Add(20*time.Hour).Unix()/3600, 10)
+		if got := backend.HGet(bytesKey, "b:"+liveHour); got != "15" {
+			t.Fatalf("live bucket b:%s = %q, want %q", liveHour, got, "15")
+		}
+		members, err := backend.ZMembers(hoursKey)
+		if err != nil {
+			t.Fatalf("ZMembers(%q): %v", hoursKey, err)
+		}
+		if len(members) != 1 || members[0] != liveHour {
+			t.Fatalf("hours index = %v, want [%s]", members, liveHour)
+		}
+		if ttl := backend.TTL(bytesKey); ttl <= 0 || ttl > 25*time.Hour {
+			t.Fatalf("bytes key TTL = %v, want bounded positive retention", ttl)
+		}
+
+		_, reservedTotal, _, err := store.Reserve(ctx, rawID, "lease-after-prune", 3, 50, 1, fairUseLeaseTTL)
+		if err != nil {
+			t.Fatalf("Reserve after prune: %v", err)
+		}
+		if reservedTotal != 15 {
+			t.Fatalf("Reserve total after expired-record prune = %d, want 15", reservedTotal)
+		}
+		if nextTotal, err := store.Add(ctx, rawID, "batch-h24", 5); err != nil || nextTotal != 20 {
+			t.Fatalf("Add after prune: total=%d err=%v, want 20", nextTotal, err)
+		}
+	})
+
+	t.Run("all buckets expired persists zero total with bounded TTL", func(t *testing.T) {
+		backend := miniredis.RunT(t)
+		base := time.Unix(1_800_000_000, 0).UTC().Truncate(time.Hour)
+		backend.SetTime(base)
+		store := newTestRedisFairUseStore(t, backend, 24)
+		ctx := context.Background()
+
+		const rawID = "expired-prune-all-server"
+		digest := fairUseTunnelDigest(rawID)
+		bytesKey, _, _, _ := store.keysDigest(digest)
+
+		if total, err := store.Add(ctx, rawID, "batch-only", 40); err != nil || total != 40 {
+			t.Fatalf("initial add: total=%d err=%v, want 40", total, err)
+		}
+
+		backend.FastForward(24 * time.Hour)
+		backend.SetTime(base.Add(24 * time.Hour))
+		total, err := store.AddDigestAt(ctx, digest, "batch-expired-replay", 999, base)
+		if err != nil {
+			t.Fatalf("expired AddDigestAt: %v", err)
+		}
+		if total != 0 {
+			t.Fatalf("expired AddDigestAt returned total = %d, want 0", total)
+		}
+		if got := backend.HGet(bytesKey, "total"); got != "0" {
+			t.Fatalf("persisted Redis total = %q, want %q", got, "0")
+		}
+		if ttl := backend.TTL(bytesKey); ttl <= 0 || ttl > 25*time.Hour {
+			t.Fatalf("bytes key TTL = %v, want bounded positive retention", ttl)
+		}
+		_, reservedTotal, _, err := store.Reserve(ctx, rawID, "lease-after-full-prune", 3, 50, 1, fairUseLeaseTTL)
+		if err != nil {
+			t.Fatalf("Reserve after full prune: %v", err)
+		}
+		if reservedTotal != 0 {
+			t.Fatalf("Reserve total after full prune = %d, want 0", reservedTotal)
+		}
+	})
 }

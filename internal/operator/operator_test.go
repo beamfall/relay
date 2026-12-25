@@ -593,3 +593,36 @@ func TestCheckNames(t *testing.T) {
 		}
 	}
 }
+
+func TestStageFileRemovesTempFileWhenChownFails(t *testing.T) {
+	host, _ := testHost(t)
+	var chowned string
+	host.Chown = func(path string, _, _ int) error {
+		chowned = path
+		return errors.New("not permitted")
+	}
+	dir := t.TempDir()
+	inst := &Installation{host: host, dir: dir}
+	target := filepath.Join(dir, "servers.json")
+
+	staged, err := inst.stageFile(target, []byte("payload"), 0o600, 1000, 1000)
+	if err == nil || !strings.Contains(err.Error(), "not permitted") {
+		t.Fatalf("stageFile error = %v, want chown failure", err)
+	}
+	if staged != "" {
+		t.Fatalf("stageFile returned path %q on error, want empty", staged)
+	}
+	if chowned == "" {
+		t.Fatal("Chown was not called on the staged temp file")
+	}
+	if _, statErr := os.Stat(chowned); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("staged temp file %q still exists after Chown failure: %v", chowned, statErr)
+	}
+	entries, readErr := os.ReadDir(dir)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("directory contains leaked files after Chown failure: %v", entries)
+	}
+}

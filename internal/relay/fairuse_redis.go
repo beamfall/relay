@@ -105,6 +105,9 @@ if #expired > 0 then
   end
   if total < 0 then total = 0 end
   redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', cutoff - 1)
+  if redis.call('EXISTS', KEYS[1]) == 1 then
+    redis.call('HSET', KEYS[1], 'total', total)
+  end
 end
 if record_hour < cutoff then return total end
 local field = 'b:' .. record_hour
