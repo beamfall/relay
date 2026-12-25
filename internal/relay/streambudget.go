@@ -58,6 +58,15 @@ func StreamMemoryStreamLimit(budgetBytes int64, yamuxStreamWindowBytes int, quic
 	return int(max(limit, 1))
 }
 
+// StreamMemoryPerSourceLimit is the default number of stream memory slots one
+// source prefix (IPv4 /32 or IPv6 /64) may hold across all carriers at once.
+// Keeping it strictly below streamLimit (for any streamLimit >= 2) prevents a
+// single source targeting multiple carriers from exhausting the relay-wide
+// stream memory budget for unrelated tenants.
+func StreamMemoryPerSourceLimit(streamLimit int) int {
+	return max(1, streamLimit/4)
+}
+
 // stallWriter writes to a public client and gives up when the client accepts
 // no bytes for a whole timeout. A write that makes any progress starts a fresh
 // timeout, so a slow reader, or a stream with nothing to send, is never cut:

@@ -18,14 +18,19 @@ func TestAdminExposureCheck(t *testing.T) {
 		{"private 172.16/12", "172.16.4.9:9080", false, false, false},
 		{"private 192.168/16", "192.168.1.10:9080", false, false, false},
 		{"private ULA v6", "[fd00::1]:9080", false, false, false},
+		{"aws ec2 metadata v6", "[fd00:ec2::254]:9080", false, true, false},
+		{"aws ec2 range v6", "[fd00:ec2::1]:9080", false, true, false},
+		{"aws ec2 metadata v6, opt-in", "[fd00:ec2::254]:9080", true, false, false},
 		{"all interfaces empty host", ":9080", false, true, false},
 		{"public v4", "203.0.113.10:9080", false, true, false},
 		{"public v6", "[2001:db8::1]:9080", false, true, false},
-		{"hostname", "admin.example.com:9080", false, false, true},
+		{"hostname", "admin.example.com:9080", false, true, false},
+		{"localhost hostname", "localhost:9080", false, true, false},
 		{"unparseable", "not-a-host-port", false, false, true},
 		{"all interfaces empty host, opt-in", ":9080", true, false, false},
 		{"public v4, opt-in", "203.0.113.10:9080", true, false, false},
 		{"public v6, opt-in", "[2001:db8::1]:9080", true, false, false},
+		{"hostname, opt-in", "admin.example.com:9080", true, false, false},
 	}
 
 	for _, tc := range cases {

@@ -45,7 +45,7 @@ func TestPersistedSchemaHasNoCirclePairEdge(t *testing.T) {
 		{"fair-use outbox log entry", reflect.TypeOf(fairUseOutboxLogEntry{}),
 			[]string{"op", "record", "batch_id", "tunnel_digest", "bytes", "created_at", "expires_at"}},
 		{"hmac nonce store state", reflect.TypeOf(fileHMACNonceState{}),
-			[]string{"version", "nonces"}},
+			[]string{"version", "nonces", "wal_token"}},
 	}
 	for _, s := range surfaces {
 		t.Run(s.name, func(t *testing.T) {

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -17,6 +18,10 @@ import (
 )
 
 const (
+	// FairUseAllowInsecureRedisEnv opts in to plaintext redis:// URLs for
+	// non-loopback fair-use Redis hosts when set to exactly "1".
+	FairUseAllowInsecureRedisEnv = "RELAYD_FAIR_USE_ALLOW_INSECURE_REDIS"
+
 	fairUseBatchBytes    = int64(1 << 20)
 	fairUseFlushInterval = 250 * time.Millisecond
 	fairUseLeaseTTL      = DefaultFairUseLeaseTTL
@@ -25,6 +30,22 @@ const (
 	fairUseCopyChunkMax  = int64(32 * 1024)
 	fairUseCrashLossMax  = 2 * fairUseBatchBytes
 )
+
+func fairUseAllowInsecureRedis(allow bool) bool {
+	return allow || os.Getenv(FairUseAllowInsecureRedisEnv) == "1"
+}
+
+func validateFairUseRedisURL(rawURL string, allowInsecure bool) error {
+	options, err := redis.ParseURL(rawURL)
+	if err != nil {
+		// Never repeat rawURL or any embedded credentials.
+		return errors.New("fair-use redis URL could not be parsed")
+	}
+	if plaintextRemoteRedis(options) && !allowInsecure {
+		return fmt.Errorf("redis fair-use store refuses plaintext redis:// URL to a non-loopback host; use rediss:// or set %s=1", FairUseAllowInsecureRedisEnv)
+	}
+	return nil
+}
 
 type sharedFairUseStore interface {
 	Add(context.Context, string, string, int64) (int64, error)
@@ -120,17 +141,26 @@ return {1, now_ms}
 `)
 
 func newRedisFairUseStore(ctx context.Context, rawURL string, windowHours int64) (*redisFairUseStore, error) {
+	return newRedisFairUseStoreWithPolicy(ctx, rawURL, windowHours, fairUseAllowInsecureRedis(false))
+}
+
+func newRedisFairUseStoreWithPolicy(ctx context.Context, rawURL string, windowHours int64, allowInsecure bool) (*redisFairUseStore, error) {
 	if rawURL == "" {
 		return nil, errors.New("redis fair-use store requires a URL")
 	}
 	options, err := redis.ParseURL(rawURL)
 	if err != nil {
-		return nil, fmt.Errorf("parse fair-use redis URL: %w", err)
+		// Never repeat rawURL or any embedded credentials.
+		return nil, errors.New("fair-use redis URL could not be parsed")
+	}
+	plaintext := plaintextRemoteRedis(options)
+	if plaintext && !allowInsecure {
+		return nil, fmt.Errorf("redis fair-use store refuses plaintext redis:// URL to a non-loopback host; use rediss:// or set %s=1", FairUseAllowInsecureRedisEnv)
 	}
 	// Lease refreshes must respect the local fence even during socket I/O.
 	options.ContextTimeoutEnabled = true
 	store := &redisFairUseStore{client: redis.NewClient(options), prefix: "beamfall:fairuse:", windowHours: windowHours}
-	store.plaintextRemote = plaintextRemoteRedis(options)
+	store.plaintextRemote = plaintext
 	if err := store.Ping(ctx); err != nil {
 		_ = store.client.Close()
 		return nil, fmt.Errorf("connect fair-use redis store: %w", err)

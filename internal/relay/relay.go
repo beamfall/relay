@@ -178,6 +178,12 @@ type Config struct {
 	// carrier's full StreamCap while leaving other carriers unaffected. <=0 uses
 	// one quarter of StreamCap, with a minimum of one.
 	MaxStreamsPerIPPerCarrier int
+	// MaxStreamsPerIP bounds concurrent stream memory slots held by one source
+	// prefix (IPv4 /32 or IPv6 /64) across all carriers. This prevents a single
+	// source targeting multiple carriers from exhausting the relay-wide stream
+	// memory budget. <=0 uses StreamMemoryPerSourceLimit(streamLimit) (one
+	// quarter of streamLimit, minimum one); set very high to effectively disable.
+	MaxStreamsPerIP int
 	// MaxCarriersPerID bounds the carriers one verified carrier ID may hold
 	// that are not superseded, and separately the superseded ones that still
 	// hold streams (the oldest is closed beyond that). <=0 uses
@@ -306,6 +312,7 @@ type Server struct {
 	publicPerIP            *perIPLimiter         // bounds public conns per IPv4 /32 or IPv6 /64
 	publicPerCarrier       *sourceCarrierLimiter // bounds streams per source prefix and carrier
 	identityStreams        *perIPLimiter         // bounds streams per carrier identity, across its live and superseded carriers
+	streamPerIP            *perIPLimiter         // bounds streamSlots per IPv4 /32 or IPv6 /64 across all carriers
 	streamSlots            chan struct{}         // semaphore bounding relayed streams to the stream memory budget
 	clientWriteStallT      time.Duration         // closes a stream whose public client accepts no bytes this long
 	publicPeekT            time.Duration         // TLS ClientHello peek deadline (SNI-blind routing)
@@ -415,6 +422,10 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 		cfg.StreamMemoryBudgetBytes = DefaultStreamMemoryBudgetBytes
 	}
 	streamLimit := StreamMemoryStreamLimit(cfg.StreamMemoryBudgetBytes, cfg.YamuxStreamWindowBytes, cfg.QUICAddr != "")
+	maxStreamsPerIP := cfg.MaxStreamsPerIP
+	if maxStreamsPerIP <= 0 {
+		maxStreamsPerIP = StreamMemoryPerSourceLimit(streamLimit)
+	}
 	if cfg.MaxCarrierConns <= 0 {
 		cfg.MaxCarrierConns = DefaultMaxCarrierConns
 	}
@@ -486,6 +497,7 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 		publicPerIP:            newPerIPLimiter(cfg.MaxPublicConnsPerIP),
 		publicPerCarrier:       newSourceCarrierLimiter(cfg.MaxStreamsPerIPPerCarrier),
 		identityStreams:        newPerIPLimiter(cfg.StreamCap),
+		streamPerIP:            newPerIPLimiter(maxStreamsPerIP),
 		streamSlots:            make(chan struct{}, streamLimit),
 		clientWriteStallT:      cfg.ClientWriteStallTimeout,
 		publicPeekT:            cfg.PublicPeekTimeout,
@@ -1914,15 +1926,33 @@ func (s *Server) handlePublicConn(ctx context.Context, conn net.Conn) {
 		}
 		return
 	}
+	source := sourcePrefix(conn.RemoteAddr())
 	// Every relayed stream can pin a carrier stream window in the relay, so
-	// the relay-wide stream count is held to the stream memory budget.
-	releaseSlot := func() { <-s.streamSlots }
+	// the relay-wide stream count is held to the stream memory budget. Acquire
+	// the global per-source cap first so one source targeting multiple carriers
+	// cannot exhaust streamSlots for unrelated tenants.
+	if !s.streamPerIP.acquire(source) {
+		s.metrics.streamMemoryBudgetRefusals.Add(1)
+		if s.publicRejectLog.shouldLog("source_stream_memory_budget_reached") {
+			if s.redactConnLogs {
+				s.logger.Warn("public rejected", "reason", "source_stream_memory_budget_reached")
+			} else {
+				s.logger.Warn("public rejected", "remote", conn.RemoteAddr(), "host", result.ServerName, "carrier", carrier.id, "reason", "source_stream_memory_budget_reached")
+			}
+		}
+		return
+	}
+	releaseSlot := func() {
+		<-s.streamSlots
+		s.streamPerIP.release(source)
+	}
 	select {
 	case s.streamSlots <- struct{}{}:
 		// The slot is held until the carrier stream is gone, which after an
 		// abrupt end can be later than this handler: see the splice call.
 		defer func() { releaseSlot() }()
 	default:
+		s.streamPerIP.release(source)
 		s.metrics.streamMemoryBudgetRefusals.Add(1)
 		if s.publicRejectLog.shouldLog("stream_memory_budget_reached") {
 			if s.redactConnLogs {
@@ -1942,7 +1972,6 @@ func (s *Server) handlePublicConn(ctx context.Context, conn net.Conn) {
 	s.streamWG.Add(1)
 	s.streamMu.Unlock()
 	defer s.streamWG.Done()
-	source := sourcePrefix(conn.RemoteAddr())
 	carrier, stream, release, err := s.openCarrierStream(result.ServerName, source, carrier)
 	for capErr, reason := range map[error]string{
 		errSourceCarrierCapReached:  "source_carrier_stream_cap_reached",

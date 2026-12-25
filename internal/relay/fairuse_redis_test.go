@@ -868,3 +868,88 @@ func TestPlaintextRemoteRedis(t *testing.T) {
 		}
 	}
 }
+
+func TestFairUseRefusesPlaintextRemoteRedisWithoutOptIn(t *testing.T) {
+	const remoteURL = "redis://user:canary-password@10.0.0.5:6379/0"
+	t.Setenv(FairUseAllowInsecureRedisEnv, "")
+
+	cfg := FairUseConfig{
+		Enabled:  true,
+		Store:    "redis",
+		RedisURL: remoteURL,
+	}
+	err := cfg.Validate()
+	if err == nil {
+		t.Fatal("Validate accepted plaintext remote redis:// URL without opt-in")
+	}
+	if strings.Contains(err.Error(), "canary-password") {
+		t.Fatalf("error leaked Redis credential: %q", err.Error())
+	}
+	if !strings.Contains(err.Error(), FairUseAllowInsecureRedisEnv) {
+		t.Fatalf("error should mention %s, got %q", FairUseAllowInsecureRedisEnv, err.Error())
+	}
+
+	if _, err := newFairUseLimiterContext(context.Background(), cfg, nil); err == nil {
+		t.Fatal("newFairUseLimiterContext accepted plaintext remote redis:// URL without opt-in")
+	}
+	if _, err := newRedisFairUseStore(context.Background(), remoteURL, 24); err == nil {
+		t.Fatal("newRedisFairUseStore accepted plaintext remote redis:// URL without opt-in")
+	}
+
+	// Only exact "1" unlocks via environment variable.
+	for _, v := range []string{"0", "true", "yes", " 1"} {
+		t.Setenv(FairUseAllowInsecureRedisEnv, v)
+		if err := cfg.Validate(); err == nil {
+			t.Fatalf("Validate accepted %s=%q", FairUseAllowInsecureRedisEnv, v)
+		}
+	}
+
+	// Explicit config opt-in passes URL validation.
+	t.Setenv(FairUseAllowInsecureRedisEnv, "")
+	optInCfg := cfg
+	optInCfg.AllowInsecureRedis = true
+	if err := optInCfg.Validate(); err != nil {
+		t.Fatalf("Validate rejected AllowInsecureRedis=true: %v", err)
+	}
+
+	// Explicit env opt-in passes URL validation.
+	t.Setenv(FairUseAllowInsecureRedisEnv, "1")
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate rejected %s=1: %v", FairUseAllowInsecureRedisEnv, err)
+	}
+
+	// Loopback, TLS, and unix URLs pass without opt-in.
+	t.Setenv(FairUseAllowInsecureRedisEnv, "")
+	for _, safeURL := range []string{
+		"redis://127.0.0.1:6379",
+		"redis://localhost:6379",
+		"redis://[::1]:6379",
+		"rediss://redis.example:6380",
+		"unix:///var/run/redis.sock",
+	} {
+		safeCfg := FairUseConfig{Enabled: true, Store: "redis", RedisURL: safeURL}
+		if err := safeCfg.Validate(); err != nil {
+			t.Errorf("Validate rejected safe URL %q: %v", safeURL, err)
+		}
+	}
+}
+
+func TestFairUseRedactsRedisParseURLError(t *testing.T) {
+	const badURL = "redis://user:canary-secret@127.0.0.1:notaport/0"
+	cfg := FairUseConfig{Enabled: true, Store: "redis", RedisURL: badURL}
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("Validate accepted malformed Redis URL")
+	} else if strings.Contains(err.Error(), "canary-secret") || strings.Contains(err.Error(), "notaport") {
+		t.Fatalf("Validate leaked malformed Redis URL details: %q", err.Error())
+	} else if !strings.Contains(err.Error(), "fair-use redis URL could not be parsed") {
+		t.Fatalf("Validate unexpected error: %q", err.Error())
+	}
+
+	if _, err := newRedisFairUseStore(context.Background(), badURL, 24); err == nil {
+		t.Fatal("newRedisFairUseStore accepted malformed Redis URL")
+	} else if strings.Contains(err.Error(), "canary-secret") || strings.Contains(err.Error(), "notaport") {
+		t.Fatalf("newRedisFairUseStore leaked malformed Redis URL details: %q", err.Error())
+	} else if err.Error() != "fair-use redis URL could not be parsed" {
+		t.Fatalf("newRedisFairUseStore err = %q, want redacted message", err.Error())
+	}
+}
