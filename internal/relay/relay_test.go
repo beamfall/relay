@@ -368,6 +368,55 @@ func TestDefaultTransportTakesAQUICRefusalAsTheAnswer(t *testing.T) {
 	}
 }
 
+// A home whose verified carrier is refused must be able to read why, over QUIC
+// as over TLS/TCP. A QUIC connection close discards what the home has not read.
+func TestQUICCarrierRefusalsReachTheHome(t *testing.T) {
+	for _, tc := range []struct {
+		reason string
+		cfg    relay.Config
+		second string // hostname the second carrier's token is for
+	}{
+		{"over capacity", relay.Config{MaxCarrierConns: 1}, "second-home.relay.test"},
+		{"no hostnames accepted", relay.Config{}, testHost},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			tc.cfg.TokenVerifier = mapTokenVerifier{
+				"first":  {ID: "carrier-1"},
+				"second": {ID: "carrier-2"},
+			}
+			node := startRelay(t, ctx, tc.cfg)
+			defer node.Close()
+			connect := func(token, hostname string) protocol.FrameReadWriter {
+				t.Helper()
+				conn := dialQUICCarrier(t, ctx, node.QUICAddr())
+				t.Cleanup(func() { _ = conn.CloseWithError(0, "") })
+				stream, err := conn.OpenStreamSync(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_ = stream.SetDeadline(time.Now().Add(5 * time.Second))
+				if err := protocol.WriteFrame(stream, protocol.Frame{Type: protocol.FrameHello, Hello: &protocol.Hello{
+					Version: protocol.Version, Token: []byte(token), Hostnames: []string{hostname},
+				}}); err != nil {
+					t.Fatal(err)
+				}
+				return stream
+			}
+			if frame, err := protocol.ReadFrame(connect("first", testHost)); err != nil || frame.Type != protocol.FrameAck {
+				t.Fatalf("first carrier: %+v, %v", frame, err)
+			}
+			refused := connect("second", tc.second)
+			time.Sleep(100 * time.Millisecond) // a home that is slow to read
+			frame, err := protocol.ReadFrame(refused)
+			if err != nil || frame.Type != protocol.FrameError || frame.Error != tc.reason {
+				t.Fatalf("refusal = %+v, %v; want %q", frame, err, tc.reason)
+			}
+		})
+	}
+}
+
 func TestRelayPassesQUICBytesEndToEnd(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
