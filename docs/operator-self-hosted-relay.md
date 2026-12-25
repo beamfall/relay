@@ -946,9 +946,11 @@ partial batches stay in memory and only full 1 MiB batches are written to the ou
 Before Redis receives a batch, the relay durably appends it to the local outbox with a stable
 batch id and relay-recorded creation hour: one newline-terminated log entry, written and fsynced
 before the append reports success. The outbox file is a base state object followed by those
-entries (outbox format version 2), periodically compacted back to a single object through a
-same-directory rename. A clean shutdown compacts it once more, to a single version-1 object with no
-entries, the only shape that relay builds from before the append log can read. If an
+entries (outbox format version 3, paired with Redis `:batches:v2` dedup keys), periodically compacted
+back to a single object through a same-directory rename. A clean shutdown compacts it once more:
+when no records remain it writes a single version-1 object with no entries (accepted by earlier
+relay builds); when pending records remain it keeps version 3 so older builds checking only legacy
+`:batches` refuse startup rather than double-counting commits made to `:batches:v2`. If an
 append fails part-way (for example, a full disk), the relay truncates the file back to its length
 before that append, keeps the batch in memory, and holds readiness red until restart; on restart
 an unterminated final entry is discarded, because its append never reported success, while a
@@ -967,15 +969,16 @@ its record limit (8192 batches), readiness turns red and stays red until replay 
 limit minus a 1/64 band (under 8064 records), so readiness does not flip with each batch while the
 outbox sits at the limit; admission of new batches still follows the limit alone.
 
-**Outbox rollback rule: clean shutdown first.** Before downgrading to a relay build that predates
-the append-log outbox, stop the running relay cleanly (SIGTERM or SIGINT, then wait for the
-process to exit) so it leaves the single version-1 object. A crash, a `SIGKILL`, or a shutdown
-after an outbox write failure (readiness already red) leaves the version-2 file with its entries;
-the older build refuses that file at startup (`unsupported state` or `trailing state data`) and
-fails closed without dropping any record. To recover, start the current build once on the same
-file, which replays every record, stop it cleanly, and then start the older build. A clean
-shutdown whose final compaction fails logs `fair_use_outbox_close_failed` and needs the same
-recovery. Upgrading needs no step: current builds read version-1 files.
+**Outbox rollback rule: clean shutdown and drain first.** Before downgrading to a relay build that
+predates `:batches:v2` dedup (or the append-log outbox), stop the running relay cleanly (SIGTERM or
+SIGINT, then wait for the process to exit) with the outbox drained so it leaves the single empty
+version-1 object. A crash, a `SIGKILL`, a shutdown with pending records, or a shutdown after an
+outbox write failure (readiness already red) leaves the version-3 file; older builds refuse that
+file at startup (`unsupported state` or `trailing state data`) and fail closed without dropping or
+double-counting any record. To recover, start the current build once on the same file, let it
+replay every record, stop it cleanly, and then start the older build. A clean shutdown whose final
+compaction fails logs `fair_use_outbox_close_failed` and needs the same recovery. Upgrading needs
+no step: current builds read version-1 and version-2 files.
 
 Redis `TIME` remains authoritative for the rolling-window cutoff; both the initial write and a
 delayed outbox replay retain the batch's original relay-recorded hour. Keep Relay and Redis host

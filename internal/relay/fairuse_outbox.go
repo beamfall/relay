@@ -17,17 +17,22 @@ import (
 )
 
 const (
-	// fairUseOutboxVersion marks the append format: a base state object
-	// followed by zero or more newline-terminated add/remove log entries.
-	// Every base a running outbox writes carries this version, so a binary
-	// that predates the append format refuses the file instead of misreading
-	// it.
-	fairUseOutboxVersion = 2
+	// fairUseOutboxVersion marks the append format paired with Redis
+	// :batches:v2 dedup keys: a base state object followed by zero or more
+	// newline-terminated add/remove log entries. Every base a running outbox
+	// writes carries this version, so older binaries (which only accept
+	// versions 1 and 2 and check only :batches) refuse the file instead of
+	// misreading it or double-counting batches committed to :batches:v2.
+	fairUseOutboxVersion = 3
+	// fairUseOutboxAppendV1Version marks the earlier append format that paired
+	// with legacy :batches dedup keys.
+	fairUseOutboxAppendV1Version = 2
 	// fairUseOutboxSingleObjectVersion marks the previous format: one base
 	// state object and nothing after it, the only shape a pre-append binary
-	// reads. A clean close compacts to it (compactForRollbackLocked). Files
-	// at this version still load, including ones that carry log entries
-	// because an append-format binary wrote them before the version bump.
+	// reads. A clean close compacts to it only when no records remain
+	// (compactForRollbackLocked). Files at versions 1 and 2 still load,
+	// including ones that carry log entries because an append-format binary
+	// wrote them before the version bump.
 	fairUseOutboxSingleObjectVersion = 1
 
 	maxFairUseOutboxStateBytes = 8 << 20
@@ -364,7 +369,9 @@ func applyFairUseOutboxOp(state *fairUseOutboxState, entry fairUseOutboxLogEntry
 }
 
 func validateFairUseOutboxState(state fairUseOutboxState) error {
-	if (state.Version != fairUseOutboxVersion && state.Version != fairUseOutboxSingleObjectVersion) || state.Records == nil {
+	if (state.Version != fairUseOutboxVersion &&
+		state.Version != fairUseOutboxAppendV1Version &&
+		state.Version != fairUseOutboxSingleObjectVersion) || state.Records == nil {
 		return errors.New("unsupported state")
 	}
 	if len(state.Records) > maxFairUseOutboxRecords {
@@ -830,18 +837,25 @@ func (o *fileFairUseOutbox) close() error {
 	return errors.Join(compactErr, o.closeLock())
 }
 
-// compactForRollbackLocked rewrites the outbox as one single-object-version
-// base with no log entries, the format a pre-append binary reads, so a clean
-// shutdown leaves a file that a binary rollback can start from. It is skipped
-// once a failure has latched: the file may then hold an entry that synced
-// after its caller was told the write failed, which the in-memory state never
-// applied, and only replaying the file on the next start reconciles the two.
+// compactForRollbackLocked compacts the outbox to a single base object with no
+// log entries on clean shutdown. When no records remain, it writes the
+// single-object version-1 format accepted by older binaries; when records
+// remain, it keeps fairUseOutboxVersion so binaries that only check legacy
+// :batches dedup keys refuse startup rather than double-counting commits made
+// to :batches:v2. It is skipped once a failure has latched: the file may then
+// hold an entry that synced after its caller was told the write failed, which
+// the in-memory state never applied, and only replaying the file on the next
+// start reconciles the two.
 func (o *fileFairUseOutbox) compactForRollbackLocked() error {
 	if o.fatalErr != nil {
 		return nil
 	}
 	state := o.state
-	state.Version = fairUseOutboxSingleObjectVersion
+	if len(state.Records) == 0 {
+		state.Version = fairUseOutboxSingleObjectVersion
+	} else {
+		state.Version = fairUseOutboxVersion
+	}
 	return o.writeState(state)
 }
 

@@ -175,6 +175,22 @@ func TestGlobalPerSourceStreamCapPreventsMultiCarrierStarvation(t *testing.T) {
 	_ = attackerC0.Close()
 	_ = sessions[0].conns[0].Close()
 	waitDone(t, attackerD0, "attacker carrier 0 teardown")
+	// On abrupt disconnect, releaseSlot runs in a background DiscardAbortedStream
+	// goroutine; wait for the source count to drop before reconnecting.
+	attackerKey := sourcePrefix(&net.TCPAddr{IP: net.ParseIP("203.0.113.10"), Port: 12345})
+	releaseDeadline := time.Now().Add(2 * time.Second)
+	for {
+		s.streamPerIP.mu.Lock()
+		got := s.streamPerIP.counts[attackerKey]
+		s.streamPerIP.mu.Unlock()
+		if got == perSourceLimit-1 {
+			break
+		}
+		if time.Now().After(releaseDeadline) {
+			t.Fatalf("attacker source count = %d after teardown, want %d", got, perSourceLimit-1)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 
 	reopenedClient, reopenedDone := startPublicStream(t, s, "203.0.113.10", hosts[2])
 	waitOpened(t, sessions[2].opened, "attacker reopened after release")
