@@ -401,9 +401,13 @@ at the fleet-wide dial rate and drains as the retention window ends.
   carrier dials/s across all instances before the default fills.
 - To resize: capacity = retention seconds × peak fleet-wide dials/s × 1.5. Startup fails
   outside `1`–`1000000`. Set the same value on every instance sharing `--hmac-nonce-store`.
-- The file store rewrites its whole state file on every admission (about 56 bytes per live entry),
-  so a large, busy store costs proportionally more I/O per dial. Deployments sustaining hundreds of
-  dials per second should implement `HMACNonceStore` on a transactional database instead.
+- By default, the file store appends and fsyncs one short line (up to 54 bytes) to a sidecar `.wal`
+  file on each admission and compacts into the JSON snapshot (about 56 bytes per live entry) on
+  reopen, after capacity sweeps, every 1,024 WAL entries, when the WAL reaches its size cap, or at
+  most once every 30 seconds once entries expire. Full snapshot rewrites on every admission apply only
+  when `--hmac-nonce-snapshot-sync` (`RELAYD_HMAC_NONCE_SNAPSHOT_SYNC`) is enabled (for rolling
+  upgrades while older replicas that do not read `.wal` share the path). Deployments sustaining
+  hundreds of dials per second should implement `HMACNonceStore` on a transactional database instead.
 - Lowering the capacity below the current live entry count does not fail startup: new dials are
   refused and the fill ratio reads above `1` until enough entries expire.
 

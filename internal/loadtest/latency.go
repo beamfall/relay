@@ -222,6 +222,7 @@ func RunLatency(ctx context.Context, opts LatencyOptions) (LatencyResult, error)
 		MaxPublicConns:            opts.MediaStreams + 8,
 		MaxPublicConnsPerIP:       opts.MediaStreams + 8,
 		MaxStreamsPerIPPerCarrier: opts.MediaStreams + 8,
+		MaxStreamsPerIP:           opts.MediaStreams + 8,
 		Logger:                    slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	if err != nil {

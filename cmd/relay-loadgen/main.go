@@ -125,6 +125,7 @@ func main() {
 		MaxPublicConns:            *streams + 8,
 		MaxPublicConnsPerIP:       *streams + 8,
 		MaxStreamsPerIPPerCarrier: *streams + 8,
+		MaxStreamsPerIP:           *streams + 8,
 		FairUse: relay.FairUseConfig{
 			Enabled:           *fairUse,
 			WindowDays:        30,
