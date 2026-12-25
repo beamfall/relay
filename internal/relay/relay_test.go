@@ -25,6 +25,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/quic-go/quic-go"
+
 	"github.com/beamfall/relay/internal/cache"
 	"github.com/beamfall/relay/internal/protocol"
 	"github.com/beamfall/relay/internal/relay"
@@ -386,9 +388,12 @@ func TestQUICCarrierRefusalsReachTheHome(t *testing.T) {
 				"first":  {ID: "carrier-1"},
 				"second": {ID: "carrier-2"},
 			}
-			node := startRelay(t, ctx, tc.cfg)
+			var logs syncBuffer
+			tc.cfg.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+			// The home closes first, so the test never waits this long.
+			node := startRelay(t, ctx, relay.WithQUICRefusalLinger(tc.cfg, time.Minute))
 			defer node.Close()
-			connect := func(token, hostname string) protocol.FrameReadWriter {
+			connect := func(token, hostname string) (*quic.Conn, protocol.FrameReadWriter) {
 				t.Helper()
 				conn := dialQUICCarrier(t, ctx, node.QUICAddr())
 				t.Cleanup(func() { _ = conn.CloseWithError(0, "") })
@@ -402,13 +407,26 @@ func TestQUICCarrierRefusalsReachTheHome(t *testing.T) {
 				}}); err != nil {
 					t.Fatal(err)
 				}
-				return stream
+				return conn, stream
 			}
-			if frame, err := protocol.ReadFrame(connect("first", testHost)); err != nil || frame.Type != protocol.FrameAck {
+			_, first := connect("first", testHost)
+			if frame, err := protocol.ReadFrame(first); err != nil || frame.Type != protocol.FrameAck {
 				t.Fatalf("first carrier: %+v, %v", frame, err)
 			}
-			refused := connect("second", tc.second)
-			time.Sleep(100 * time.Millisecond) // a home that is slow to read
+			conn, refused := connect("second", tc.second)
+			// A home that is slow to read: the relay has refused it, and a relay
+			// that did not wait would close the connection now.
+			for deadline := time.Now().Add(5 * time.Second); !strings.Contains(logs.String(), "carrier refused"); {
+				if time.Now().After(deadline) {
+					t.Fatalf("the relay did not refuse the second carrier; logs:\n%s", logs.String())
+				}
+				time.Sleep(time.Millisecond)
+			}
+			select {
+			case <-conn.Context().Done():
+				t.Fatal("the relay closed the connection before the home read the refusal")
+			case <-time.After(100 * time.Millisecond):
+			}
 			frame, err := protocol.ReadFrame(refused)
 			if err != nil || frame.Type != protocol.FrameError || frame.Error != tc.reason {
 				t.Fatalf("refusal = %+v, %v; want %q", frame, err, tc.reason)

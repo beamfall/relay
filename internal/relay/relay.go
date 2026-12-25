@@ -218,6 +218,10 @@ type Config struct {
 	// in-package test seam (nil in production) that lets tests present distinct
 	// source addresses over loopback.
 	listenCarrier func(network, address string) (net.Listener, error)
+	// quicRefusalLinger replaces the quicRefusalLinger constant. It is a test
+	// seam (zero in production) that lets a test hold a refused carrier open
+	// until it has read the refusal, however slow the machine is.
+	quicRefusalLinger time.Duration
 	// ShutdownGrace bounds how long shutdown waits for in-flight relayed
 	// streams to finish before force-closing carrier sessions. On shutdown the
 	// public listener is closed first (no new connections accepted), then active
@@ -306,6 +310,7 @@ type Server struct {
 	clientWriteStallT      time.Duration         // closes a stream whose public client accepts no bytes this long
 	publicPeekT            time.Duration         // TLS ClientHello peek deadline (SNI-blind routing)
 	carrierHandshakeT      time.Duration
+	quicRefusalLinger      time.Duration // test seam; zero uses the constant
 	streamMu               sync.Mutex
 	streamDraining         bool
 	streamWG               sync.WaitGroup // tracks in-flight relayed public streams (for drain)
@@ -485,6 +490,7 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 		clientWriteStallT:      cfg.ClientWriteStallTimeout,
 		publicPeekT:            cfg.PublicPeekTimeout,
 		carrierHandshakeT:      cfg.CarrierHandshakeTimeout,
+		quicRefusalLinger:      cfg.quicRefusalLinger,
 		shutdownGrace:          cfg.ShutdownGrace,
 		expiredSessionDrain:    cfg.ExpiredSessionDrain,
 		supersededMaxAge:       cfg.SupersededStreamMaxAge,
@@ -1108,9 +1114,13 @@ const quicRefusalLinger = 250 * time.Millisecond
 // waits for the client to close. A connection close discards stream data the
 // client has not read yet, and a client that never sees the refusal treats the
 // relay as unreachable over QUIC and falls back to TLS/TCP (CORE-2283).
-func lingerQUICRefusal(closed <-chan struct{}, hsStream *quic.Stream) {
+func (s *Server) lingerQUICRefusal(closed <-chan struct{}, hsStream *quic.Stream) {
 	_ = hsStream.Close()
-	timer := time.NewTimer(quicRefusalLinger)
+	linger := quicRefusalLinger
+	if s.quicRefusalLinger > 0 {
+		linger = s.quicRefusalLinger
+	}
+	timer := time.NewTimer(linger)
 	defer timer.Stop()
 	select {
 	case <-closed:
@@ -1185,19 +1195,19 @@ func (s *Server) handleQUICCarrierConn(ctx, pendingCtx context.Context, conn *qu
 	if !ok {
 		// Still counted as pending (the caller ends it), so refused sources
 		// cannot pile up lingering connections.
-		lingerQUICRefusal(conn.Context().Done(), hsStream)
+		s.lingerQUICRefusal(conn.Context().Done(), hsStream)
 		return
 	}
 	if verified.Surface == protocol.SurfaceReachProbe {
 		endPending()
 		s.serveReachProbe(ctx, hsStream, conn.RemoteAddr(), verified)
-		lingerQUICRefusal(conn.Context().Done(), hsStream)
+		s.lingerQUICRefusal(conn.Context().Done(), hsStream)
 		return
 	}
 	releaseSlot, ok := s.reserveCarrierSlot(hsStream)
 	if !ok {
 		// Still counted as pending, as above.
-		lingerQUICRefusal(conn.Context().Done(), hsStream)
+		s.lingerQUICRefusal(conn.Context().Done(), hsStream)
 		return
 	}
 	endPending()
@@ -1790,7 +1800,7 @@ func (s *Server) refuseRevokedCarrier(rw protocol.FrameReadWriter, session proto
 func (s *Server) refuseCarrierSession(rw protocol.FrameReadWriter, session protocol.Session, reason string) {
 	_ = s.writeAckFrame(rw, protocol.Frame{Type: protocol.FrameError, Error: reason})
 	if hsStream, ok := rw.(*quic.Stream); ok {
-		lingerQUICRefusal(session.CloseChan(), hsStream)
+		s.lingerQUICRefusal(session.CloseChan(), hsStream)
 	}
 	_ = session.Close()
 }
