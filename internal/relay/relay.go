@@ -218,6 +218,10 @@ type Config struct {
 	// in-package test seam (nil in production) that lets tests present distinct
 	// source addresses over loopback.
 	listenCarrier func(network, address string) (net.Listener, error)
+	// quicRefusalLinger replaces the quicRefusalLinger constant. It is a test
+	// seam (zero in production) that lets a test hold a refused carrier open
+	// until it has read the refusal, however slow the machine is.
+	quicRefusalLinger time.Duration
 	// ShutdownGrace bounds how long shutdown waits for in-flight relayed
 	// streams to finish before force-closing carrier sessions. On shutdown the
 	// public listener is closed first (no new connections accepted), then active
@@ -306,6 +310,7 @@ type Server struct {
 	clientWriteStallT      time.Duration         // closes a stream whose public client accepts no bytes this long
 	publicPeekT            time.Duration         // TLS ClientHello peek deadline (SNI-blind routing)
 	carrierHandshakeT      time.Duration
+	quicRefusalLinger      time.Duration // test seam; zero uses the constant
 	streamMu               sync.Mutex
 	streamDraining         bool
 	streamWG               sync.WaitGroup // tracks in-flight relayed public streams (for drain)
@@ -485,6 +490,7 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 		clientWriteStallT:      cfg.ClientWriteStallTimeout,
 		publicPeekT:            cfg.PublicPeekTimeout,
 		carrierHandshakeT:      cfg.CarrierHandshakeTimeout,
+		quicRefusalLinger:      cfg.quicRefusalLinger,
 		shutdownGrace:          cfg.ShutdownGrace,
 		expiredSessionDrain:    cfg.ExpiredSessionDrain,
 		supersededMaxAge:       cfg.SupersededStreamMaxAge,
@@ -1108,12 +1114,16 @@ const quicRefusalLinger = 250 * time.Millisecond
 // waits for the client to close. A connection close discards stream data the
 // client has not read yet, and a client that never sees the refusal treats the
 // relay as unreachable over QUIC and falls back to TLS/TCP (CORE-2283).
-func lingerQUICRefusal(conn *quic.Conn, hsStream *quic.Stream) {
+func (s *Server) lingerQUICRefusal(closed <-chan struct{}, hsStream *quic.Stream) {
 	_ = hsStream.Close()
-	timer := time.NewTimer(quicRefusalLinger)
+	linger := quicRefusalLinger
+	if s.quicRefusalLinger > 0 {
+		linger = s.quicRefusalLinger
+	}
+	timer := time.NewTimer(linger)
 	defer timer.Stop()
 	select {
-	case <-conn.Context().Done():
+	case <-closed:
 	case <-timer.C:
 	}
 }
@@ -1185,20 +1195,22 @@ func (s *Server) handleQUICCarrierConn(ctx, pendingCtx context.Context, conn *qu
 	if !ok {
 		// Still counted as pending (the caller ends it), so refused sources
 		// cannot pile up lingering connections.
-		lingerQUICRefusal(conn, hsStream)
+		s.lingerQUICRefusal(conn.Context().Done(), hsStream)
 		return
 	}
 	if verified.Surface == protocol.SurfaceReachProbe {
 		endPending()
 		s.serveReachProbe(ctx, hsStream, conn.RemoteAddr(), verified)
-		lingerQUICRefusal(conn, hsStream)
+		s.lingerQUICRefusal(conn.Context().Done(), hsStream)
 		return
 	}
 	releaseSlot, ok := s.reserveCarrierSlot(hsStream)
-	endPending()
 	if !ok {
+		// Still counted as pending, as above.
+		s.lingerQUICRefusal(conn.Context().Done(), hsStream)
 		return
 	}
+	endPending()
 	defer releaseSlot()
 	session := protocol.NewQUICSession(conn)
 	s.serveCarrierSession(ctx, hsStream, session, verified)
@@ -1471,8 +1483,7 @@ func (s *Server) serveCarrierSession(ctx context.Context, rw protocol.FrameReadW
 	if !s.acquireCarrierSlot(carrier) {
 		s.metrics.recordRefusal(refusalOverCapacity)
 		s.logger.Warn("carrier refused", "reason", "carrier_slot_cap")
-		_ = s.writeAckFrame(rw, protocol.Frame{Type: protocol.FrameError, Error: "carrier slot cap reached"})
-		_ = session.Close()
+		s.refuseCarrierSession(rw, session, "carrier slot cap reached")
 		return
 	}
 	defer s.releaseCarrierSlot(carrier)
@@ -1502,8 +1513,7 @@ func (s *Server) serveCarrierSession(ctx context.Context, rw protocol.FrameReadW
 		s.registry.unregister(carrier)
 		s.metrics.recordRefusal(refusalConflict)
 		s.logger.Warn("carrier refused", "reason", "no_accepted_hostnames")
-		_ = s.writeAckFrame(rw, protocol.Frame{Type: protocol.FrameError, Error: "no hostnames accepted"})
-		_ = session.Close()
+		s.refuseCarrierSession(rw, session, "no hostnames accepted")
 		return
 	}
 	if err := s.writeAckFrame(rw, protocol.Frame{Type: protocol.FrameAck, Ack: &protocol.Ack{
@@ -1782,7 +1792,16 @@ func (s *Server) closeWhenRevoked(session protocol.Session, verified VerifiedCar
 // verification and its registration.
 func (s *Server) refuseRevokedCarrier(rw protocol.FrameReadWriter, session protocol.Session, verified VerifiedCarrier) {
 	s.logRevoked(verified)
-	_ = s.writeAckFrame(rw, protocol.Frame{Type: protocol.FrameError, Error: "unauthorized"})
+	s.refuseCarrierSession(rw, session, "unauthorized")
+}
+
+// refuseCarrierSession tells the home why its verified carrier is refused, then
+// closes the session.
+func (s *Server) refuseCarrierSession(rw protocol.FrameReadWriter, session protocol.Session, reason string) {
+	_ = s.writeAckFrame(rw, protocol.Frame{Type: protocol.FrameError, Error: reason})
+	if hsStream, ok := rw.(*quic.Stream); ok {
+		s.lingerQUICRefusal(session.CloseChan(), hsStream)
+	}
 	_ = session.Close()
 }
 

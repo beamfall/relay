@@ -25,6 +25,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/quic-go/quic-go"
+
 	"github.com/beamfall/relay/internal/cache"
 	"github.com/beamfall/relay/internal/protocol"
 	"github.com/beamfall/relay/internal/relay"
@@ -365,6 +367,71 @@ func TestDefaultTransportTakesAQUICRefusalAsTheAnswer(t *testing.T) {
 	}
 	if got := logs.String(); strings.Contains(got, "trying TLS/TCP") {
 		t.Fatalf("the client fell back to TLS/TCP after the relay refused it over QUIC; logs:\n%s", got)
+	}
+}
+
+// A home whose verified carrier is refused must be able to read why, over QUIC
+// as over TLS/TCP. A QUIC connection close discards what the home has not read.
+func TestQUICCarrierRefusalsReachTheHome(t *testing.T) {
+	for _, tc := range []struct {
+		reason string
+		cfg    relay.Config
+		second string // hostname the second carrier's token is for
+	}{
+		{"over capacity", relay.Config{MaxCarrierConns: 1}, "second-home.relay.test"},
+		{"no hostnames accepted", relay.Config{}, testHost},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			tc.cfg.TokenVerifier = mapTokenVerifier{
+				"first":  {ID: "carrier-1"},
+				"second": {ID: "carrier-2"},
+			}
+			var logs syncBuffer
+			tc.cfg.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+			// The home closes first, so the test never waits this long.
+			node := startRelay(t, ctx, relay.WithQUICRefusalLinger(tc.cfg, time.Minute))
+			defer node.Close()
+			connect := func(token, hostname string) (*quic.Conn, protocol.FrameReadWriter) {
+				t.Helper()
+				conn := dialQUICCarrier(t, ctx, node.QUICAddr())
+				t.Cleanup(func() { _ = conn.CloseWithError(0, "") })
+				stream, err := conn.OpenStreamSync(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_ = stream.SetDeadline(time.Now().Add(5 * time.Second))
+				if err := protocol.WriteFrame(stream, protocol.Frame{Type: protocol.FrameHello, Hello: &protocol.Hello{
+					Version: protocol.Version, Token: []byte(token), Hostnames: []string{hostname},
+				}}); err != nil {
+					t.Fatal(err)
+				}
+				return conn, stream
+			}
+			_, first := connect("first", testHost)
+			if frame, err := protocol.ReadFrame(first); err != nil || frame.Type != protocol.FrameAck {
+				t.Fatalf("first carrier: %+v, %v", frame, err)
+			}
+			conn, refused := connect("second", tc.second)
+			// A home that is slow to read: the relay has refused it, and a relay
+			// that did not wait would close the connection now.
+			for deadline := time.Now().Add(5 * time.Second); !strings.Contains(logs.String(), "carrier refused"); {
+				if time.Now().After(deadline) {
+					t.Fatalf("the relay did not refuse the second carrier; logs:\n%s", logs.String())
+				}
+				time.Sleep(time.Millisecond)
+			}
+			select {
+			case <-conn.Context().Done():
+				t.Fatal("the relay closed the connection before the home read the refusal")
+			case <-time.After(100 * time.Millisecond):
+			}
+			frame, err := protocol.ReadFrame(refused)
+			if err != nil || frame.Type != protocol.FrameError || frame.Error != tc.reason {
+				t.Fatalf("refusal = %+v, %v; want %q", frame, err, tc.reason)
+			}
+		})
 	}
 }
 
