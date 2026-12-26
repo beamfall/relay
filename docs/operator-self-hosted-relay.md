@@ -169,12 +169,12 @@ older ACME-through-relay bootstrap requirement moot.
 
 ## Privacy Posture
 
-The relay sees SNI hostnames, connection metadata, and traffic volumes. It never sees content,
-HTTP requests, Stream Tokens, or plaintext media bytes because TLS terminates on the home
-server.
+The passthrough relay sees SNI hostnames, connection metadata and traffic volumes. TLS keeps
+HTTP requests, Stream Tokens and media encrypted between the client and home server.
+The [optional cache](relay-threat-model.md#optional-media-cache) has its own HTTPS listener.
 
-Public connection logs redact hostnames, remote addresses, and carrier ids by default. Operators
-can opt into those fields with `--redact-connection-logs=false` or
+Public connection logs redact hostnames, remote addresses, and carrier ids by default. Hosted mode
+requires this redaction. Self-hosted HMAC operators can opt into those fields with `--redact-connection-logs=false` or
 `RELAYD_REDACT_CONNECTION_LOGS=false`. Logs must not include tunnel token bytes or relayed payload
 bytes.
 
@@ -384,6 +384,25 @@ Deploy trace-free Cloud minting first. Allow existing tokens to expire before up
 Relay: the verifier rejects the retired trace claim. A failed key reload retains the last
 valid key set. Publish complete key sets by atomic rename. Polling compares decoded keys
 even when the replacement preserves file size and modification time.
+
+### Upgrading hosted instances
+
+Before restarting each `--token-mode hosted` instance, set these values in its deployment
+configuration. Use the exact lowercase mode name. Command-line settings take precedence
+over environment defaults.
+
+| Setting | Hosted requirement |
+| --- | --- |
+| `RELAYD_RATE_BYTES_PER_SEC` | Set a positive sustained byte rate per carrier based on available bandwidth. |
+| `RELAYD_FAIR_USE_ENABLED` | Set to `true`. |
+| `RELAYD_FAIR_USE_HARD_LIMIT_BYTES` | Set a positive byte allowance per tunnel for the configured rolling window. |
+| `RELAYD_REDACT_CONNECTION_LOGS` | Keep the default `true`. |
+| `BEAMFALL_RELAY_DEV`, `RELAYD_FAIR_USE_ALLOW_INSECURE_REDIS` | Unset both. Hosted startup rejects either override set to `1`. |
+| `RELAYD_HOSTED_REDIS_URL`, `RELAYD_FAIR_USE_REDIS_URL` (when using Redis accounting) | Use `rediss://` with certificate verification for remote Redis. Loopback and local Unix sockets are also supported. |
+
+Keep Redis credentials in the deployment’s secret store. Test with synthetic traffic before
+rolling out. Startup rejects an incomplete hosted profile before opening listeners. The HMAC
+defaults remain unchanged. See [shared deployment sizing](#hosted--multi-tenant-deployments).
 
 ### Replay Nonce Store Sizing
 
@@ -916,9 +935,9 @@ are the same trusted party. If you instead expose a relay to **untrusted or mult
 
 Each covers a different axis: the rate limit bounds instantaneous bandwidth, fair-use bounds
 total volume over time. Enabling only one leaves the other axis unbounded, so a hosted relay
-needs both. `relayd` emits a startup **warning** when it launches with neither control active
-(`no abuse controls enabled …`); treat that warning as a hard blocker for any multi-tenant
-deployment.
+needs both. Hosted token mode [enforces these settings at startup](#upgrading-hosted-instances).
+HMAC mode still permits a single trusted operator to run with neither control and logs a warning
+in that case. For a shared HMAC deployment, configure and verify both controls explicitly.
 
 Neither control stops one home's viewers from taking every stream. All homes share the relay's
 stream memory (40 streams at the defaults), but one home may hold up to `--stream-cap` of them (64

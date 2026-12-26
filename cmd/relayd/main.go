@@ -79,7 +79,7 @@ func main() {
 		certFile                 = flag.String("carrier-cert", os.Getenv("RELAYD_CARRIER_CERT"), "carrier TLS certificate file")
 		keyFile                  = flag.String("carrier-key", os.Getenv("RELAYD_CARRIER_KEY"), "carrier TLS key file")
 		tokenFile                = flag.String("token-file", os.Getenv("RELAYD_TOKEN_FILE"), "carrier token/secret file for self-hosted/test deployments (see --token-mode)")
-		tokenMode                = flag.String("token-mode", config.EnvOrDefault(os.Getenv("RELAYD_TOKEN_MODE"), defaultTokenMode), "carrier token verification mode: 'hmac' (production default; the token file/env value is a shared SECRET and carriers present expiring, replay-resistant v2 tunnel tokens), 'hosted' (Ed25519 tokens minted by beamfall-cloud; requires --hosted-pubkeys-file), or 'static' (insecure development only; requires BEAMFALL_RELAY_DEV=1)")
+		tokenMode                = flag.String("token-mode", config.EnvOrDefault(os.Getenv("RELAYD_TOKEN_MODE"), defaultTokenMode), "carrier token verification mode: 'hmac' (production default; the token file/env value is a shared SECRET and carriers present expiring, replay-resistant v2 tunnel tokens), 'hosted' (Ed25519 tokens minted by beamfall-cloud; requires --hosted-pubkeys-file, rate and fair-use hard limits, and redacted logs), or 'static' (insecure development only; requires BEAMFALL_RELAY_DEV=1)")
 		hostedPubkeysFile        = flag.String("hosted-pubkeys-file", os.Getenv("RELAYD_HOSTED_PUBKEYS_FILE"), "hosted token mode only: JSON map of key_id to base64 Ed25519 public key (reloaded on SIGHUP and keyset poll)")
 		hmacNonceStorePath       = flag.String("hmac-nonce-store", config.EnvOrDefault(os.Getenv("RELAYD_HMAC_NONCE_STORE"), defaultHMACNonceStorePath), "hmac token mode: persistent replay-state file. All relay instances must use the same path on storage with POSIX lock/atomic-rename semantics; hosted mode requires RELAYD_HOSTED_REDIS_URL instead")
 		hmacNonceSnapshotSync    = flag.Bool("hmac-nonce-snapshot-sync", hmacNonceSnapshotSyncDefault, "hmac token mode: compact every admission into the JSON snapshot instead of WAL-only appends (enable during rolling upgrades while older replicas that do not read .wal share the path)")
@@ -114,7 +114,7 @@ func main() {
 		clientWriteStallTimeout  = flag.Duration("client-write-stall-timeout", clientWriteStallTimeoutDefault, "close a stream whose public client accepts no bytes for this long while the relay holds data for it; a client that takes any bytes inside the period keeps its stream; 0 uses the 5m default")
 		streamMemoryBudgetBytes  = flag.Int64("stream-memory-budget-bytes", streamMemoryBudgetDefault, "memory relayed streams may buffer in total; the relay carries at most this divided by one stream's worst-case buffer (twice the yamux stream window, or the 8 MiB QUIC stream window if larger) and refuses streams beyond it; keep the host memory limit at least 128 MiB above it; 0 uses the 320 MiB default")
 	)
-	flag.Parse()
+	parseRelaydFlags(flag.CommandLine, "relayd", os.Args[1:])
 
 	if err := protocol.ValidateYamuxStreamWindowBytes(int64(*yamuxStreamWindowBytes)); err != nil {
 		problems.addEnv("RELAYD_YAMUX_STREAM_WINDOW_BYTES", err.Error())
@@ -129,6 +129,14 @@ func main() {
 	if err != nil {
 		problems.addEnv("RELAYD_ADMIN_METRICS_TOKEN_FILE", err.Error())
 	}
+	checkListeners(&problems, *publicAddr, *carrierAddr, resolveQUICAddr(*quicAddr, *carrierAddr), *adminAddr,
+		*adminAllowPublic, len(adminMetricsToken) != 0 || *adminMetricsTokenFile != "")
+	fairUse := relay.FairUseConfig{
+		Enabled: *fairUseEnabled, HardLimitBytes: *fairUseHardLimitBytes, Store: *fairUseStore,
+		RedisURL: *fairUseRedisURL, WindowDays: *fairUseWindowDays,
+		LeaseTTL: *fairUseLeaseTTL, FenceMargin: *fairUseFenceMargin,
+	}
+	checkTrafficPolicy(&problems, *tokenMode, *rateBytes, *redactConnectionLogs, fairUse)
 	credentials := loadCredentials(&problems, credentialSettings{
 		tokenMode:          *tokenMode,
 		devMode:            os.Getenv(config.DevModeEnv),
@@ -145,14 +153,6 @@ func main() {
 	})
 	if credentials.hostedStore != nil {
 		defer credentials.hostedStore.Close() //nolint:errcheck // shutdown
-	}
-	checkListeners(&problems, *publicAddr, *carrierAddr, resolveQUICAddr(*quicAddr, *carrierAddr), *adminAddr,
-		*adminAllowPublic, len(adminMetricsToken) != 0 || *adminMetricsTokenFile != "")
-	if err := (relay.FairUseConfig{
-		Enabled: *fairUseEnabled, Store: *fairUseStore, RedisURL: *fairUseRedisURL, WindowDays: *fairUseWindowDays,
-		LeaseTTL: *fairUseLeaseTTL, FenceMargin: *fairUseFenceMargin,
-	}).Validate(); err != nil {
-		problems.add("--fair-use-* (RELAYD_FAIR_USE_*)", err.Error())
 	}
 	if err := problems.err(); err != nil {
 		log.Fatal(err)
@@ -223,12 +223,8 @@ func main() {
 	if err != nil {
 		log.Fatalf("start relayd: %v", err)
 	}
-	// Hosted/multi-tenant deployments must run both abuse controls: a per-carrier
-	// byte rate limit AND fair-use accounting. With neither active a single
-	// tunnel can saturate a shared relay. Emit a startup notice so an operator
-	// who exposes this relay to untrusted tenants cannot miss the gap. Purely
-	// self-hosted single-tenant operators can ignore it (see
-	// docs/operator-self-hosted-relay.md, "Hosted / multi-tenant deployments").
+	// Hosted mode enforces both controls before startup. A self-hosted
+	// operator sharing a relay still needs the single-tenant default warning.
 	if *rateBytes <= 0 && !*fairUseEnabled {
 		logger.Warn("no abuse controls enabled: both --rate-bytes-per-sec and --fair-use-enabled are off; a single tunnel can saturate the relay. Enable both for any hosted/multi-tenant deployment (docs/operator-self-hosted-relay.md).")
 	}
@@ -258,19 +254,11 @@ func registerHMACNonceStoreCapacityFlag(fs *flag.FlagSet, envValue string) (*int
 }
 
 func runCacheServe(args []string) {
-	tenantCapDefault, err := config.Int64EnvOrDefault(os.Getenv("RELAYD_CACHE_TENANT_CAP_BYTES"), 0)
-	if err != nil {
-		log.Fatalf("load cache tenant cap default: %v", err)
-	}
-	adminAllowPublicDefault, err := config.BoolEnvOrDefault(os.Getenv("RELAYD_CACHE_ADMIN_ALLOW_PUBLIC"), false)
-	if err != nil {
-		log.Fatalf("load cache admin-allow-public default: %v", err)
-	}
-	maxConnsDefault, err := config.IntEnvOrDefault(os.Getenv("RELAYD_CACHE_MAX_CONNS"), cache.DefaultMaxConns)
-	if err != nil {
-		log.Fatalf("load cache max conns default: %v", err)
-	}
-	fs := flag.NewFlagSet("cache-serve", flag.ExitOnError)
+	var problems startupProblems
+	tenantCapDefault := fromEnv(&problems, "RELAYD_CACHE_TENANT_CAP_BYTES", config.Int64EnvOrDefault, 0)
+	adminAllowPublicDefault := fromEnv(&problems, "RELAYD_CACHE_ADMIN_ALLOW_PUBLIC", config.BoolEnvOrDefault, false)
+	maxConnsDefault := fromEnv(&problems, "RELAYD_CACHE_MAX_CONNS", config.IntEnvOrDefault, cache.DefaultMaxConns)
+	fs := flag.NewFlagSet("cache-serve", flag.ContinueOnError)
 	addr := fs.String("cache-addr", config.EnvOrDefault(os.Getenv("RELAYD_CACHE_ADDR"), ":9444"), "HTTPS Media Cache segment listener address")
 	adminAddr := fs.String("cache-admin-addr", config.EnvOrDefault(os.Getenv("RELAYD_CACHE_ADMIN_ADDR"), "127.0.0.1:9081"), "cache health/metrics listener address")
 	adminAllowPublic := fs.Bool("cache-admin-allow-public", adminAllowPublicDefault, "explicitly allow --cache-admin-addr to bind a non-loopback, non-private address")
@@ -282,8 +270,9 @@ func runCacheServe(args []string) {
 	storeDir := fs.String("cache-store-dir", config.EnvOrDefault(os.Getenv("RELAYD_CACHE_STORE_DIR"), "/var/lib/beamfall-relay/cache"), "cache segment store directory")
 	tenantCapBytes := fs.Int64("cache-tenant-cap-bytes", tenantCapDefault, "per-tenant cache hard cap in bytes; 0 = min(25 GiB, 10% free disk)")
 	maxConns := fs.Int("cache-max-conns", maxConnsDefault, "max concurrent HTTPS connections on the cache-serve listener; 0 uses the default")
-	if err := fs.Parse(args); err != nil {
-		log.Fatalf("parse cache flags: %v", err)
+	parseRelaydFlags(fs, "relayd cache-serve", args)
+	if err := problems.err(); err != nil {
+		log.Fatal(err)
 	}
 	tokenKey, err := config.SecretFromEnvOrFile(os.Getenv("RELAYD_CACHE_TOKEN_KEY"), *tokenKeyFile)
 	if err != nil {
@@ -336,15 +325,10 @@ func runCacheServe(args []string) {
 }
 
 func runCacheSupervisor(args []string) int {
-	cacheUIDDefault, err := config.IntEnvOrDefault(os.Getenv("RELAYD_CACHE_UID"), -1)
-	if err != nil {
-		log.Fatalf("load cache uid default: %v", err)
-	}
-	cacheGIDDefault, err := config.IntEnvOrDefault(os.Getenv("RELAYD_CACHE_GID"), -1)
-	if err != nil {
-		log.Fatalf("load cache gid default: %v", err)
-	}
-	fs := flag.NewFlagSet("cache-supervise", flag.ExitOnError)
+	var problems startupProblems
+	cacheUIDDefault := fromEnv(&problems, "RELAYD_CACHE_UID", config.IntEnvOrDefault, -1)
+	cacheGIDDefault := fromEnv(&problems, "RELAYD_CACHE_GID", config.IntEnvOrDefault, -1)
+	fs := flag.NewFlagSet("cache-supervise", flag.ContinueOnError)
 	restartBudget := fs.Int("restart-budget", 5, "cache-serve restart budget before operator alert and supervisor exit")
 	restartWindow := fs.Duration("restart-window", 10*time.Minute, "window for the cache-serve restart budget")
 	initialBackoff := fs.Duration("restart-backoff", time.Second, "initial cache-serve crash-loop backoff")
@@ -352,8 +336,9 @@ func runCacheSupervisor(args []string) int {
 	cacheUID := fs.Int("cache-uid", cacheUIDDefault, "numeric OS uid for the cache-serve child; -1 leaves the current uid")
 	cacheGID := fs.Int("cache-gid", cacheGIDDefault, "numeric OS gid for the cache-serve child; -1 leaves the current gid")
 	cacheLogFile := fs.String("cache-log-file", os.Getenv("RELAYD_CACHE_LOG_FILE"), "append-only log file for cache-serve stdout/stderr; empty inherits supervisor logs")
-	if err := fs.Parse(args); err != nil {
-		log.Fatalf("parse cache-supervise flags: %v", err)
+	parseRelaydFlags(fs, "relayd cache-supervise", args)
+	if err := problems.err(); err != nil {
+		log.Fatal(err)
 	}
 	childArgs := fs.Args()
 	if len(childArgs) > 0 && childArgs[0] == "--" {
@@ -565,7 +550,7 @@ func validateTokenMode(mode, devMode string) error {
 		return nil
 	}
 	if mode != tokenModeStatic {
-		return fmt.Errorf("unknown --token-mode %q (want %q, %q, or %q)", mode, tokenModeStatic, tokenModeHMAC, tokenModeHosted)
+		return fmt.Errorf("unknown --token-mode (want %q, %q, or %q)", tokenModeStatic, tokenModeHMAC, tokenModeHosted)
 	}
 	if devMode != "1" {
 		return fmt.Errorf("--token-mode %q is insecure-development-only and is refused in production because static bearer tokens never expire and are replayable if captured: set %s=1 to enable it", tokenModeStatic, config.DevModeEnv)

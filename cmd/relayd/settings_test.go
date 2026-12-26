@@ -85,6 +85,15 @@ func TestRelaydReportsEveryStartupProblemAtOnce(t *testing.T) {
 	wantAll(out, "--public-addr (RELAYD_PUBLIC_ADDR): must be an address", "--carrier-addr (RELAYD_CARRIER_ADDR): must be an address",
 		"needs --admin-allow-public", "needs --admin-metrics-token-file", "fair-use store must be memory or redis",
 		"--carrier-cert (RELAYD_CARRIER_CERT): is required")
+	hosted := run("RELAYD_TOKEN_MODE=hosted", "BEAMFALL_RELAY_DEV=1",
+		"RELAYD_HOSTED_REDIS_URL=redis://user:canary@redis.example",
+		"RELAYD_HOSTED_PUBKEYS_FILE=canary", "RELAYD_REDACT_CONNECTION_LOGS=false",
+		"RELAYD_FAIR_USE_ALLOW_INSECURE_REDIS=1")
+	wantAll(hosted, "RELAYD_RATE_BYTES_PER_SEC", "RELAYD_FAIR_USE_ENABLED", "RELAYD_FAIR_USE_HARD_LIMIT_BYTES",
+		"RELAYD_REDACT_CONNECTION_LOGS", "BEAMFALL_RELAY_DEV", "RELAYD_FAIR_USE_ALLOW_INSECURE_REDIS",
+		"RELAYD_HOSTED_PUBKEYS_FILE", "RELAYD_HOSTED_REDIS_URL", "rediss://")
+	out += hosted
+	out += run("RELAYD_TOKEN_MODE=canary")
 	if strings.Contains(out, "canary") {
 		t.Errorf("startup error repeats a value:\n%s", out)
 	}
@@ -176,5 +185,69 @@ func TestServersFileWatchPollsForChanges(t *testing.T) {
 			t.Fatal("the added server was never accepted")
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestHostedTrafficPolicy(t *testing.T) {
+	t.Setenv(relay.FairUseAllowInsecureRedisEnv, "")
+	for _, tc := range []struct {
+		name    string
+		rate    int64
+		enabled bool
+		limit   int64
+		redact  bool
+		want    string
+	}{
+		{"custom limits", 125000, true, 900000, true, ""},
+		{"lowest positive", 1, true, 1, true, ""},
+		{"zero rate", 0, true, 10, true, "RELAYD_RATE_BYTES_PER_SEC"},
+		{"negative rate", -1, true, 10, true, "RELAYD_RATE_BYTES_PER_SEC"},
+		{"accounting off", 50, false, 10, true, "RELAYD_FAIR_USE_ENABLED"},
+		{"zero limit", 50, true, 0, true, "RELAYD_FAIR_USE_HARD_LIMIT_BYTES"},
+		{"negative limit", 50, true, -1, true, "RELAYD_FAIR_USE_HARD_LIMIT_BYTES"},
+		{"unredacted", 50, true, 10, false, "RELAYD_REDACT_CONNECTION_LOGS"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var p startupProblems
+			checkTrafficPolicy(&p, tokenModeHosted, tc.rate, tc.redact, relay.FairUseConfig{
+				Enabled: tc.enabled, HardLimitBytes: tc.limit,
+			})
+			if tc.want == "" && len(p) != 0 || tc.want != "" && (len(p) != 1 || !strings.Contains(p[0], tc.want)) {
+				t.Fatalf("problems %v, want %q", p, tc.want)
+			}
+		})
+	}
+	for _, invalid := range []string{"HOSTED", " hosted", "hosted "} {
+		if validateTokenMode(invalid, "1") == nil {
+			t.Errorf("invalid mode accepted: %q", invalid)
+		}
+	}
+}
+
+func TestHostedFairUseTransport(t *testing.T) {
+	t.Setenv(relay.FairUseAllowInsecureRedisEnv, "")
+	cfg := relay.FairUseConfig{Enabled: true, Store: "redis", HardLimitBytes: 100}
+	for _, url := range []string{"redis://127.0.0.1", "redis://[::1]", "redis://localhost", "unix:///tmp/local.sock", "rediss://redis.example"} {
+		cfg.RedisURL = url
+		var p startupProblems
+		checkTrafficPolicy(&p, tokenModeHosted, 5, true, cfg)
+		if err := p.err(); err != nil {
+			t.Fatalf("%s: %v", url, err)
+		}
+	}
+	for _, url := range []string{"rediss://canary@redis.example?skip_verify=true", "redis://canary@%invalid", "redis://canary@redis.example"} {
+		cfg.RedisURL = url
+		var p startupProblems
+		checkTrafficPolicy(&p, tokenModeHosted, 5, true, cfg)
+		if len(p) != 1 || !strings.Contains(p[0], "RELAYD_FAIR_USE_REDIS_URL") || strings.Contains(p[0], "canary") {
+			t.Fatalf("want sanitized hosted Redis refusal, got %v", p)
+		}
+	}
+	t.Setenv(relay.FairUseAllowInsecureRedisEnv, "1")
+	var p startupProblems
+	checkTrafficPolicy(&p, tokenModeHMAC, 0, false, relay.FairUseConfig{})
+	checkTrafficPolicy(&p, tokenModeHMAC, 0, false, cfg)
+	if p.err() != nil {
+		t.Fatalf("self-hosted settings rejected: %v", p)
 	}
 }
