@@ -180,7 +180,9 @@ leases counted against the fleet stream cap for up to one lease TTL.
 
 Behaviour of one relay during a Redis outage at the defaults. "Outage" means Redis does not answer
 this relay. The duration counts from the start of the outage. The table assumes the local outbox
-has space. If it fills, active streams can close earlier, as described below.
+has space, all listeners are serving and at least one passthrough carrier remains connected.
+If the outbox fills, active streams can close earlier. Without a connected home server
+`/readyz` stays at 503 even after the store recovers.
 
 | Outage duration | Live streams | New stream opens | `/readyz` | Byte accounting |
 |---|---|---|---|---|
@@ -213,8 +215,9 @@ Operational rules:
 ## Launch Checklist
 
 - [ ] On every hosted instance verify a positive `--rate-bytes-per-sec`, `--fair-use-enabled=true`
-      and a positive `--fair-use-hard-limit-bytes`. The startup warning only fires when both
-      rate limiting and fair-use accounting are off.
+      and a positive `--fair-use-hard-limit-bytes`. Confirm the deployment passes the
+      [hosted startup checks](operator-self-hosted-relay.md#upgrading-hosted-instances)
+      for connection log redaction, disabled development overrides and Redis transport.
 - [ ] Verify that the service identity can read its carrier TLS private key and unrelated users
       cannot. Check the mounted file’s owner and permissions inside the deployed environment.
       Keep Cloud signing keys out of Relay. Record permission results without key material.

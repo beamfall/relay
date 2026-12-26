@@ -79,7 +79,7 @@ func main() {
 		certFile                 = flag.String("carrier-cert", os.Getenv("RELAYD_CARRIER_CERT"), "carrier TLS certificate file")
 		keyFile                  = flag.String("carrier-key", os.Getenv("RELAYD_CARRIER_KEY"), "carrier TLS key file")
 		tokenFile                = flag.String("token-file", os.Getenv("RELAYD_TOKEN_FILE"), "carrier token/secret file for self-hosted/test deployments (see --token-mode)")
-		tokenMode                = flag.String("token-mode", config.EnvOrDefault(os.Getenv("RELAYD_TOKEN_MODE"), defaultTokenMode), "carrier token verification mode: 'hmac' (production default; the token file/env value is a shared SECRET and carriers present expiring, replay-resistant v2 tunnel tokens), 'hosted' (Ed25519 tokens minted by beamfall-cloud; requires --hosted-pubkeys-file), or 'static' (insecure development only; requires BEAMFALL_RELAY_DEV=1)")
+		tokenMode                = flag.String("token-mode", config.EnvOrDefault(os.Getenv("RELAYD_TOKEN_MODE"), defaultTokenMode), "carrier token verification mode: 'hmac' (production default; the token file/env value is a shared SECRET and carriers present expiring, replay-resistant v2 tunnel tokens), 'hosted' (Ed25519 tokens minted by beamfall-cloud; requires --hosted-pubkeys-file, rate and fair-use hard limits, and redacted logs), or 'static' (insecure development only; requires BEAMFALL_RELAY_DEV=1)")
 		hostedPubkeysFile        = flag.String("hosted-pubkeys-file", os.Getenv("RELAYD_HOSTED_PUBKEYS_FILE"), "hosted token mode only: JSON map of key_id to base64 Ed25519 public key (reloaded on SIGHUP and keyset poll)")
 		hmacNonceStorePath       = flag.String("hmac-nonce-store", config.EnvOrDefault(os.Getenv("RELAYD_HMAC_NONCE_STORE"), defaultHMACNonceStorePath), "hmac token mode: persistent replay-state file. All relay instances must use the same path on storage with POSIX lock/atomic-rename semantics; hosted mode requires RELAYD_HOSTED_REDIS_URL instead")
 		hmacNonceSnapshotSync    = flag.Bool("hmac-nonce-snapshot-sync", hmacNonceSnapshotSyncDefault, "hmac token mode: compact every admission into the JSON snapshot instead of WAL-only appends (enable during rolling upgrades while older replicas that do not read .wal share the path)")
@@ -129,6 +129,14 @@ func main() {
 	if err != nil {
 		problems.addEnv("RELAYD_ADMIN_METRICS_TOKEN_FILE", err.Error())
 	}
+	checkListeners(&problems, *publicAddr, *carrierAddr, resolveQUICAddr(*quicAddr, *carrierAddr), *adminAddr,
+		*adminAllowPublic, len(adminMetricsToken) != 0 || *adminMetricsTokenFile != "")
+	fairUse := relay.FairUseConfig{
+		Enabled: *fairUseEnabled, HardLimitBytes: *fairUseHardLimitBytes, Store: *fairUseStore,
+		RedisURL: *fairUseRedisURL, WindowDays: *fairUseWindowDays,
+		LeaseTTL: *fairUseLeaseTTL, FenceMargin: *fairUseFenceMargin,
+	}
+	checkTrafficPolicy(&problems, *tokenMode, *rateBytes, *redactConnectionLogs, fairUse)
 	credentials := loadCredentials(&problems, credentialSettings{
 		tokenMode:          *tokenMode,
 		devMode:            os.Getenv(config.DevModeEnv),
@@ -145,14 +153,6 @@ func main() {
 	})
 	if credentials.hostedStore != nil {
 		defer credentials.hostedStore.Close() //nolint:errcheck // shutdown
-	}
-	checkListeners(&problems, *publicAddr, *carrierAddr, resolveQUICAddr(*quicAddr, *carrierAddr), *adminAddr,
-		*adminAllowPublic, len(adminMetricsToken) != 0 || *adminMetricsTokenFile != "")
-	if err := (relay.FairUseConfig{
-		Enabled: *fairUseEnabled, Store: *fairUseStore, RedisURL: *fairUseRedisURL, WindowDays: *fairUseWindowDays,
-		LeaseTTL: *fairUseLeaseTTL, FenceMargin: *fairUseFenceMargin,
-	}).Validate(); err != nil {
-		problems.add("--fair-use-* (RELAYD_FAIR_USE_*)", err.Error())
 	}
 	if err := problems.err(); err != nil {
 		log.Fatal(err)
@@ -223,12 +223,8 @@ func main() {
 	if err != nil {
 		log.Fatalf("start relayd: %v", err)
 	}
-	// Hosted/multi-tenant deployments must run both abuse controls: a per-carrier
-	// byte rate limit AND fair-use accounting. With neither active a single
-	// tunnel can saturate a shared relay. Emit a startup notice so an operator
-	// who exposes this relay to untrusted tenants cannot miss the gap. Purely
-	// self-hosted single-tenant operators can ignore it (see
-	// docs/operator-self-hosted-relay.md, "Hosted / multi-tenant deployments").
+	// Hosted mode enforces both controls before startup. A self-hosted
+	// operator sharing a relay still needs the single-tenant default warning.
 	if *rateBytes <= 0 && !*fairUseEnabled {
 		logger.Warn("no abuse controls enabled: both --rate-bytes-per-sec and --fair-use-enabled are off; a single tunnel can saturate the relay. Enable both for any hosted/multi-tenant deployment (docs/operator-self-hosted-relay.md).")
 	}
@@ -565,7 +561,7 @@ func validateTokenMode(mode, devMode string) error {
 		return nil
 	}
 	if mode != tokenModeStatic {
-		return fmt.Errorf("unknown --token-mode %q (want %q, %q, or %q)", mode, tokenModeStatic, tokenModeHMAC, tokenModeHosted)
+		return fmt.Errorf("unknown --token-mode (want %q, %q, or %q)", tokenModeStatic, tokenModeHMAC, tokenModeHosted)
 	}
 	if devMode != "1" {
 		return fmt.Errorf("--token-mode %q is insecure-development-only and is refused in production because static bearer tokens never expire and are replayable if captured: set %s=1 to enable it", tokenModeStatic, config.DevModeEnv)

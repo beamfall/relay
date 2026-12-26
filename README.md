@@ -154,6 +154,7 @@ See the [operator hardening guide](docs/operator-self-hosted-relay.md),
 
 `relayd --token-mode hosted` verifies short-lived Cloud tokens with reloadable Ed25519 public
 keys and [shared Redis replay protection](docs/operator-self-hosted-relay.md#hosted-replay-protection).
+Before upgrading, [configure hosted limits, log redaction and Redis transport](docs/operator-self-hosted-relay.md#upgrading-hosted-instances).
 Any future Beamfall-hosted offering must satisfy the independent controls in the
 [hosted launch runbook](docs/hosted-relay-launch-runbook.md).
 

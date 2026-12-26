@@ -40,6 +40,37 @@ func (p startupProblems) err() error {
 	return fmt.Errorf("relayd cannot start; fix these settings:\n  - %s", strings.Join(p, "\n  - "))
 }
 
+// checkTrafficPolicy validates the resolved flag values before relay.Start.
+func checkTrafficPolicy(p *startupProblems, mode string, rate int64, redact bool, fairUse relay.FairUseConfig) {
+	if mode == tokenModeHosted {
+		if rate <= 0 {
+			p.addEnv("RELAYD_RATE_BYTES_PER_SEC", "hosted mode requires a positive per-carrier byte rate")
+		}
+		if !fairUse.Enabled {
+			p.addEnv("RELAYD_FAIR_USE_ENABLED", "must be true in hosted mode")
+		}
+		if fairUse.HardLimitBytes <= 0 {
+			p.addEnv("RELAYD_FAIR_USE_HARD_LIMIT_BYTES", "hosted mode requires a positive byte limit")
+		}
+		if !redact {
+			p.addEnv("RELAYD_REDACT_CONNECTION_LOGS", "must be true in hosted mode")
+		}
+		if os.Getenv(relay.FairUseAllowInsecureRedisEnv) == "1" {
+			p.add(relay.FairUseAllowInsecureRedisEnv, "unset this override in hosted mode")
+		}
+		// Avoid suggesting a self-hosted plaintext override for a hosted URL.
+		if fairUse.Enabled && fairUse.Store == "redis" {
+			if err := relay.ValidateHostedRedisURL(fairUse.RedisURL); err != nil {
+				p.addEnv("RELAYD_FAIR_USE_REDIS_URL", err.Error())
+				return
+			}
+		}
+	}
+	if err := fairUse.Validate(); err != nil {
+		p.add("--fair-use-* (RELAYD_FAIR_USE_*)", err.Error())
+	}
+}
+
 // checkListeners finds addresses relayd cannot listen on and an exposed admin
 // listener that relay.Start would refuse.
 func checkListeners(p *startupProblems, public, carrier, quic, admin string, adminAllowPublic, adminToken bool) {
@@ -195,6 +226,12 @@ func loadHostedCredentials(p *startupProblems, s credentialSettings) credentials
 	if s.serversFile != "" || s.token != "" || s.tokenFile != "" || len(s.hostnames) > 0 {
 		p.addEnv("RELAYD_TOKEN_MODE", "hosted mode cannot be combined with --servers-file, a shared token, or --hostnames")
 	}
+	if s.devMode == "1" {
+		p.add(config.DevModeEnv, "unset development mode for hosted deployments")
+	}
+	if err := relay.ValidateHostedRedisURL(strings.TrimSpace(s.hostedRedisURL)); err != nil {
+		p.add("RELAYD_HOSTED_REDIS_URL", err.Error())
+	}
 	hv := &relay.HostedTokenVerifier{
 		Issuer:   hostedIssuer,
 		Audience: hostedAudience,
@@ -203,7 +240,9 @@ func loadHostedCredentials(p *startupProblems, s credentialSettings) credentials
 	}
 	reloader, err := newHostedPubkeysReloader(s.hostedPubkeysFile, hv, s.logger)
 	if err != nil {
-		p.addEnv("RELAYD_HOSTED_PUBKEYS_FILE", err.Error())
+		p.addEnv("RELAYD_HOSTED_PUBKEYS_FILE", "provide a readable JSON map of key IDs to base64 Ed25519 public keys")
+	}
+	if len(*p) != 0 {
 		return credentials{}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
