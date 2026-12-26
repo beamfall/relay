@@ -18,15 +18,16 @@ func TestQUICListenerCredit(t *testing.T) {
 	} {
 		q := quicListenerConfig(Config{StreamCap: tc.cap}, tc.limit)
 		want := min(uint64(tc.slots), quicvarint.Max/(2*window)) * 2 * window
-		if q.MaxStreamReceiveWindow != window || q.MaxIncomingStreams != 1 || q.MaxIncomingUniStreams != -1 ||
+		if q.InitialStreamReceiveWindow != window || q.MaxStreamReceiveWindow != window || q.MaxIncomingStreams != 1 || q.MaxIncomingUniStreams != -1 ||
 			q.InitialConnectionReceiveWindow != want || q.MaxConnectionReceiveWindow != want {
 			t.Fatalf("cap %d limit %d: unexpected listener credit %+v", tc.cap, tc.limit, q)
 		}
 	}
 	base := protocol.QUICConfig()
-	if base.MaxStreamReceiveWindow != 8<<20 || base.MaxConnectionReceiveWindow != 64<<20 || base.InitialConnectionReceiveWindow != 0 {
+	if base.InitialStreamReceiveWindow != 0 || base.MaxStreamReceiveWindow != 8<<20 || base.MaxConnectionReceiveWindow != 64<<20 || base.InitialConnectionReceiveWindow != 0 {
 		t.Fatal("tunnel receive defaults changed")
 	}
+	base.InitialStreamReceiveWindow = window
 	base.MaxStreamReceiveWindow = window
 	if !reflect.DeepEqual(quicListenerConfig(Config{CacheCarrierEnabled: true}, 40), base) {
 		t.Fatal("mixed listener changed more than the stream memory bound")

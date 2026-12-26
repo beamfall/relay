@@ -1160,6 +1160,7 @@ func (l *quicCarrierListener) Close() error {
 // The other direction still uses the client's own transport parameters.
 func quicListenerConfig(cfg Config, streamLimit int) *quic.Config {
 	q := protocol.QUICConfig()
+	q.InitialStreamReceiveWindow = protocol.QUICRelayStreamReceiveWindowBytes
 	q.MaxStreamReceiveWindow = protocol.QUICRelayStreamReceiveWindowBytes
 	if cfg.CacheCarrierEnabled {
 		// Cache peers can open streams independently of public admission.
