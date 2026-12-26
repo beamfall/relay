@@ -825,9 +825,11 @@ limit.
 - The budget covers stream buffers. When a public client stops reading, the home can fill one
   carrier stream window in the relay before flow control stops it: 4 MiB on the yamux carrier
   (in a buffer that can reach 8 MiB) or 512 KiB on the QUIC carrier. QUIC queues each frame
-  separately. A full stream of 128-byte frames held 13.25 times its payload in a Linux
-  loopback measurement with quic-go v0.66.0. The relay reserves 16 times the window
-  (8 MiB) per stream when QUIC is on, or the yamux cost if higher. This is a planning
+  separately. On Linux with quic-go v0.66.0, a stalled stream of 128-byte frames retained
+  13.25 times its payload on the Go heap at the old 8 MiB window. At 512 KiB the race
+  test measured 6,940,128 bytes (13.24 times the payload). These are heap deltas for one
+  stream, excluding the kernel socket buffers charged to the cgroup. The relay reserves
+  16 times the window (8 MiB) per stream when QUIC is on, or the yamux cost if higher. This is a planning
   allowance for that workload. Keep the process memory limit in place. The smaller QUIC
   window can reduce single-stream throughput on long round trips. The relay divides the budget by
   that per-stream cost and carries at most that many streams at once across all homes: 40 at the

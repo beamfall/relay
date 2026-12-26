@@ -28,7 +28,7 @@ override of `YamuxStreamWindowBytes` above zero SHALL replace the default.
 The relay SHALL carry at most as many streams at once as its stream memory budget divided by one
 stream's worst-case buffer, across all carriers, and SHALL refuse a public connection that would
 exceed that number. The worst-case buffer of a stream SHALL be twice the yamux stream window, or
-the QUIC stream receive window when the QUIC carrier is enabled and that window is larger. The
+16 times the relay QUIC stream receive window (512 KiB) when QUIC is enabled and that cost is larger. The
 default budget plus the relay's documented headroom SHALL fit the shipped memory limit.
 
 #### Scenario: Stalled readers at the stream limit
@@ -50,6 +50,11 @@ default budget plus the relay's documented headroom SHALL fit the shipped memory
 
 - **WHEN** the relay runs with its default stream memory budget
 - **THEN** the budget plus the documented headroom is at most 512 MiB
+
+#### Scenario: Small QUIC frames
+
+- **WHEN** a home fills a stalled relay stream with 128-byte QUIC frames
+- **THEN** the retained heap per stream multiplied by the default stream limit stays within the default stream memory budget
 
 ### Requirement: A public client that accepts no bytes is closed
 
