@@ -26,7 +26,7 @@ const QUICStreamReceiveWindowBytes = 8 * 1024 * 1024
 
 // QUICRelayStreamReceiveWindowBytes limits a stalled relay-side stream's
 // payload. The relay reserves additional space for queued frame buffers.
-const QUICRelayStreamReceiveWindowBytes = 512 * 1024
+const QUICRelayStreamReceiveWindowBytes = 64 * 1024
 
 // QUICConfig returns the base carrier config. The relay specializes receive
 // limits on its listener independently of the tunnel's receive limits.

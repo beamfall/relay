@@ -293,7 +293,7 @@ func TestStalledReadersStayInsideStreamMemoryBudget(t *testing.T) {
 		MaxStreamsPerIPPerCarrier: 1024,
 		MaxStreamsPerIP:           1024,
 	})
-	// startRelay turns the QUIC carrier on, so the limit counts its window.
+	// startRelay turns the QUIC carrier on, so the limit counts its frame reservation.
 	limit := relay.StreamMemoryStreamLimit(budget, 0, true)
 	const refused = 4
 
@@ -343,7 +343,7 @@ func TestDefaultStreamMemoryBudgetFitsShippedLimit(t *testing.T) {
 	if got := relay.StreamMemoryStreamLimit(1, 0, false); got != 1 {
 		t.Fatalf("stream limit for a tiny budget = %d, want 1", got)
 	}
-	if got := relay.StreamMemoryStreamLimit(64<<20, 1<<20, true); got != 8 {
-		t.Fatalf("stream limit with QUIC on = %d, want 8 (64 MiB / the 8 MiB QUIC window)", got)
+	if got := relay.StreamMemoryStreamLimit(64<<20, 1<<20, true); got != 4 {
+		t.Fatalf("stream limit with QUIC on = %d, want 4 (64 MiB / the 16 MiB QUIC reservation)", got)
 	}
 }

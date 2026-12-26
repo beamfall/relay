@@ -34,9 +34,10 @@ var errIdentityStreamCapReached = errors.New("identity stream cap reached")
 // relay when its public client stops reading: the carrier's receive window,
 // which the home can fill before flow control stops it. A yamux stream holds
 // that window in a buffer that grows by doubling, so its capacity can reach
-// twice the bytes it holds. quic-go queues separate frame buffers. With
-// 128-byte frames, the smallest that use packet-sized buffers in v0.66.0,
-// a stalled stream retained 13.25 times its payload on Linux. Reserve 16x.
+// twice the bytes it holds. quic-go keeps an entry for each frame. On
+// Linux with v0.66.0, one-byte frames retained about 168x their payload,
+// well above the 13.25x for the smallest pooled frames (128 bytes).
+// Reserve 256x to allow for allocator and map growth variation.
 func streamMemoryCostBytes(yamuxStreamWindowBytes int, quicEnabled bool) int64 {
 	window := int64(yamuxStreamWindowBytes)
 	if window <= 0 {
@@ -44,7 +45,7 @@ func streamMemoryCostBytes(yamuxStreamWindowBytes int, quicEnabled bool) int64 {
 	}
 	cost := 2 * window
 	if quicEnabled {
-		cost = max(cost, 16*protocol.QUICRelayStreamReceiveWindowBytes)
+		cost = max(cost, 256*protocol.QUICRelayStreamReceiveWindowBytes)
 	}
 	return cost
 }
