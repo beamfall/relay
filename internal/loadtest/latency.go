@@ -193,11 +193,6 @@ func RunLatency(ctx context.Context, opts LatencyOptions) (LatencyResult, error)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	var mediaBytes atomic.Int64
-	home, roots, err := startEchoHome(ctx, &mediaBytes, opts.listenHost())
-	if err != nil {
-		return LatencyResult{}, fmt.Errorf("start home server: %w", err)
-	}
 	relayCert, err := selfSignedCert("relay-carrier.local")
 	if err != nil {
 		return LatencyResult{}, err
@@ -229,6 +224,15 @@ func RunLatency(ctx context.Context, opts LatencyOptions) (LatencyResult, error)
 		return LatencyResult{}, fmt.Errorf("start relay: %w", err)
 	}
 	defer node.Close()
+
+	// Bind the fixed TCP/UDP carrier before asking for a random home
+	// port. Otherwise the OS can give that port to the home, which
+	// stays open across every carrier startup attempt.
+	var mediaBytes atomic.Int64
+	home, roots, err := startEchoHome(ctx, &mediaBytes, opts.listenHost())
+	if err != nil {
+		return LatencyResult{}, fmt.Errorf("start home server: %w", err)
+	}
 
 	carrierAddr, err := startLink(ctx, node, opts)
 	if err != nil {
