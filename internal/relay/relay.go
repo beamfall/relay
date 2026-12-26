@@ -1552,6 +1552,16 @@ func (s *Server) serveCarrierSession(ctx context.Context, rw protocol.FrameReadW
 	} else {
 		s.metrics.nonServingCarriersConnected.Add(1)
 	}
+	// PROTOCOL.md: only the relay opens passthrough streams. The QUIC
+	// handshake stream was consumed before registration. Accept returns on
+	// the first unexpected stream or transport shutdown; either ends the
+	// session, including any streams queued behind the first one.
+	acceptDone := make(chan struct{})
+	go func() {
+		defer close(acceptDone)
+		_, _ = session.Accept()
+		_ = session.Close()
+	}()
 	defer func() {
 		s.registry.unregister(carrier)
 		if routeReady {
@@ -1560,6 +1570,7 @@ func (s *Server) serveCarrierSession(ctx context.Context, rw protocol.FrameReadW
 			s.metrics.nonServingCarriersConnected.Add(-1)
 		}
 		_ = session.Close()
+		<-acceptDone
 	}()
 	if s.redactConnLogs {
 		s.logger.Info("carrier connected")

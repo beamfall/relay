@@ -191,7 +191,10 @@ func (s *closeTrackingSession) IsClosed() bool {
 
 func (s *closeTrackingSession) CloseChan() <-chan struct{} { return s.closed }
 func (s *closeTrackingSession) Open() (net.Conn, error)    { return nil, io.EOF }
-func (s *closeTrackingSession) Accept() (net.Conn, error)  { return nil, io.EOF }
+func (s *closeTrackingSession) Accept() (net.Conn, error) {
+	<-s.closed
+	return nil, net.ErrClosed
+}
 
 func TestServeCarrierSessionRefusesCacheSurfaceWhenDisabled(t *testing.T) {
 	server := &Server{
