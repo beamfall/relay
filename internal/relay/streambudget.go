@@ -52,13 +52,15 @@ func streamMemoryCostBytes(yamuxStreamWindowBytes int, quicEnabled bool) int64 {
 
 // StreamMemoryStreamLimit is how many streams the relay carries at once for a
 // stream memory budget: the budget divided by one stream's worst-case cost,
-// and at least one. budgetBytes <= 0 selects DefaultStreamMemoryBudgetBytes.
+// or zero if one stream cannot fit. A nonpositive budget selects the default.
 func StreamMemoryStreamLimit(budgetBytes int64, yamuxStreamWindowBytes int, quicEnabled bool) int {
 	if budgetBytes <= 0 {
 		budgetBytes = DefaultStreamMemoryBudgetBytes
 	}
-	limit := budgetBytes / streamMemoryCostBytes(yamuxStreamWindowBytes, quicEnabled)
-	return int(max(limit, 1))
+	if protocol.ValidateYamuxStreamWindowBytes(int64(yamuxStreamWindowBytes)) != nil {
+		return 0
+	}
+	return int(budgetBytes / streamMemoryCostBytes(yamuxStreamWindowBytes, quicEnabled))
 }
 
 // StreamMemoryPerSourceLimit is the default number of stream memory slots one

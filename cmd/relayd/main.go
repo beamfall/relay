@@ -112,12 +112,14 @@ func main() {
 		redactConnectionLogs     = flag.Bool("redact-connection-logs", redactConnectionLogsDefault, "omit public remote address, SNI hostname, and carrier id from connection logs")
 		yamuxStreamWindowBytes   = flag.Int("yamux-stream-window-bytes", yamuxStreamWindowBytesDefault, "v1 (TLS/TCP) carrier per-stream flow-control window in bytes; 0 uses the 4 MiB default. The tunnel client's --yamux-stream-window-bytes MUST match.")
 		clientWriteStallTimeout  = flag.Duration("client-write-stall-timeout", clientWriteStallTimeoutDefault, "close a stream whose public client accepts no bytes for this long while the relay holds data for it; a client that takes any bytes inside the period keeps its stream; 0 uses the 5m default")
-		streamMemoryBudgetBytes  = flag.Int64("stream-memory-budget-bytes", streamMemoryBudgetDefault, "memory relayed streams may buffer in total; the relay carries at most this divided by one stream's reservation (twice the yamux stream window, or 16 MiB for QUIC frames if larger and enabled) and refuses streams beyond it; keep the host memory limit at least 128 MiB above it; 0 uses the 320 MiB default")
+		streamMemoryBudgetBytes  = flag.Int64("stream-memory-budget-bytes", streamMemoryBudgetDefault, "total stream memory budget in bytes; startup requires room for one stream (twice the yamux stream window, or 16 MiB if larger and QUIC is enabled); keep the host memory limit at least 128 MiB above it; 0 uses the 320 MiB default")
 	)
 	parseRelaydFlags(flag.CommandLine, "relayd", os.Args[1:])
 
 	if err := protocol.ValidateYamuxStreamWindowBytes(int64(*yamuxStreamWindowBytes)); err != nil {
 		problems.addEnv("RELAYD_YAMUX_STREAM_WINDOW_BYTES", err.Error())
+	} else if relay.StreamMemoryStreamLimit(*streamMemoryBudgetBytes, *yamuxStreamWindowBytes, resolveQUICAddr(*quicAddr, *carrierAddr) != "") == 0 {
+		problems.addEnv("RELAYD_STREAM_MEMORY_BUDGET_BYTES", "--stream-memory-budget-bytes must fit one stream (twice the yamux window and at least 16 MiB with QUIC enabled)")
 	}
 	logger := slog.Default()
 	certReloader := loadCarrierCertificate(&problems, *certFile, *keyFile, logger)

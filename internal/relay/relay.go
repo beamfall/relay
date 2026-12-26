@@ -263,7 +263,7 @@ type Config struct {
 	// total. A client that reads slowly or not at all lets the home fill one
 	// carrier stream window in the relay, so the relay carries at most this
 	// budget divided by one stream's worst-case cost (StreamMemoryStreamLimit)
-	// streams at once and refuses the rest. Size the process memory limit to
+	// streams at once. Startup requires room for one stream. Size the process memory limit to
 	// at least this plus StreamMemoryHeadroomBytes. <=0 uses
 	// DefaultStreamMemoryBudgetBytes.
 	StreamMemoryBudgetBytes int64
@@ -423,6 +423,12 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 		cfg.StreamMemoryBudgetBytes = DefaultStreamMemoryBudgetBytes
 	}
 	streamLimit := StreamMemoryStreamLimit(cfg.StreamMemoryBudgetBytes, cfg.YamuxStreamWindowBytes, cfg.QUICAddr != "")
+	if streamLimit < 1 {
+		if err := protocol.ValidateYamuxStreamWindowBytes(int64(cfg.YamuxStreamWindowBytes)); err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("stream memory budget %d bytes cannot fit one stream (minimum %d bytes)", cfg.StreamMemoryBudgetBytes, streamMemoryCostBytes(cfg.YamuxStreamWindowBytes, cfg.QUICAddr != ""))
+	}
 	maxStreamsPerIP := cfg.MaxStreamsPerIP
 	if maxStreamsPerIP <= 0 {
 		maxStreamsPerIP = StreamMemoryPerSourceLimit(streamLimit)

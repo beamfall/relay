@@ -40,7 +40,7 @@ missing row as a doc bug, not a flag to skip.
 | `--hostnames` | `RELAYD_HOSTNAMES` | *(empty; required with a shared token)* | comma-separated hostnames this relay accepts with the shared token |
 | `--max-public-conns` | `RELAYD_MAX_PUBLIC_CONNS` | `1024` | global concurrent public-connection cap; `0` uses the default |
 | `--max-public-conns-per-ip` | `RELAYD_MAX_PUBLIC_CONNS_PER_IP` | `64` | per-source-prefix (IPv4 /32, IPv6 /64) concurrent public-connection cap; `0` uses the default |
-| `--stream-memory-budget-bytes` | `RELAYD_STREAM_MEMORY_BUDGET_BYTES` | `335544320` (320 MiB) | memory relayed streams may buffer in total. The relay carries at most budget ÷ per-stream cost streams at once, across all homes, and refuses the rest; the cost is twice `--yamux-stream-window-bytes` (8 MiB at the default), or the 16 MiB QUIC frame reservation if larger and the QUIC carrier is on. 20 streams at the defaults, 40 with QUIC off. Keep the host memory limit at least 128 MiB above it; `0` uses the default |
+| `--stream-memory-budget-bytes` | `RELAYD_STREAM_MEMORY_BUDGET_BYTES` | `335544320` (320 MiB) | memory relayed streams may buffer in total. The relay carries at most budget ÷ per-stream cost streams at once, across all homes, and refuses the rest; the cost is twice `--yamux-stream-window-bytes` (8 MiB at the default), or the 16 MiB QUIC frame reservation if larger and the QUIC carrier is on. Startup requires room for at least one stream. 20 streams at the defaults, 40 with QUIC off. Keep the host memory limit at least 128 MiB above it; `0` uses the default |
 | `--client-write-stall-timeout` | `RELAYD_CLIENT_WRITE_STALL_TIMEOUT` | `5m` | close a stream whose public client accepts no bytes for this long while the relay holds data for it. A client that takes any bytes inside the period keeps its stream, so a slow or briefly paused player is not cut; `0` uses the default |
 | `--max-streams-per-ip-per-carrier` | `RELAYD_MAX_STREAMS_PER_IP_PER_CARRIER` | one quarter of `--stream-cap`, min 1 | per-source-prefix, per-carrier concurrent-stream cap; `0` uses the derived default |
 | `--max-streams-per-ip` | `RELAYD_MAX_STREAMS_PER_IP` | one quarter of the stream memory budget's stream limit, min 1 | per-source-prefix concurrent-stream cap across all carriers; `0` uses the derived default |
@@ -822,6 +822,11 @@ degrading the host:
 **Memory sizing rule:** the memory limit must be at least `--stream-memory-budget-bytes` plus
 128 MiB of headroom. The shipped defaults are 320 MiB + 128 MiB = 448 MiB, inside the 512 MiB
 limit.
+
+At startup the budget must fit at least one stream. With the default yamux window,
+the minimum is 16 MiB (16777216 bytes) with QUIC enabled or 8 MiB (8388608 bytes)
+with QUIC off. If you use a custom yamux window, allow at least twice that window
+even when QUIC is enabled. Review any smaller explicit budget before upgrading.
 
 - The budget covers stream buffers. When a public client stops reading, the home can fill one
   carrier stream window in the relay before flow control stops it: 4 MiB on the yamux carrier
