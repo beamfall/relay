@@ -4,7 +4,10 @@ import (
 	"context"
 	"crypto/tls"
 	"io"
+	"os"
+	"os/exec"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -37,8 +40,40 @@ func (p frameProgress) RecordEvent(e qlogwriter.Event) {
 }
 
 func TestStalledQUICStreamMemoryBudget(t *testing.T) {
-	t.Run("smallest", func(t *testing.T) { measureStalledQUICHeap(t, 1) })
-	t.Run("pooled", func(t *testing.T) { measureStalledQUICHeap(t, 128) })
+	// HeapAlloc is process-wide. Even after a GC, an earlier connection
+	// can release its buffers during the next measurement. Give each
+	// sample a fresh instance of this same instrumented test binary.
+	const childKey = "BEAMFALL_QUIC_HEAP_CHILD"
+	parent := t.Name()
+	for _, tc := range []struct {
+		name      string
+		frameSize int
+	}{{"smallest", 1}, {"pooled", 128}} {
+		t.Run(tc.name, func(t *testing.T) {
+			if child := os.Getenv(childKey); child != "" {
+				if child != t.Name() {
+					t.Fatalf("unexpected heap case %q, want %q", t.Name(), child)
+				}
+				measureStalledQUICHeap(t, tc.frameSize)
+				return
+			}
+			exe, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.CommandContext(t.Context(), exe, "-test.run=^"+parent+"$/^"+tc.name+"$", "-test.v", "-test.timeout=2m")
+			cmd.Env = append(os.Environ(), childKey+"="+t.Name())
+			output, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("heap measurement: %v\n%s", err, output)
+			}
+			log := string(output)
+			if !strings.Contains(log, "--- PASS: "+t.Name()+" (") || !strings.Contains(log, "retained=") {
+				t.Fatalf("missing successful measurement of %s:\n%s", t.Name(), log)
+			}
+			t.Log(log)
+		})
+	}
 }
 
 func measureStalledQUICHeap(t *testing.T, frameSize int) {
