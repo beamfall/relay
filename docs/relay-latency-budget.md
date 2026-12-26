@@ -27,6 +27,28 @@ holds the QUIC carrier on every host and the TLS/TCP carrier on Linux (why not m
 [the macOS harness](#the-macos-harness-and-the-tcp-carrier)). It runs in `make gate` and is skipped
 under `-short`. The constants are `loadtest.ControlP99Budget` and `loadtest.ReferenceLink`.
 
+## QUIC readers that pause
+
+The passthrough listener advertises two 512 KiB stream windows of connection
+credit per admitted stream (CORE-5142). The smaller of the identity cap and
+the global memory slot count determines admission for this calculation. With
+40 slots the initial and maximum connection windows are both 40 MiB. The extra
+credit allows for batched QUIC updates while paused readers fill their own
+windows. Each response still has a 512 KiB receive limit. The connection
+window allocates no payload buffers on its own.
+
+The mixed cache listener applies the same per-stream limit but retains the
+shared connection defaults because cache peers can initiate their own streams.
+Both listeners negotiate receive limits independently of the tunnel client,
+including older clients. No configuration change is required. The smaller
+receive window can limit a single media transfer on high-bandwidth, long-delay
+links. The reference budget above measures control latency at 20 Mbit/s and
+20 ms round trip.
+
+`TestQUICPausedReaders` exercises two paused readers and a third opening a
+page and reading 4 MiB on a three-slot carrier. The slow lane extends the
+pause past 30 seconds and verifies each response through EOF.
+
 ## Decision: QUIC by default, TLS/TCP as the fallback (CORE-2283)
 
 **The default carrier transport is `auto`: QUIC first, TLS/TCP when UDP does not reach the relay.**

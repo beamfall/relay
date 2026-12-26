@@ -538,7 +538,15 @@ func TestRelayCacheVerificationKeysOverlapThroughTunnelReconnect(t *testing.T) {
 }
 
 func TestRelayPullsCacheMissThroughAuthenticatedCacheCarrier(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
+	for _, transport := range []string{tunnel.TransportTCP, tunnel.TransportQUIC} {
+		t.Run(transport, func(t *testing.T) {
+			testAuthenticatedCacheCarrier(t, transport)
+		})
+	}
+}
+
+func testAuthenticatedCacheCarrier(t *testing.T, transport string) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 
 	home := startHomeTLSEcho(t, testHost)
@@ -551,9 +559,13 @@ func TestRelayPullsCacheMissThroughAuthenticatedCacheCarrier(t *testing.T) {
 	})
 	defer node.Close()
 
+	addr := node.CarrierAddr()
+	if transport == tunnel.TransportQUIC {
+		addr = node.QUICAddr()
+	}
 	client, err := tunnel.Start(ctx, tunnel.Config{
-		Transport:   tunnel.TransportTCP,
-		RelayAddr:   node.CarrierAddr(),
+		Transport:   transport,
+		RelayAddr:   addr,
 		BackendAddr: home.Addr(),
 		Token:       []byte("passthrough-token"),
 		Hostnames:   []string{testHost},

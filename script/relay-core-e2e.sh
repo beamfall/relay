@@ -43,12 +43,12 @@ go build -o "$BIN_DIR/relayd" "$ROOT/cmd/relayd"
 BEAMFALL_RELAY_CORE_E2E=1 \
 BEAMFALL_RELAYD_BIN="$BIN_DIR/relayd" \
 BEAMFALL_CORE_BIN="$BIN_DIR/beamfall" \
-go test -count=1 -run '^(TestRelayCoreRealBinaryE2E|TestCoreConnectsFromConnectionFile)$' ./internal/e2e -v | tee "$scratch/test.log"
+go test -count=1 -run '^(TestRelayCoreRealBinaryE2E|TestCoreConnectsFromConnectionFile|TestQUICPausedReaders)$' ./internal/e2e ./internal/relay -v | tee "$scratch/test.log"
 
 # go test exits successfully when a filter selects nothing or a test skips.
-for name in TestRelayCoreRealBinaryE2E TestCoreConnectsFromConnectionFile; do
+for name in TestRelayCoreRealBinaryE2E TestCoreConnectsFromConnectionFile TestQUICPausedReaders; do
   grep -q "^--- PASS: $name " "$scratch/test.log" || {
-    echo "required real-binary test did not pass: $name" >&2
+    echo "required slow-lane test did not pass: $name" >&2
     exit 1
   }
 done
