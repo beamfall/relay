@@ -22,4 +22,4 @@ peer-initiated bidirectional streams to one for the dedicated handshake.
 #### Scenario: A deployment accepts cache carriers
 
 - **WHEN** a listener also accepts cache carriers with peer-initiated streams
-- **THEN** it retains the existing shared QUIC settings
+- **THEN** it retains the shared connection window and stream directions, with the same bounded relay receive window per stream

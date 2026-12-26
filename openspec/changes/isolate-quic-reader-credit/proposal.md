@@ -11,7 +11,7 @@ have room for every admitted response even before automatic window growth.
 - Size the passthrough listener's receive credit from the smaller of the
   identity cap and relay stream budget, with room for connection credit updates.
 - Limit peer-opened streams on that listener to the dedicated handshake slot.
-- Preserve the mixed cache listener, tunnel clients, authentication, stall
+- Apply the same stream memory limit on mixed cache listeners. Preserve cache stream directions, tunnel clients, authentication, stall
   timeout and TCP fallback. No new operator option or wire format is needed.
 
 ## Impact
