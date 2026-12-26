@@ -98,6 +98,7 @@ type fairUseBucket struct {
 }
 
 type tunnelUsage struct {
+	heartbeat      *tunnelHeartbeat // protected by parent.reservationsMu
 	mu             sync.Mutex
 	id             string
 	pseudonym      string
