@@ -8,6 +8,20 @@ COVERAGE_FLOOR ?= 70
 
 gate: gofmt-check private-pointer-scan receipt-verifier-test build vet relaytoken-check hermetic-check makefile-cache-isolation lint vuln cover verify-vectors fuzz release-image
 
+# Standalone builds need no Core checkout. For a cross-repository landing use
+# make gate RELAY_CORE_E2E=1 BEAMFALL_CORE_REPO=/path/to/clean/core
+# or run the blocking slow lane separately against the same revisions.
+ifeq ($(origin RELAY_CORE_E2E),command line)
+ifeq ($(RELAY_CORE_E2E),1)
+gate: gate-slow
+endif
+endif
+
+.PHONY: gate-slow
+gate-slow:
+	@test -n "$(BEAMFALL_CORE_REPO)" || { echo 'set BEAMFALL_CORE_REPO to a clean Core checkout' >&2; exit 1; }
+	$(GOENV) ./script/relay-core-e2e.sh
+
 relaytoken-check:
 	cd relaytoken && $(GOENV) GOTOOLCHAIN=local GOPROXY=off GOVCS='*:off' GOENV=off go vet ./...
 	cd relaytoken && $(GOENV) GOTOOLCHAIN=local GOPROXY=off GOVCS='*:off' GOENV=off go test -race ./...

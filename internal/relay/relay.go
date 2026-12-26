@@ -21,6 +21,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/quicvarint"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
@@ -517,7 +518,7 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 		if len(quicTLSConfig.NextProtos) == 0 {
 			quicTLSConfig.NextProtos = []string{"beamfall-relay-carrier/1"}
 		}
-		s.quicListener, err = listenQUICCarrier(cfg.QUICAddr, quicTLSConfig, s.admitQUICHandshake)
+		s.quicListener, err = listenQUICCarrier(cfg.QUICAddr, quicTLSConfig, quicListenerConfig(cfg, streamLimit), s.admitQUICHandshake)
 		if err != nil {
 			publicListener.Close() //nolint:errcheck // best-effort cleanup after QUIC listen failure.
 			carrierTCP.Close()     //nolint:errcheck // best-effort cleanup after QUIC listen failure.
@@ -1155,12 +1156,37 @@ func (l *quicCarrierListener) Close() error {
 	return err
 }
 
+// quicListenerConfig advertises the relay's receive limits to existing clients.
+// The other direction still uses the client's own transport parameters.
+func quicListenerConfig(cfg Config, streamLimit int) *quic.Config {
+	q := protocol.QUICConfig()
+	q.MaxStreamReceiveWindow = protocol.QUICRelayStreamReceiveWindowBytes
+	if cfg.CacheCarrierEnabled {
+		// Cache peers can open streams independently of public admission.
+		return q
+	}
+
+	// Only Hello/Ack is peer-initiated. All responses arrive on locally
+	// opened streams, each holding a memory slot and an identity slot.
+	q.MaxIncomingStreams = 1
+	// quic-go batches MAX_DATA updates after a quarter window is consumed.
+	// Leave a second window of slack so even a full set of paused responses
+	// cannot consume the active stream's share between updates. Connection
+	// credit doesn't allocate buffers or change per-stream admission.
+	const perSlot = 2 * protocol.QUICRelayStreamReceiveWindowBytes
+	slots := uint64(max(1, min(cfg.StreamCap, streamLimit)))
+	credit := min(slots, quicvarint.Max/perSlot) * perSlot
+	q.InitialConnectionReceiveWindow = credit
+	q.MaxConnectionReceiveWindow = credit
+	return q
+}
+
 // listenQUICCarrier listens for QUIC carriers on addr. Every new connection is
 // sent a Retry first, so the relay does no TLS work for a source address that
 // cannot receive packets: a spoofed flood costs one small stateless reply per
 // packet, as a SYN does on the TLS/TCP carrier. It adds one round trip to
 // carrier setup.
-func listenQUICCarrier(addr string, tlsConfig *tls.Config, admit func(context.Context, *quic.ClientInfo) (context.Context, error)) (quicListener, error) {
+func listenQUICCarrier(addr string, tlsConfig *tls.Config, transportConfig *quic.Config, admit func(context.Context, *quic.ClientInfo) (context.Context, error)) (quicListener, error) {
 	udpAddr, err := net.ResolveUDPAddr("udp", addr)
 	if err != nil {
 		return nil, err
@@ -1174,7 +1200,7 @@ func listenQUICCarrier(addr string, tlsConfig *tls.Config, admit func(context.Co
 		VerifySourceAddress: func(net.Addr) bool { return true },
 		ConnContext:         admit,
 	}
-	listener, err := transport.Listen(tlsConfig, protocol.QUICConfig())
+	listener, err := transport.Listen(tlsConfig, transportConfig)
 	if err != nil {
 		_ = transport.Close()
 		_ = socket.Close()
@@ -2226,8 +2252,7 @@ func (s *Server) writeAckFrame(rw protocol.FrameReadWriter, frame protocol.Frame
 // finishHandshakeStream clears the handshake write deadline on rw after
 // FrameAck is written. On QUIC carriers, rw is the dedicated Hello/Ack stream
 // rather than the multiplexed connection, so it is also closed and read-canceled
-// immediately so a peer cannot pin up to QUICStreamReceiveWindowBytes (8 MiB)
-// of unread data outside streamSlots.
+// immediately so a peer cannot pin unread data outside streamSlots.
 func finishHandshakeStream(rw protocol.FrameReadWriter) {
 	if d, ok := rw.(interface{ SetWriteDeadline(time.Time) error }); ok {
 		_ = d.SetWriteDeadline(time.Time{})
