@@ -36,15 +36,19 @@ Public client                 Relay host                         Home network
 | Property | What it means |
 | --- | --- |
 | End-to-end TLS | Client TLS terminates on the home server, not on the relay. |
-| Byte-blind forwarding | The relay never decrypts or inspects HTTP paths, credentials, media, or payload bytes. |
+| Byte-blind forwarding | In passthrough mode, HTTP paths, credentials and media stay encrypted between client and home server. |
 | Outbound home connection | `tunnel-client` opens the carrier from the home network, so the server does not need a direct inbound carrier port. |
 | Short-lived authentication | Self-hosted HMAC mode mints expiring, replay-resistant tokens for each carrier dial. |
 | Fail-closed routing | Unknown hostnames, invalid tokens, replays, malformed handshakes, and exhausted limits are rejected. |
 | Bounded operation | Connection, stream, memory, handshake, and fair-use controls protect the public service. |
-| Privacy-aware telemetry | Metrics are aggregate and label-free. Tokens and relayed payload bytes are never logged. |
+| Privacy-aware telemetry | Relay metrics use bounded labels such as direction and refusal reason. Tokens and relayed payload bytes are never logged. |
 
 The relay can still observe the requested SNI hostname, network endpoints, timing, connection
-metadata, and traffic volume. Read the complete [threat model](docs/relay-threat-model.md) and
+metadata, and traffic volume.
+
+The optional Media Cache is disabled by default. Its separate HTTPS listener checks a cache
+access token on each segment request and stores encrypted segments. See the
+[threat model](docs/relay-threat-model.md) and
 [wire protocol](PROTOCOL.md) before operating an internet-facing instance.
 
 ## Start here
@@ -150,6 +154,7 @@ See the [operator hardening guide](docs/operator-self-hosted-relay.md),
 
 `relayd --token-mode hosted` verifies short-lived Cloud tokens with reloadable Ed25519 public
 keys and [shared Redis replay protection](docs/operator-self-hosted-relay.md#hosted-replay-protection).
+Before upgrading, [configure hosted limits, log redaction and Redis transport](docs/operator-self-hosted-relay.md#upgrading-hosted-instances).
 Any future Beamfall-hosted offering must satisfy the independent controls in the
 [hosted launch runbook](docs/hosted-relay-launch-runbook.md).
 

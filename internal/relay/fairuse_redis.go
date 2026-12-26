@@ -241,6 +241,22 @@ func preloadFairUseScripts(ctx context.Context, client *redis.Client) {
 	}
 }
 
+// ValidateHostedRedisURL applies the same local endpoint policy to hosted
+// replay and fair-use stores. Hosted mode has no plaintext remote override.
+func ValidateHostedRedisURL(rawURL string) error {
+	options, err := redis.ParseURL(rawURL)
+	if err != nil {
+		return errors.New("hosted mode requires a valid Redis URL")
+	}
+	if options.TLSConfig != nil && options.TLSConfig.InsecureSkipVerify {
+		return errors.New("hosted mode requires Redis certificate verification")
+	}
+	if plaintextRemoteRedis(options) {
+		return errors.New("hosted mode requires rediss:// for remote Redis")
+	}
+	return nil
+}
+
 // plaintextRemoteRedis reports whether options dial a non-loopback Redis host
 // without TLS (a redis:// URL), which sends any AUTH password and the fair-use
 // accounting in the clear.
