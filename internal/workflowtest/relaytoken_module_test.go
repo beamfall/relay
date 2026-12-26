@@ -1,10 +1,12 @@
 package workflowtest
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -75,10 +77,38 @@ func TestRelaytokenOfflineResolutionHasNegativeControl(t *testing.T) {
 	})
 }
 
+// Only the built-in token in its reviewed release form may use the secrets context.
+// Reject other spellings, indirect lookups and reusable workflow secret forwarding.
+var secretContext = regexp.MustCompile(`(?i)\bsecrets\b`)
+
+func usesRepositorySecrets(contents string) bool {
+	return secretContext.MatchString(strings.ReplaceAll(contents, "${{ secrets.GITHUB_TOKEN }}", ""))
+}
+
+func TestWorkflowSecretPolicy(t *testing.T) {
+	for _, fixture := range []string{
+		"token: ${{ secrets.PRIVATE_TOKEN }}",
+		"token: ${{ Secrets['PRIVATE_TOKEN'] }}",
+		"env: ${{ toJSON(secrets) }}",
+		"secrets: inherit",
+		"token: ${{ secrets.GITHUB_TOKEN }}\nother: ${{ secrets.OTHER }}",
+	} {
+		if !usesRepositorySecrets(fixture) {
+			t.Errorf("accepted a repository secret reference in %q", fixture)
+		}
+	}
+	if usesRepositorySecrets("password: ${{ secrets.GITHUB_TOKEN }}") {
+		t.Error("built-in GitHub token refused")
+	}
+}
+
 func TestBuildWorkflowsNeedNoCloudCredential(t *testing.T) {
 	for _, path := range credentialFreeWorkflows {
 		t.Run(path, func(t *testing.T) {
 			contents := readRepoFile(t, path)
+			if usesRepositorySecrets(contents) {
+				t.Errorf("%s references repository secrets", path)
+			}
 			// Every checkout must drop its token, including checkouts of other repositories.
 			checkouts := strings.Count(contents, "uses: actions/checkout@")
 			if checkouts < strings.Count(contents, "name: Checkout relay") || checkouts == 0 {
@@ -88,7 +118,7 @@ func TestBuildWorkflowsNeedNoCloudCredential(t *testing.T) {
 				t.Errorf("%s has %d credential-free checkouts, want %d", path, credentiallessCheckouts, checkouts)
 			}
 			for _, forbidden := range []string{
-				"CLOUD_REPO_PAT",
+				"_REPO_PAT",
 				"repository: Beamfall/cloud",
 				"beamfall-cloud",
 				"cloud-repo.sha",
@@ -170,6 +200,23 @@ func TestGateAndReleaseExerciseHermeticBuild(t *testing.T) {
 	requireContainsOnce(t, release, "          context: .")
 	gate := readRepoFile(t, ".github/workflows/gate.yml")
 	requireContainsOnce(t, gate, "uses: docker/setup-buildx-action@")
+}
+
+func TestObsoleteCloudCheckoutFilesAbsent(t *testing.T) {
+	root := repoRoot(t)
+	for _, rel := range []string{
+		".github/cloud-repo.sha",
+		"script/verify-cloud-checkout.sh",
+	} {
+		_, err := os.Lstat(filepath.Join(root, rel))
+		if err == nil {
+			t.Errorf("obsolete Cloud checkout path %s still exists", rel)
+			continue
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("lstat %s: %v", rel, err)
+		}
+	}
 }
 
 func relaytokenModuleError(rootGoMod, nestedGoMod string) error {
