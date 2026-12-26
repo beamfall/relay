@@ -843,13 +843,21 @@ limit.
   therefore sets `SO_SNDBUF` to 1 MiB on every accepted public client connection, which turns
   off the kernel's send-buffer autotuning (up to the 4 MiB `tcp_wmem` maximum by default). Linux
   doubles the value, so a stalled client holds about 2 MiB of unsent data in the kernel and the
-  40 streams of the default budget about 80 MiB, inside the 128 MiB headroom. This is a
-  computed bound, not a `memory.peak` measurement; the cap still allows about 160 Mbit/s per
-  stream at a 100 ms round trip. If you raise the stream budget, add 2 MiB of headroom per
-  extra stream. Check the cgroup's `memory.peak` under real traffic and raise the limit if it
-  comes close.
+  40 streams of the default budget about 80 MiB, inside the 128 MiB headroom. The cap still
+  allows about 160 Mbit/s per stream at a 100 ms round trip. If you raise the stream budget,
+  add 2 MiB of headroom per extra stream. Check the cgroup's `memory.peak` under real traffic
+  and raise the limit if it comes close.
 - `relayd` sets the Go runtime's soft memory limit to budget + headroom at startup unless
   `GOMEMLIMIT` is set.
+
+In a Linux cgroup v2 measurement (CORE-2278, revision `60152bd`, Linux 6.18.58.1 WSL2,
+Go 1.27.5), `relayd` alone peaked at 328,413,184 bytes (313.2 MiB) under a 512 MiB
+`MemoryMax`. All 40 default slots were occupied by loopback TLS readers that stopped
+reading after the handshake. The home kept writing over a TCP/yamux carrier. The home and
+clients ran outside the cgroup. After the forwarded byte count held steady for three seconds,
+`memory.stat` reported 79,949,824 bytes (76.2 MiB) of socket memory. No memory-limit or
+OOM events occurred. Treat this as one workload sample. Kernel settings, carrier choice and
+traffic patterns affect the peak.
 
 The 40-stream default is below the per-home `--stream-cap` of 64, and it is shared by every home
 on the relay. One home with a few players fits. A relay that serves several homes, or one busy
