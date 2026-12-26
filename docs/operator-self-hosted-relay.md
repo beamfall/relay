@@ -141,9 +141,10 @@ pin through the relay**, not ACME-through-relay issuance:
    The home server makes the only inbound-blocked-side connection: an outbound carrier to the relay.
    On the TLS/TCP carrier, the relay and a home server on Linux or macOS each hold the carrier
    socket's unsent send backlog to 16 KiB, so playback sync and other small streams do not wait
-   behind queued media. **A home server on Windows is not bounded** (CORE-2291): under a saturating
-   media stream its control traffic can lag by several hundred milliseconds. See
-   `docs/relay-latency-budget.md`.
+   behind queued media. **On Windows homes, prefer QUIC** (CORE-2291). Leave Core's
+   `BEAMFALL_RELAY_TRANSPORT=auto` and allow UDP to the carrier port. Set it to `quic` to
+   require QUIC if losing connectivity when UDP is blocked is acceptable. The Windows TCP
+   fallback has no unsent backlog limit. See [the measurements](relay-latency-budget.md#windows-homes-core-2291).
 4. Remote native clients connect to `https://home.relay.example`; the relay routes by SNI and stays
    byte-blind, while Core terminates TLS with the already-pinned self-signed identity.
 
