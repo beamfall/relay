@@ -29,12 +29,12 @@ under `-short`. The constants are `loadtest.ControlP99Budget` and `loadtest.Refe
 
 ## QUIC readers that pause
 
-The passthrough listener advertises two 512 KiB stream windows of connection
+The passthrough listener advertises two 64 KiB stream windows of connection
 credit per admitted stream (CORE-5142). The smaller of the identity cap and
 the global memory slot count determines admission for this calculation. With
-40 slots the initial and maximum connection windows are both 40 MiB. The extra
+20 slots the initial and maximum connection windows are both 2.5 MiB. The extra
 credit allows for batched QUIC updates while paused readers fill their own
-windows. Each response still has a 512 KiB receive limit. The connection
+windows. Each response still has a 64 KiB receive limit. The connection
 window allocates no payload buffers on its own.
 
 The mixed cache listener applies the same per-stream limit but retains the

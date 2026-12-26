@@ -16,7 +16,7 @@ import (
 // The relay cannot see approval inside TLS. A reader that accepts nothing
 // after its request exercises the same carrier path for either kind of viewer.
 func TestQUICPausedReaders(t *testing.T) {
-	const budget = 24 << 20
+	const budget = 3 * (16 << 20)
 	if limit := relay.StreamMemoryStreamLimit(budget, 0, true); limit != 3 {
 		t.Fatalf("fixture requires three memory slots, got %d", limit)
 	}
