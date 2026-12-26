@@ -15,6 +15,20 @@ path whose presented server key does not match the LAN-captured SPKI pin.
 - Required archive: write the release attempt, command output, commit SHA, and reviewer sign-off to
   the NGAUDIT-D5 pinning-gate record in the launch evidence bundle.
 
+Record the iOS and tvOS build identifiers and source revisions alongside the test counts, failures
+and skips. Check that the named regression ran and passed. It checks which key the selected
+session enforces. For additional handshake evidence, record the matching and mismatched key
+results from `beamfall-apple-ui`’s `make sim-test` and the tested revision. That suite exercises
+iOS Simulator. Identify tvOS coverage separately and record any untested playback path.
+
+## Checking Hosted Access Changes
+
+Use a disposable test account and a synthetic stream. Record the Cloud, Relay and home-server
+revisions and the two [stream lifetime settings](relay-threat-model.md#token-expiry-and-stream-lifetime).
+Record separately when issuance stops, when new streams are refused and when existing streams
+end. Compare a normal rotation with a case where no successor can renew. A five-minute token
+lifetime alone cannot establish when an existing stream ends.
+
 ## Cut the `v0.1.0` Relay Image
 
 This is a human operator ceremony. Do not substitute a hosted check for the exact-head local gate,
@@ -165,24 +179,28 @@ Raising the lease TTL buys a longer budget at a cost: a relay that crashes leave
 leases counted against the fleet stream cap for up to one lease TTL.
 
 Behaviour of one relay during a Redis outage at the defaults. "Outage" means Redis does not answer
-this relay. The duration counts from the start of the outage.
+this relay. The duration counts from the start of the outage. The table assumes the local outbox
+has space. If it fills, active streams can close earlier, as described below.
 
 | Outage duration | Live streams | New stream opens | `/readyz` | Byte accounting |
 |---|---|---|---|---|
 | First seconds | Continue | Refused once any Redis call has failed; each admission Redis call has a 2s deadline | 503 after the first failed Redis call (by the next 5s refresh plus its 2s deadline) | Counted in RAM; full 1 MiB batches go to the local outbox |
-| Up to 70s | **All continue; none are cut.** Tested with a 30s pause (evidence below) | Refused | 503 | One outbox record per MiB copied; partial batches stay in RAM while Redis is unhealthy |
+| Up to 70s | Continue while the lease and local accounting capacity allow | Refused | 503 | One outbox record per MiB copied; partial batches stay in RAM while Redis is unhealthy |
 | 70s to 80s | Depends on refresh phase: each stream was last confirmed 0–5s before the outage and is closed 80s after that confirmation | Refused | 503 | As above |
-| Over 80s | Every stream on every relay has been closed by the fence | Refused | 503 | Accepted bytes stay in the outbox until Redis returns |
+| Over 80s | All streams on this affected relay have closed | Refused | 503 | Accepted bytes stay in the outbox until Redis returns |
 | Redis returns | Surviving streams reconfirm on their next 5s refresh | Admitted again once the store is healthy | 200 once every surviving stream has reconfirmed and the store is healthy; an idle relay recovers through the replayer's health probe — this also covers a relay whose outbox had hit its record/byte cap, since capacity is rechecked live rather than latched | The replayer drains the outbox into Redis, each batch exactly once |
 
-The outbox caps what one relay can hold during an outage at 8192 records, which is 8 GiB of copied
-bytes. Hitting the cap is no longer fatal to that relay: every live stream is still closed once its
-tunnel holds about 2 MiB of unflushed bytes and new opens stay refused, but `/readyz` recovers on its
-own. The outbox's health check recomputes the cap live on every call instead of latching unready
-forever, so as soon as the replayer drains recorded entries back below the limit — once Redis is
-reachable again — `/readyz` returns to 200 with **no relay restart**. A relay carrying more than about
-1 Gbit/s still exhausts the cap before the 70s lease budget, so on such relays the cap, not the lease,
-still bounds how long streams survive the outage.
+One relay can stage up to 8192 records, or 8 GiB with full 1 MiB batches. At 1 Gbit/s that
+capacity lasts about 69 seconds starting empty. Smaller batches or an existing backlog can
+shorten the interval. Once the outbox fills, a tunnel with about 2 MiB of unflushed bytes can
+lose its live streams even before the lease fence. New opens stay refused. The relay
+checks available capacity on every health probe. Once Redis is healthy, the backlog is below
+the limit and all surviving leases have reconfirmed, `/readyz` can return 200 without a restart.
+
+Record miniredis results as fixture evidence. For deployment evidence, use an isolated staging
+Redis service with the intended topology and synthetic streams. Capture the Redis version,
+replica count, load, outbox occupancy, admission and readiness changes, surviving and closed
+stream counts, and final byte totals after replay. Verify each batch counts exactly once.
 
 Operational rules:
 
@@ -194,6 +212,14 @@ Operational rules:
 
 ## Launch Checklist
 
+- [ ] On every hosted instance verify a positive `--rate-bytes-per-sec`, `--fair-use-enabled=true`
+      and a positive `--fair-use-hard-limit-bytes`. The startup warning only fires when both
+      rate limiting and fair-use accounting are off.
+- [ ] Verify that the service identity can read its carrier TLS private key and unrelated users
+      cannot. Check the mounted file’s owner and permissions inside the deployed environment.
+      Keep Cloud signing keys out of Relay. Record permission results without key material.
+- [ ] Review the [access change results](#checking-hosted-access-changes) and separate staging
+      Redis recovery evidence for the candidate configuration.
 - [ ] Apple SPKI proof above is green on the release candidate.
 - [ ] iOS and tvOS builds include the same `BeamfallMobile` / `BeamfallTV` pinning code under test.
 - [ ] Relay threat model still states Apple pinning as a byte-blindness dependency.
