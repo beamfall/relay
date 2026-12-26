@@ -10,6 +10,27 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CORE_REPO="${BEAMFALL_CORE_REPO:-"$ROOT/../beamfall"}"
 [ -d "$CORE_REPO" ] || { echo "core repo not found: $CORE_REPO" >&2; exit 1; }
 
+CORE_REPO="$(cd -P "$CORE_REPO" && pwd -P)"
+check_core() {
+  local root revision changes
+  root="$(git -C "$CORE_REPO" rev-parse --show-toplevel)"
+  if [[ "$root" != "$CORE_REPO" ]]; then
+    echo "expected a Core Git checkout at $CORE_REPO" >&2
+    exit 1
+  fi
+  revision="$(git -C "$CORE_REPO" rev-parse --verify 'HEAD^{commit}')"
+  changes="$(git -C "$CORE_REPO" status --porcelain --untracked-files=all --ignore-submodules=none)"
+  if [[ -n "$changes" || "$revision" != "${core_revision:-$revision}" ]]; then
+    echo "Core checkout must stay clean and at the same commit throughout the relay check" >&2
+    exit 1
+  fi
+  core_revision="$revision"
+}
+
+core_revision=
+check_core
+echo "Core commit: $core_revision"
+
 compare_vector_pair() {
   if ! cmp "$1" "$2"; then
     echo "shared relay vector missing or different: $1 vs $2" >&2
@@ -40,6 +61,7 @@ go build -o "$BIN_DIR/relayd" "$ROOT/cmd/relayd"
   go build -o "$BIN_DIR/beamfall" ./cmd/beamfall
 )
 
+check_core
 BEAMFALL_RELAY_CORE_E2E=1 \
 BEAMFALL_RELAYD_BIN="$BIN_DIR/relayd" \
 BEAMFALL_CORE_BIN="$BIN_DIR/beamfall" \
@@ -52,3 +74,4 @@ for name in TestRelayCoreRealBinaryE2E TestCoreConnectsFromConnectionFile TestQU
     exit 1
   }
 done
+check_core
