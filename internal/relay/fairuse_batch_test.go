@@ -2,6 +2,8 @@ package relay
 
 import (
 	"context"
+	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -150,4 +152,98 @@ func TestFairUseTunnelHeartbeatFencesOnlyMissingLease(t *testing.T) {
 	}
 	two.release()
 	waitTestSignal(t, two.workerDone, "heartbeat did not exit after last release")
+}
+
+func TestFairUseBlockedFenceDoesNotDelaySiblings(t *testing.T) {
+	store := newTestRedisFairUseStore(t, miniredis.RunT(t), 24)
+	l := newFairUseLimiter(FairUseConfig{Enabled: true}, nil)
+	l.store = store
+	l.heartbeatInterval = 10 * time.Millisecond
+	t.Cleanup(l.close)
+	u := l.tunnel("shared")
+	reserve := func() *fairUseReservation {
+		r, err := u.reserve(3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	first, second, healthy := reserve(), reserve(), reserve()
+	blocked, unblock := make(chan struct{}), make(chan struct{})
+	resume := sync.OnceFunc(func() { close(unblock) })
+	defer resume()
+	first.start(func() {
+		close(blocked)
+		<-unblock
+	})
+	fenced := make(chan struct{})
+	second.start(func() { close(fenced) })
+	healthy.start(func() { t.Error("healthy stream fenced") })
+	if err := store.Release(t.Context(), u.id, first.id); err != nil {
+		t.Fatal(err)
+	}
+	waitTestSignal(t, blocked, "first fence did not run")
+	if err := store.Release(t.Context(), u.id, second.id); err != nil {
+		t.Fatal(err)
+	}
+	waitTestSignal(t, fenced, "blocked fence delayed a sibling")
+	afterFence := time.Now()
+	waitFairUseCondition(t, time.Second, "blocked fence prevented renewal", func() bool {
+		l.reservationsMu.Lock()
+		defer l.reservationsMu.Unlock()
+		return healthy.confirmed.After(afterFence)
+	})
+	released := make(chan struct{})
+	go func() {
+		defer close(released)
+		first.release()
+	}()
+	waitFairUseCondition(t, time.Second, "release never started", first.released.Load)
+	select {
+	case <-released:
+		t.Fatal("released reservation while cleanup was blocked")
+	default:
+	}
+	resume()
+	waitTestSignal(t, released, "release failed to join fence cleanup")
+}
+
+func TestFairUseFencesYamuxAndPublicSocket(t *testing.T) {
+	store := &deadlineFairUseStore{missingLease: true}
+	store.healthy.Store(true)
+	l := newFairUseLimiter(FairUseConfig{Enabled: true}, nil)
+	t.Cleanup(l.close)
+	l.store = store
+	l.heartbeatInterval = 10 * time.Millisecond
+	c, cleanup := liveCarrier(t, "lease")
+	defer cleanup()
+	c.fairUse, c.usage, c.streamCap = l, l.tunnel(c.id), 1
+	public, remote := net.Pipe()
+	defer func() { _ = remote.Close() }()
+	defer func() { _ = public.Close() }()
+	stream, release, err := c.open(public)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	// The peer never answers the FIN. A local yamux Close alone cannot
+	// wake this read or stop the public socket from forwarding bytes.
+	for _, conn := range []net.Conn{stream, remote} {
+		done := make(chan error, 1)
+		go func() {
+			_, err := conn.Read(make([]byte, 1))
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Fatal("fenced socket still accepted bytes")
+			}
+		case <-time.After(time.Second):
+			t.Fatal("fenced read remained blocked")
+		}
+	}
+	if _, err := remote.Write([]byte{1}); err == nil {
+		t.Fatal("public socket still writable after fencing")
+	}
 }

@@ -2013,7 +2013,7 @@ func (s *Server) handlePublicConn(ctx context.Context, conn net.Conn) {
 	s.streamWG.Add(1)
 	s.streamMu.Unlock()
 	defer s.streamWG.Done()
-	carrier, stream, release, err := s.openCarrierStream(result.ServerName, source, carrier)
+	carrier, stream, release, err := s.openCarrierStream(result.ServerName, source, carrier, conn)
 	for capErr, reason := range map[error]string{
 		errSourceCarrierCapReached:  "source_carrier_stream_cap_reached",
 		errIdentityStreamCapReached: "identity_stream_cap_reached",
@@ -2081,7 +2081,7 @@ func (s *Server) handlePublicConn(ctx context.Context, conn net.Conn) {
 // The per-source/per-carrier budget is acquired against the carrier the stream
 // is actually opened on, and the returned release frees both the stream slot
 // and that budget.
-func (s *Server) openCarrierStream(host, source string, selected *carrier) (*carrier, net.Conn, func(), error) {
+func (s *Server) openCarrierStream(host, source string, selected *carrier, client net.Conn) (*carrier, net.Conn, func(), error) {
 	openBudgeted := func(c *carrier) (*carrier, net.Conn, func(), error) {
 		if !s.publicPerCarrier.acquire(source, c.id) {
 			return c, nil, nil, errSourceCarrierCapReached
@@ -2093,7 +2093,7 @@ func (s *Server) openCarrierStream(host, source string, selected *carrier) (*car
 			s.publicPerCarrier.release(source, c.id)
 			return c, nil, nil, errIdentityStreamCapReached
 		}
-		stream, release, err := c.open()
+		stream, release, err := c.open(client)
 		if err != nil {
 			s.identityStreams.release(c.id)
 			s.publicPerCarrier.release(source, c.id)
@@ -2389,7 +2389,7 @@ func (c *carrier) release() {
 	c.mu.Unlock()
 }
 
-func (c *carrier) open() (net.Conn, func(), error) {
+func (c *carrier) open(client net.Conn) (net.Conn, func(), error) {
 	if c.usage != nil && c.fairUse.store != nil {
 		reservation, err := c.usage.reserve(c.streamCap)
 		if err != nil {
@@ -2405,7 +2405,14 @@ func (c *carrier) open() (net.Conn, func(), error) {
 			reservation.release()
 			return nil, func() {}, err
 		}
-		reservation.start(func() { protocol.AbortStream(stream) })
+		reservation.start(func() {
+			// A yamux Close only stops local writes and can wait for a
+			// session FIN. Cut off the public socket in both directions
+			// and wake blocked carrier I/O before attempting that FIN.
+			_ = client.Close()
+			_ = stream.SetDeadline(time.Now())
+			protocol.AbortStream(stream)
+		})
 		return stream, func() {
 			reservation.release()
 			c.release()

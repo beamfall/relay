@@ -71,6 +71,21 @@ func (r *fairUseReservation) leaveHeartbeatLocked() {
 	}
 }
 
+// A carrier FIN can stall on its session write. Never let that wait
+// postpone other streams' deadlines or renewals. Only a fenced stream
+// needs a cleanup goroutine, joined before its reservation is released.
+func (r *fairUseReservation) fenceLocked() {
+	r.leaveHeartbeatLocked()
+	if r.closeFence == nil {
+		return
+	}
+	r.fenceDone = make(chan struct{})
+	go func() {
+		defer close(r.fenceDone)
+		r.closeFence()
+	}()
+}
+
 func (g *tunnelHeartbeat) run(ctx context.Context) {
 	p := g.usage.parent
 	defer p.reservationWorkWG.Done()
@@ -107,20 +122,15 @@ func (g *tunnelHeartbeat) run(ctx context.Context) {
 
 func (g *tunnelHeartbeat) expire() {
 	p := g.usage.parent
-	var expired []*fairUseReservation
 	p.reservationsMu.Lock()
 	now := time.Now()
 	for r := range g.members {
 		if !now.Before(r.fenceAt()) {
 			p.reservations[r] = false
-			r.leaveHeartbeatLocked()
-			expired = append(expired, r)
+			r.fenceLocked()
 		}
 	}
 	p.reservationsMu.Unlock()
-	for _, r := range expired {
-		r.fence()
-	}
 }
 
 type leaseRefreshStore interface {
@@ -159,7 +169,6 @@ func (g *tunnelHeartbeat) refresh(ctx context.Context) {
 	p.reservationsMu.Lock()
 	g.requestDeadline, g.cancelRequest = time.Time{}, nil
 	now := time.Now()
-	var expired []*fairUseReservation
 	for i, r := range reservations {
 		if _, active := g.members[r]; !active {
 			continue
@@ -171,14 +180,10 @@ func (g *tunnelHeartbeat) refresh(ctx context.Context) {
 			r.confirmed = started
 		}
 		if fence {
-			r.leaveHeartbeatLocked()
-			expired = append(expired, r)
+			r.fenceLocked()
 		}
 	}
 	p.reservationsMu.Unlock()
-	for _, r := range expired {
-		r.fence()
-	}
 }
 
 func (g *tunnelHeartbeat) refreshStore(ctx context.Context, ids []string) ([]bool, error) {

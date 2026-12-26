@@ -445,6 +445,7 @@ type fairUseReservation struct {
 	once       sync.Once
 	startOnce  sync.Once
 	closeFence func()
+	fenceDone  chan struct{}
 	released   atomic.Bool
 	workerDone chan struct{}
 }
@@ -517,20 +518,18 @@ func (u *tunnelUsage) reserve(streamCap int) (*fairUseReservation, error) {
 	return r, nil
 }
 
-func (r *fairUseReservation) fence() {
-	if r.closeFence != nil {
-		r.closeFence()
-	}
-}
-
 func (r *fairUseReservation) release() {
 	r.once.Do(func() {
 		r.released.Store(true)
 		r.usage.parent.mu.Lock()
 		r.usage.parent.reservationsMu.Lock()
 		r.leaveHeartbeatLocked()
+		fenceDone := r.fenceDone
 		r.usage.parent.reservationsMu.Unlock()
 		r.usage.parent.mu.Unlock()
+		if fenceDone != nil {
+			<-fenceDone
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		_ = r.usage.parent.store.Release(ctx, r.usage.id, r.id)
 		cancel()

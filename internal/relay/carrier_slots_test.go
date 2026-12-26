@@ -47,7 +47,7 @@ func TestPassthroughRejectsCarrierInitiatedStream(t *testing.T) {
 	}
 	cur := waitActiveCarrier(t, s, host, server)
 	// The normal direction must still work before testing the reverse.
-	outbound, release, err := cur.open()
+	outbound, release, err := cur.open(newBlockingConn())
 	if err != nil {
 		t.Fatal(err)
 	}

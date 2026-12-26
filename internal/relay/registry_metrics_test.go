@@ -120,7 +120,7 @@ func TestTakeoverDrainRoutesNewStreamsOnlyToFreshCarrier(t *testing.T) {
 	if got := r.lookup(host); got != fresh {
 		t.Fatalf("lookup after same-identity takeover = %p, want fresh carrier %p", got, fresh)
 	}
-	if _, _, err := old.open(); !errors.Is(err, errCarrierDraining) {
+	if _, _, err := old.open(newBlockingConn()); !errors.Is(err, errCarrierDraining) {
 		t.Fatalf("old carrier open error = %v, want %v", err, errCarrierDraining)
 	}
 }
@@ -140,7 +140,7 @@ func TestTakeoverDrainRetriesFreshCarrierAfterStaleLookup(t *testing.T) {
 	r.register(fresh, []string{host})
 
 	s := &Server{registry: r}
-	selected, stream, release, err := s.openCarrierStream(host, "test-source", selected)
+	selected, stream, release, err := s.openCarrierStream(host, "test-source", selected, newBlockingConn())
 	if err != nil {
 		t.Fatalf("fresh carrier retry: %v", err)
 	}
@@ -230,7 +230,7 @@ func TestOpenCarrierStreamHoldsOneBudgetAcrossDrainRetry(t *testing.T) {
 	r.register(fresh, []string{host})
 
 	s := &Server{registry: r, publicPerCarrier: newSourceCarrierLimiter(1)}
-	used, stream, release, err := s.openCarrierStream(host, source, stale)
+	used, stream, release, err := s.openCarrierStream(host, source, stale, newBlockingConn())
 	if err != nil {
 		t.Fatalf("open after stale lookup: %v", err)
 	}
