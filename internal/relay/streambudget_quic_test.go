@@ -37,6 +37,11 @@ func (p frameProgress) RecordEvent(e qlogwriter.Event) {
 }
 
 func TestStalledQUICStreamMemoryBudget(t *testing.T) {
+	t.Run("smallest", func(t *testing.T) { measureStalledQUICHeap(t, 1) })
+	t.Run("pooled", func(t *testing.T) { measureStalledQUICHeap(t, 128) })
+}
+
+func measureStalledQUICHeap(t *testing.T, frameSize int) {
 	const window = protocol.QUICRelayStreamReceiveWindowBytes
 	progress := make(frameProgress, 16)
 	cfg := protocol.QUICConfig()
@@ -46,7 +51,7 @@ func TestStalledQUICStreamMemoryBudget(t *testing.T) {
 	cfg.Tracer = func(context.Context, bool, quic.ConnectionID) qlogwriter.Trace { return progress }
 	cert := mustSelfSignedCert(t, testHost)
 	proto := []string{"relay-heap-test"}
-	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
 	listener, err := quic.ListenAddr("127.0.0.1:0", &tls.Config{
 		Certificates: []tls.Certificate{cert.TLSCert},
@@ -95,10 +100,10 @@ func TestStalledQUICStreamMemoryBudget(t *testing.T) {
 		return int64(m.HeapAlloc)
 	}
 	before := heap()
-	var chunk [128]byte
+	chunk := make([]byte, frameSize)
 	var acknowledged int64
 	for sent := 0; sent < window; {
-		n, err := send.Write(chunk[:])
+		n, err := send.Write(chunk)
 		if err != nil {
 			t.Fatal(err)
 		}
