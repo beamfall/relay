@@ -43,17 +43,32 @@ func TestFlagDocsCoverAllRelaydFlags(t *testing.T) {
 	}
 
 	cases := []struct {
-		name string
-		args []string
+		name            string
+		prefix          []string
+		badFlag, badEnv string
 	}{
-		{"top-level", []string{"--help"}},
-		{"cache-serve", []string{"cache-serve", "--help"}},
-		{"cache-supervise", []string{"cache-supervise", "--help"}},
+		{"top-level", nil, "--rate-bytes-per-sec=canary", "RELAYD_RATE_BYTES_PER_SEC=canary"},
+		{"cache-serve", []string{"cache-serve"}, "--cache-max-conns=canary", "RELAYD_CACHE_MAX_CONNS=canary"},
+		{"cache-supervise", []string{"cache-supervise"}, "--restart-window=canary", "RELAYD_CACHE_UID=canary"},
 	}
 
 	var missing []string
 	for _, c := range cases {
-		flags := helpFlagNames(t, binPath, c.args)
+		flags := helpFlagNames(t, binPath, append(c.prefix, "--help"))
+		for _, arg := range []string{c.badFlag, "--canary=unknown"} {
+			cmd := exec.Command(binPath, append(c.prefix, arg)...)
+			cmd.Env = flagTestEnv()
+			out, err := cmd.CombinedOutput()
+			if err == nil || cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 2 ||
+				!bytes.Contains(out, []byte("--help")) || bytes.Contains(out, []byte("canary")) {
+				t.Fatalf("%s: expected sanitized option error, got %v", c.name, err)
+			}
+		}
+		cmd := exec.Command(binPath, c.prefix...)
+		cmd.Env = append(flagTestEnv(), c.badEnv)
+		if out, err := cmd.CombinedOutput(); err == nil || !bytes.Contains(out, []byte("cannot start")) || bytes.Contains(out, []byte("canary")) {
+			t.Fatalf("%s: expected sanitized environment error, got %v", c.name, err)
+		}
 		if len(flags) == 0 {
 			t.Fatalf("%s --help produced no parseable flag lines; the usage format may have changed", c.name)
 		}
@@ -70,13 +85,24 @@ func TestFlagDocsCoverAllRelaydFlags(t *testing.T) {
 	}
 }
 
+func flagTestEnv() []string {
+	return []string{
+		"RELAYD_FAIR_USE_REDIS_URL=rediss://user:canary@redis.example",
+		"RELAYD_CACHE_KEY=canary", "RELAYD_CACHE_LOG_FILE=canary",
+	}
+}
+
 // helpFlagNames runs the built binary with args (expected to end in --help,
 // which the flag package answers with usage text on stderr and a 0 exit code)
 // and returns every flag name it declares.
 func helpFlagNames(t *testing.T, binPath string, args []string) []string {
 	t.Helper()
 	cmd := exec.Command(binPath, args...)
+	cmd.Env = flagTestEnv()
 	out, err := cmd.CombinedOutput()
+	if bytes.Contains(out, []byte("canary")) {
+		t.Fatalf("help exposed an environment default for %v", args)
+	}
 	if err != nil {
 		t.Fatalf("%s %v: %v\n%s", binPath, args, err, out)
 	}

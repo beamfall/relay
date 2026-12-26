@@ -3,7 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"os"
@@ -18,6 +20,31 @@ import (
 // serversPollInterval is how soon an added or removed home server takes effect
 // without a signal.
 const serversPollInterval = 5 * time.Second
+
+// parseRelaydFlags keeps supplied values out of diagnostics. The flag package
+// otherwise prints both malformed arguments and environment-backed defaults.
+func parseRelaydFlags(fs *flag.FlagSet, command string, args []string) {
+	fs.Init(command, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fs.Usage = func() {}
+	switch fs.Parse(args) {
+	case nil:
+		return
+	case flag.ErrHelp:
+		fmt.Fprintf(os.Stderr, "Usage of %s:\n", command)
+		fs.VisitAll(func(f *flag.Flag) {
+			kind, usage := flag.UnquoteUsage(f)
+			if kind != "" {
+				kind = " " + kind
+			}
+			fmt.Fprintf(os.Stderr, "  -%s%s\n    \t%s\n", f.Name, kind, usage)
+		})
+		os.Exit(0)
+	default:
+		fmt.Fprintf(os.Stderr, "%s: invalid option or value. Run %s --help for accepted options.\n", command, command)
+		os.Exit(2)
+	}
+}
 
 // startupProblems collects every setting that keeps relayd from starting, so an
 // operator fixes them in one pass. It must never hold a setting's value.

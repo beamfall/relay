@@ -114,7 +114,7 @@ func main() {
 		clientWriteStallTimeout  = flag.Duration("client-write-stall-timeout", clientWriteStallTimeoutDefault, "close a stream whose public client accepts no bytes for this long while the relay holds data for it; a client that takes any bytes inside the period keeps its stream; 0 uses the 5m default")
 		streamMemoryBudgetBytes  = flag.Int64("stream-memory-budget-bytes", streamMemoryBudgetDefault, "memory relayed streams may buffer in total; the relay carries at most this divided by one stream's worst-case buffer (twice the yamux stream window, or the 8 MiB QUIC stream window if larger) and refuses streams beyond it; keep the host memory limit at least 128 MiB above it; 0 uses the 320 MiB default")
 	)
-	flag.Parse()
+	parseRelaydFlags(flag.CommandLine, "relayd", os.Args[1:])
 
 	if err := protocol.ValidateYamuxStreamWindowBytes(int64(*yamuxStreamWindowBytes)); err != nil {
 		problems.addEnv("RELAYD_YAMUX_STREAM_WINDOW_BYTES", err.Error())
@@ -254,19 +254,11 @@ func registerHMACNonceStoreCapacityFlag(fs *flag.FlagSet, envValue string) (*int
 }
 
 func runCacheServe(args []string) {
-	tenantCapDefault, err := config.Int64EnvOrDefault(os.Getenv("RELAYD_CACHE_TENANT_CAP_BYTES"), 0)
-	if err != nil {
-		log.Fatalf("load cache tenant cap default: %v", err)
-	}
-	adminAllowPublicDefault, err := config.BoolEnvOrDefault(os.Getenv("RELAYD_CACHE_ADMIN_ALLOW_PUBLIC"), false)
-	if err != nil {
-		log.Fatalf("load cache admin-allow-public default: %v", err)
-	}
-	maxConnsDefault, err := config.IntEnvOrDefault(os.Getenv("RELAYD_CACHE_MAX_CONNS"), cache.DefaultMaxConns)
-	if err != nil {
-		log.Fatalf("load cache max conns default: %v", err)
-	}
-	fs := flag.NewFlagSet("cache-serve", flag.ExitOnError)
+	var problems startupProblems
+	tenantCapDefault := fromEnv(&problems, "RELAYD_CACHE_TENANT_CAP_BYTES", config.Int64EnvOrDefault, 0)
+	adminAllowPublicDefault := fromEnv(&problems, "RELAYD_CACHE_ADMIN_ALLOW_PUBLIC", config.BoolEnvOrDefault, false)
+	maxConnsDefault := fromEnv(&problems, "RELAYD_CACHE_MAX_CONNS", config.IntEnvOrDefault, cache.DefaultMaxConns)
+	fs := flag.NewFlagSet("cache-serve", flag.ContinueOnError)
 	addr := fs.String("cache-addr", config.EnvOrDefault(os.Getenv("RELAYD_CACHE_ADDR"), ":9444"), "HTTPS Media Cache segment listener address")
 	adminAddr := fs.String("cache-admin-addr", config.EnvOrDefault(os.Getenv("RELAYD_CACHE_ADMIN_ADDR"), "127.0.0.1:9081"), "cache health/metrics listener address")
 	adminAllowPublic := fs.Bool("cache-admin-allow-public", adminAllowPublicDefault, "explicitly allow --cache-admin-addr to bind a non-loopback, non-private address")
@@ -278,8 +270,9 @@ func runCacheServe(args []string) {
 	storeDir := fs.String("cache-store-dir", config.EnvOrDefault(os.Getenv("RELAYD_CACHE_STORE_DIR"), "/var/lib/beamfall-relay/cache"), "cache segment store directory")
 	tenantCapBytes := fs.Int64("cache-tenant-cap-bytes", tenantCapDefault, "per-tenant cache hard cap in bytes; 0 = min(25 GiB, 10% free disk)")
 	maxConns := fs.Int("cache-max-conns", maxConnsDefault, "max concurrent HTTPS connections on the cache-serve listener; 0 uses the default")
-	if err := fs.Parse(args); err != nil {
-		log.Fatalf("parse cache flags: %v", err)
+	parseRelaydFlags(fs, "relayd cache-serve", args)
+	if err := problems.err(); err != nil {
+		log.Fatal(err)
 	}
 	tokenKey, err := config.SecretFromEnvOrFile(os.Getenv("RELAYD_CACHE_TOKEN_KEY"), *tokenKeyFile)
 	if err != nil {
@@ -332,15 +325,10 @@ func runCacheServe(args []string) {
 }
 
 func runCacheSupervisor(args []string) int {
-	cacheUIDDefault, err := config.IntEnvOrDefault(os.Getenv("RELAYD_CACHE_UID"), -1)
-	if err != nil {
-		log.Fatalf("load cache uid default: %v", err)
-	}
-	cacheGIDDefault, err := config.IntEnvOrDefault(os.Getenv("RELAYD_CACHE_GID"), -1)
-	if err != nil {
-		log.Fatalf("load cache gid default: %v", err)
-	}
-	fs := flag.NewFlagSet("cache-supervise", flag.ExitOnError)
+	var problems startupProblems
+	cacheUIDDefault := fromEnv(&problems, "RELAYD_CACHE_UID", config.IntEnvOrDefault, -1)
+	cacheGIDDefault := fromEnv(&problems, "RELAYD_CACHE_GID", config.IntEnvOrDefault, -1)
+	fs := flag.NewFlagSet("cache-supervise", flag.ContinueOnError)
 	restartBudget := fs.Int("restart-budget", 5, "cache-serve restart budget before operator alert and supervisor exit")
 	restartWindow := fs.Duration("restart-window", 10*time.Minute, "window for the cache-serve restart budget")
 	initialBackoff := fs.Duration("restart-backoff", time.Second, "initial cache-serve crash-loop backoff")
@@ -348,8 +336,9 @@ func runCacheSupervisor(args []string) int {
 	cacheUID := fs.Int("cache-uid", cacheUIDDefault, "numeric OS uid for the cache-serve child; -1 leaves the current uid")
 	cacheGID := fs.Int("cache-gid", cacheGIDDefault, "numeric OS gid for the cache-serve child; -1 leaves the current gid")
 	cacheLogFile := fs.String("cache-log-file", os.Getenv("RELAYD_CACHE_LOG_FILE"), "append-only log file for cache-serve stdout/stderr; empty inherits supervisor logs")
-	if err := fs.Parse(args); err != nil {
-		log.Fatalf("parse cache-supervise flags: %v", err)
+	parseRelaydFlags(fs, "relayd cache-supervise", args)
+	if err := problems.err(); err != nil {
+		log.Fatal(err)
 	}
 	childArgs := fs.Args()
 	if len(childArgs) > 0 && childArgs[0] == "--" {
