@@ -21,22 +21,19 @@ import (
 	"github.com/quic-go/quic-go"
 )
 
-// QUICStreamReceiveWindowBytes is the most one QUIC carrier stream buffers on
-// the receiving side when its reader stalls. The relay's stream memory budget
-// counts it per stream when the QUIC carrier is enabled.
+// QUICStreamReceiveWindowBytes is the tunnel-side stream receive limit.
 const QUICStreamReceiveWindowBytes = 8 * 1024 * 1024
 
-// QUICConfig returns the quic-go transport config shared by the relay (server
-// side) and the tunnel client (client side). Both ends MUST use the same
-// config so flow-control and keep-alive expectations match, mirroring
-// YamuxConfig's role for the v1 carrier.
+// QUICRelayStreamReceiveWindowBytes limits a stalled relay-side stream's
+// payload. The relay reserves additional space for queued frame buffers.
+const QUICRelayStreamReceiveWindowBytes = 512 * 1024
+
+// QUICConfig returns the base carrier config. The relay specializes receive
+// limits on its listener independently of the tunnel's receive limits.
 //
-//   - MaxStreamReceiveWindow / MaxConnectionReceiveWindow are set well past
-//     yamux's default stream window (8 MiB / 64 MiB) since QUIC's per-stream
-//     isolation means a large window on one stream no longer starves others;
-//     the window only needs to clear the bandwidth-delay product of a 4K
-//     remux on a long-RTT path (e.g. ~450 KiB at 60 Mbps / 60 ms RTT, before
-//     even more headroom for loss recovery).
+//   - MaxStreamReceiveWindow / MaxConnectionReceiveWindow are the tunnel
+//     receive limits (8 MiB / 64 MiB). The smaller relay stream limit trades
+//     throughput on high bandwidth-delay paths for bounded memory use.
 //   - MaxIncomingStreams bounds concurrent peer-initiated streams per carrier,
 //     mirroring the relay's own StreamCap accounting (belt-and-suspenders: the
 //     relay's carrier.open() still enforces the authoritative cap).
