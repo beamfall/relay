@@ -40,7 +40,7 @@ missing row as a doc bug, not a flag to skip.
 | `--hostnames` | `RELAYD_HOSTNAMES` | *(empty; required with a shared token)* | comma-separated hostnames this relay accepts with the shared token |
 | `--max-public-conns` | `RELAYD_MAX_PUBLIC_CONNS` | `1024` | global concurrent public-connection cap; `0` uses the default |
 | `--max-public-conns-per-ip` | `RELAYD_MAX_PUBLIC_CONNS_PER_IP` | `64` | per-source-prefix (IPv4 /32, IPv6 /64) concurrent public-connection cap; `0` uses the default |
-| `--stream-memory-budget-bytes` | `RELAYD_STREAM_MEMORY_BUDGET_BYTES` | `335544320` (320 MiB) | memory relayed streams may buffer in total. The relay carries at most budget ÷ per-stream cost streams at once, across all homes, and refuses the rest; the cost is twice `--yamux-stream-window-bytes` (8 MiB at the default), or the 8 MiB QUIC stream window if larger and the QUIC carrier is on. 40 streams at the defaults. Keep the host memory limit at least 128 MiB above it; `0` uses the default |
+| `--stream-memory-budget-bytes` | `RELAYD_STREAM_MEMORY_BUDGET_BYTES` | `335544320` (320 MiB) | memory relayed streams may buffer in total. The relay carries at most budget ÷ per-stream cost streams at once, across all homes, and refuses the rest; the cost is twice `--yamux-stream-window-bytes` (8 MiB at the default), or the 8 MiB QUIC frame reservation if larger and the QUIC carrier is on. 40 streams at the defaults. Keep the host memory limit at least 128 MiB above it; `0` uses the default |
 | `--client-write-stall-timeout` | `RELAYD_CLIENT_WRITE_STALL_TIMEOUT` | `5m` | close a stream whose public client accepts no bytes for this long while the relay holds data for it. A client that takes any bytes inside the period keeps its stream, so a slow or briefly paused player is not cut; `0` uses the default |
 | `--max-streams-per-ip-per-carrier` | `RELAYD_MAX_STREAMS_PER_IP_PER_CARRIER` | one quarter of `--stream-cap`, min 1 | per-source-prefix, per-carrier concurrent-stream cap; `0` uses the derived default |
 | `--max-streams-per-ip` | `RELAYD_MAX_STREAMS_PER_IP` | one quarter of the stream memory budget's stream limit, min 1 | per-source-prefix concurrent-stream cap across all carriers; `0` uses the derived default |
@@ -824,7 +824,14 @@ limit.
 
 - The budget covers stream buffers. When a public client stops reading, the home can fill one
   carrier stream window in the relay before flow control stops it: 4 MiB on the yamux carrier
-  (in a buffer that can reach 8 MiB), 8 MiB on the QUIC carrier. The relay divides the budget by
+  (in a buffer that can reach 8 MiB) or 512 KiB on the QUIC carrier. QUIC queues each frame
+  separately. On Linux with quic-go v0.66.0, a stalled stream of 128-byte frames retained
+  13.25 times its payload on the Go heap at the old 8 MiB window. At 512 KiB the race
+  test measured 6,940,128 bytes (13.24 times the payload). These are heap deltas for one
+  stream, excluding the kernel socket buffers charged to the cgroup. The relay reserves
+  16 times the window (8 MiB) per stream when QUIC is on, or the yamux cost if higher. This is a planning
+  allowance for that workload. Keep the process memory limit in place. The smaller QUIC
+  window can reduce single-stream throughput on long round trips. The relay divides the budget by
   that per-stream cost and carries at most that many streams at once across all homes: 40 at the
   defaults. Further public connections are refused and counted in
   `beamfall_relay_stream_memory_budget_refusals_total`. A client that accepts no bytes for
@@ -843,13 +850,21 @@ limit.
   therefore sets `SO_SNDBUF` to 1 MiB on every accepted public client connection, which turns
   off the kernel's send-buffer autotuning (up to the 4 MiB `tcp_wmem` maximum by default). Linux
   doubles the value, so a stalled client holds about 2 MiB of unsent data in the kernel and the
-  40 streams of the default budget about 80 MiB, inside the 128 MiB headroom. This is a
-  computed bound, not a `memory.peak` measurement; the cap still allows about 160 Mbit/s per
-  stream at a 100 ms round trip. If you raise the stream budget, add 2 MiB of headroom per
-  extra stream. Check the cgroup's `memory.peak` under real traffic and raise the limit if it
-  comes close.
+  40 streams of the default budget about 80 MiB, inside the 128 MiB headroom. The cap still
+  allows about 160 Mbit/s per stream at a 100 ms round trip. If you raise the stream budget,
+  add 2 MiB of headroom per extra stream. Check the cgroup's `memory.peak` under real traffic
+  and raise the limit if it comes close.
 - `relayd` sets the Go runtime's soft memory limit to budget + headroom at startup unless
   `GOMEMLIMIT` is set.
+
+In a Linux cgroup v2 measurement (CORE-2278, revision `60152bd`, Linux 6.18.58.1 WSL2,
+Go 1.27.5), `relayd` alone peaked at 328,413,184 bytes (313.2 MiB) under a 512 MiB
+`MemoryMax`. All 40 default slots were occupied by loopback TLS readers that stopped
+reading after the handshake. The home kept writing over a TCP/yamux carrier. The home and
+clients ran outside the cgroup. After the forwarded byte count held steady for three seconds,
+`memory.stat` reported 79,949,824 bytes (76.2 MiB) of socket memory. No memory-limit or
+OOM events occurred. Treat this as one workload sample. Kernel settings, carrier choice and
+traffic patterns affect the peak.
 
 The 40-stream default is below the per-home `--stream-cap` of 64, and it is shared by every home
 on the relay. One home with a few players fits. A relay that serves several homes, or one busy
