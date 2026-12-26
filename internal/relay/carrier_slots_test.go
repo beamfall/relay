@@ -16,15 +16,31 @@ import (
 	"github.com/hashicorp/yamux"
 )
 
+// Observe the actual incoming stream before the passthrough guard closes
+// the session. The home can see that close before Open reports its write.
+type observedCarrierSession struct {
+	*yamux.Session
+	accepted chan struct{}
+}
+
+func (s *observedCarrierSession) Accept() (net.Conn, error) {
+	conn, err := s.Session.Accept()
+	if err == nil && conn != nil {
+		close(s.accepted)
+	}
+	return conn, err
+}
+
 func TestPassthroughRejectsCarrierInitiatedStream(t *testing.T) {
 	const host = "a.example"
 	s := slotTestServer(1)
 	s.streamCap = 1
 	relayConn, homeConn := net.Pipe()
-	server, err := yamux.Server(relayConn, nil)
+	session, err := yamux.Server(relayConn, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	server := &observedCarrierSession{Session: session, accepted: make(chan struct{})}
 	defer server.Close() //nolint:errcheck // test session cleanup.
 	home, err := yamux.Client(homeConn, nil)
 	if err != nil {
@@ -59,13 +75,18 @@ func TestPassthroughRejectsCarrierInitiatedStream(t *testing.T) {
 	_ = inbound.Close()
 	release()
 
-	if _, err := home.Open(); err != nil {
+	if _, err := home.Open(); err != nil && !errors.Is(err, yamux.ErrSessionShutdown) {
 		t.Fatalf("fixture failed to initiate a reverse stream: %v", err)
 	}
 	select {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("passthrough carrier stayed registered after opening a stream")
+	}
+	select {
+	case <-server.accepted:
+	default:
+		t.Fatal("session ended without receiving a carrier-initiated stream")
 	}
 	if !server.IsClosed() || s.registry.lookup(host) != nil || len(s.carrierIDSlots["srv"]) != 0 {
 		t.Fatal("carrier teardown left the session, route or slot active")
