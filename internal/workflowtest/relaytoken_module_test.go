@@ -113,6 +113,8 @@ func TestGateAndReleaseExerciseHermeticBuild(t *testing.T) {
 		"gate: gofmt-check private-pointer-scan receipt-verifier-test build vet relaytoken-check hermetic-check ",
 		"GOTOOLCHAIN=local GOPROXY=off GOVCS='*:off' GOENV=off",
 		"hermetic-check requires a clean committed tree",
+		"module_cache=$$(go env GOMODCACHE)",
+		`GOMODCACHE="$$module_cache"`,
 		"clean_go off go build ./...",
 		"clean_go off go vet ./...",
 		"clean_go off go test ./...",

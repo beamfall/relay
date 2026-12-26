@@ -22,6 +22,7 @@ hermetic-check:
 		echo 'hermetic-check requires a clean committed tree' >&2; \
 		exit 1; \
 	}; \
+	module_cache=$$(go env GOMODCACHE); \
 	repo_copy=$$(mktemp -d); \
 	trap 'rm -rf "$$repo_copy"' EXIT INT TERM; \
 	git archive --format=tar HEAD | tar -xf - -C "$$repo_copy"; \
@@ -30,7 +31,7 @@ hermetic-check:
 		proxy=$$1; \
 		shift; \
 		env -i PATH="$$PATH" HOME="$$repo_copy/.home" TMPDIR="$${TMPDIR:-/tmp}" \
-			GOCACHE="$$repo_copy/.cache/go-build" GOMODCACHE="$(abspath $(GOMODCACHE))" \
+			GOCACHE="$$repo_copy/.cache/go-build" GOMODCACHE="$$module_cache" \
 			GOPROXY="$$proxy" GOVCS='*:off' GOENV=off GOWORK=off GOTOOLCHAIN=local GOFLAGS=-buildvcs=false \
 			GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 "$$@"; \
 	}; \
