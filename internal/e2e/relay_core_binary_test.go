@@ -44,8 +44,7 @@ func TestRelayCoreRealBinaryE2E(t *testing.T) {
 	relaydBin := requireExecutableEnv(t, "BEAMFALL_RELAYD_BIN")
 	coreBin := requireExecutableEnv(t, "BEAMFALL_CORE_BIN")
 
-	// The hold leg alone runs MaxHMACTokenTTL+30s; this stays under go test's
-	// default 10m timeout, which script/relay-core-e2e.sh relies on.
+	// Allow for the full token lifetime, drain and restart with redial backoff.
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
 	defer cancel()
 
@@ -81,6 +80,7 @@ func TestRelayCoreRealBinaryE2E(t *testing.T) {
 	// Replay state outlives a relayd restart, as the default path does in
 	// production, so the restart leg sees nonces the first relayd admitted.
 	nonceStorePath := filepath.Join(root, "hmac-nonces.json")
+	const drain = 30 * time.Second
 	relaydArgs := func(carrierAddr string) []string {
 		return []string{
 			"--public-addr", "127.0.0.1:0",
@@ -91,6 +91,7 @@ func TestRelayCoreRealBinaryE2E(t *testing.T) {
 			"--token-file", relayTokenPath,
 			"--hmac-nonce-store", nonceStorePath,
 			"--hostnames", publicHost,
+			"--expired-session-drain", drain.String(),
 			"--shutdown-grace", "0",
 		}
 	}
@@ -134,7 +135,10 @@ func TestRelayCoreRealBinaryE2E(t *testing.T) {
 		t.Fatal(err)
 	}
 	authorizeRelayE2EDevice(eventsReq)
-	eventsResp, err := client.Do(eventsReq)
+	// The ordinary client's 10s timeout includes body reads. Keep just this
+	// stream open under the test context, without retrying or reconnecting.
+	eventsClient := &http.Client{Transport: client.Transport}
+	eventsResp, err := eventsClient.Do(eventsReq)
 	if err != nil {
 		t.Fatalf("events stream through relay: %v", err)
 	}
@@ -150,25 +154,30 @@ func TestRelayCoreRealBinaryE2E(t *testing.T) {
 	leakNeedles := []string{token, payloadSentinel, "/api/media/direct/"}
 	assertRelayLogClean(t, relayLog, leakNeedles)
 
-	t.Run("ambient_remote_over_relay", func(t *testing.T) {
-		assertAmbientRemoteOverRelay(t, ctx, client, publicHost, eventsResp.Body)
-	})
-
 	// The legs below need core to mint a fresh single-use v2 token per dial and
 	// rotate it before expiry (CORE-RELAY-HMAC-SELFMINT-1).
 	t.Run("hold_past_one_token_ttl", func(t *testing.T) {
-		// relayd accepts a token only if exp-iat <= MaxHMACTokenTTL and iat <= now,
-		// and closes an unreplaced carrier at exp, so the carrier live now must be
-		// replaced before the hold ends for the relay to keep one throughout.
-		hold := relay.MaxHMACTokenTTL + 30*time.Second
+		const dials = `beamfall_relay_tunnel_dials_total{outcome="success"}`
+		initial := relayMetric(t, adminAddr, dials)
+		hold := relay.MaxHMACTokenTTL + drain + 5*time.Second
 		deadline := time.Now().Add(hold)
 		for time.Now().Before(deadline) {
 			if got := relayMetric(t, adminAddr, carriersConnectedMetric); got < 1 {
 				t.Fatalf("%s = %d with %s of the %s hold left", carriersConnectedMetric, got, time.Until(deadline).Round(time.Second), hold)
 			}
+			assertRelayMetricEquals(t, adminAddr, "beamfall_relay_streams_active", 1)
 			time.Sleep(time.Second)
 		}
+		if got := relayMetric(t, adminAddr, dials); got <= initial {
+			t.Fatalf("no successful carrier rotation during %s: %d -> %d", hold, initial, got)
+		}
 		assertDirectByteThroughRelay(t, ctx, client, publicHost, payloadSentinel)
+	})
+
+	// Only now create the slide group. Its frames cannot be stale bytes
+	// buffered before expiry, and must arrive on the original response.
+	t.Run("ambient_remote_over_relay", func(t *testing.T) {
+		assertAmbientRemoteOverRelay(t, ctx, client, publicHost, eventsResp.Body)
 	})
 
 	t.Run("relayd_restart_reconnect", func(t *testing.T) {
@@ -462,7 +471,8 @@ func relayHTTPClient(publicAddr, publicHost string, roots *x509.CertPool) *http.
 			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
 				return dialer.DialContext(ctx, network, publicAddr)
 			},
-			DisableKeepAlives: true,
+			DisableKeepAlives:     true,
+			ResponseHeaderTimeout: 10 * time.Second,
 			TLSClientConfig: &tls.Config{
 				ServerName: publicHost,
 				RootCAs:    roots,

@@ -40,12 +40,12 @@ missing row as a doc bug, not a flag to skip.
 | `--hostnames` | `RELAYD_HOSTNAMES` | *(empty; required with a shared token)* | comma-separated hostnames this relay accepts with the shared token |
 | `--max-public-conns` | `RELAYD_MAX_PUBLIC_CONNS` | `1024` | global concurrent public-connection cap; `0` uses the default |
 | `--max-public-conns-per-ip` | `RELAYD_MAX_PUBLIC_CONNS_PER_IP` | `64` | per-source-prefix (IPv4 /32, IPv6 /64) concurrent public-connection cap; `0` uses the default |
-| `--stream-memory-budget-bytes` | `RELAYD_STREAM_MEMORY_BUDGET_BYTES` | `335544320` (320 MiB) | memory relayed streams may buffer in total. The relay carries at most budget ÷ per-stream cost streams at once, across all homes, and refuses the rest; the cost is twice `--yamux-stream-window-bytes` (8 MiB at the default), or the 8 MiB QUIC stream window if larger and the QUIC carrier is on. 40 streams at the defaults. Keep the host memory limit at least 128 MiB above it; `0` uses the default |
+| `--stream-memory-budget-bytes` | `RELAYD_STREAM_MEMORY_BUDGET_BYTES` | `335544320` (320 MiB) | memory relayed streams may buffer in total. The relay carries at most budget ÷ per-stream cost streams at once, across all homes, and refuses the rest; the cost is twice `--yamux-stream-window-bytes` (8 MiB at the default), or the 16 MiB QUIC frame reservation if larger and the QUIC carrier is on. Startup requires room for at least one stream. 20 streams at the defaults, 40 with QUIC off. Keep the host memory limit at least 128 MiB above it; `0` uses the default |
 | `--client-write-stall-timeout` | `RELAYD_CLIENT_WRITE_STALL_TIMEOUT` | `5m` | close a stream whose public client accepts no bytes for this long while the relay holds data for it. A client that takes any bytes inside the period keeps its stream, so a slow or briefly paused player is not cut; `0` uses the default |
 | `--max-streams-per-ip-per-carrier` | `RELAYD_MAX_STREAMS_PER_IP_PER_CARRIER` | one quarter of `--stream-cap`, min 1 | per-source-prefix, per-carrier concurrent-stream cap; `0` uses the derived default |
 | `--max-streams-per-ip` | `RELAYD_MAX_STREAMS_PER_IP` | one quarter of the stream memory budget's stream limit, min 1 | per-source-prefix concurrent-stream cap across all carriers; `0` uses the derived default |
 | `--public-peek-timeout` | `RELAYD_PUBLIC_PEEK_TIMEOUT` | `3s` | how long the public listener waits to read a ClientHello before closing; `0` uses the default |
-| `--max-carrier-conns` | `RELAYD_MAX_CARRIER_CONNS` | `256` | max authenticated carrier sessions; a connection takes a slot only after its token verifies. Core rotates its carrier every two minutes and the old one stays until its streams drain, so size this for at least **twice** the number of home servers (the default fits about 128 carriers; the 40 streams of the default `--stream-memory-budget-bytes` are shared by all of them and are usually the limit you reach first). Long streams can keep up to 8 slots per home server: 4 current plus 4 draining, after which the oldest draining carrier and its streams are closed. Over the cap an authenticated carrier is refused with `"over capacity"` and retries; `0` uses the default |
+| `--max-carrier-conns` | `RELAYD_MAX_CARRIER_CONNS` | `256` | max authenticated carrier sessions; a connection takes a slot only after its token verifies. Core rotates its carrier every two minutes and the old one stays until its streams drain, so size this for at least **twice** the number of home servers (the default fits about 128 carriers; the 20 streams of the default `--stream-memory-budget-bytes` are shared by all of them and are usually the limit you reach first). Long streams can keep up to 8 slots per home server: 4 current plus 4 draining, after which the oldest draining carrier and its streams are closed. Over the cap an authenticated carrier is refused with `"over capacity"` and retries; `0` uses the default |
 | `--max-pending-carrier-conns` | `RELAYD_MAX_PENDING_CARRIER_CONNS` | `64` | max carrier connections not yet authenticated (in handshake back-off or the handshake itself). When the budget is full a new connection is admitted and the oldest pending connection of the source holding the most is closed, so idle connections cannot keep a valid carrier out; a connection that sends no hello is closed after 5 s. `0` uses the default |
 | `--max-pending-carrier-conns-per-ip` | `RELAYD_MAX_PENDING_CARRIER_CONNS_PER_IP` | `8` | per-source-prefix (IPv4 /32, IPv6 /64) cap on unauthenticated carrier connections, so one source cannot hold the whole pending budget; `0` uses the default |
 | `--rate-bytes-per-sec` | `RELAYD_RATE_BYTES_PER_SEC` | `0` (disabled) | per-carrier byte rate limit |
@@ -141,9 +141,10 @@ pin through the relay**, not ACME-through-relay issuance:
    The home server makes the only inbound-blocked-side connection: an outbound carrier to the relay.
    On the TLS/TCP carrier, the relay and a home server on Linux or macOS each hold the carrier
    socket's unsent send backlog to 16 KiB, so playback sync and other small streams do not wait
-   behind queued media. **A home server on Windows is not bounded** (CORE-2291): under a saturating
-   media stream its control traffic can lag by several hundred milliseconds. See
-   `docs/relay-latency-budget.md`.
+   behind queued media. **On Windows homes, prefer QUIC** (CORE-2291). Leave Core's
+   `BEAMFALL_RELAY_TRANSPORT=auto` and allow UDP to the carrier port. Set it to `quic` to
+   require QUIC if losing connectivity when UDP is blocked is acceptable. The Windows TCP
+   fallback has no unsent backlog limit. See [the measurements](relay-latency-budget.md#windows-homes-core-2291).
 4. Remote native clients connect to `https://home.relay.example`; the relay routes by SNI and stays
    byte-blind, while Core terminates TLS with the already-pinned self-signed identity.
 
@@ -762,9 +763,9 @@ not raise that carrier's stream concurrency; raise `--stream-cap` too when legit
 or CDN traffic needs more than 64 simultaneous streams, while retaining an appropriate per-IP
 flood ceiling.
 
-The memory budget is usually the lower limit: at the defaults the whole relay carries 40 streams,
-and one source address can hold 16 of them on each carrier. A stream ends when either side closes
-it, so an idle visitor holds a slot for as long as the home's server allows. Beamfall Core closes
+The memory budget is usually the lower limit: at the defaults the whole relay carries 20 streams.
+One source prefix can hold 5 across all carriers, even though the per-source cap on each
+carrier is 16. An idle visitor holds a slot for as long as the home's server allows. Beamfall Core closes
 idle connections after 2 minutes. Behind `tunnel-client`, set an idle timeout on your own server.
 
 ## Public-listener flood posture (defense-in-depth)
@@ -822,11 +823,22 @@ degrading the host:
 128 MiB of headroom. The shipped defaults are 320 MiB + 128 MiB = 448 MiB, inside the 512 MiB
 limit.
 
+At startup the budget must fit at least one stream. With the default yamux window,
+the minimum is 16 MiB (16777216 bytes) with QUIC enabled or 8 MiB (8388608 bytes)
+with QUIC off. If you use a custom yamux window, allow at least twice that window
+even when QUIC is enabled. Review any smaller explicit budget before upgrading.
+
 - The budget covers stream buffers. When a public client stops reading, the home can fill one
   carrier stream window in the relay before flow control stops it: 4 MiB on the yamux carrier
-  (in a buffer that can reach 8 MiB), 8 MiB on the QUIC carrier. The relay divides the budget by
-  that per-stream cost and carries at most that many streams at once across all homes: 40 at the
-  defaults. Further public connections are refused and counted in
+  (in a buffer that can reach 8 MiB) or 64 KiB on the QUIC carrier. The relay sets both
+  initial and maximum QUIC stream credit to 64 KiB. QUIC queues each frame separately.
+  With quic-go v0.66.0 on Linux, the race test measured 11,527,368 bytes of retained heap
+  for a stalled stream of one-byte frames and 831,608 bytes for 128-byte frames. That is
+  about 176 and 13 times the payload respectively. The relay reserves 256 times the window
+  (16 MiB) per stream for QUIC, allowing room for allocator and map growth. A smaller
+  receive window can reduce single-stream throughput on long round trips.
+  The relay divides the budget by the larger applicable cost. At the defaults this allows
+  20 streams across all homes, or 40 with QUIC off. The relay counts further refusals in
   `beamfall_relay_stream_memory_budget_refusals_total`. A client that accepts no bytes for
   `--client-write-stall-timeout` is closed, which returns its window. A stream the relay cuts
   short keeps its slot until the home closes its end, at most 35 seconds, because the carrier
@@ -843,19 +855,32 @@ limit.
   therefore sets `SO_SNDBUF` to 1 MiB on every accepted public client connection, which turns
   off the kernel's send-buffer autotuning (up to the 4 MiB `tcp_wmem` maximum by default). Linux
   doubles the value, so a stalled client holds about 2 MiB of unsent data in the kernel and the
-  40 streams of the default budget about 80 MiB, inside the 128 MiB headroom. This is a
-  computed bound, not a `memory.peak` measurement; the cap still allows about 160 Mbit/s per
-  stream at a 100 ms round trip. If you raise the stream budget, add 2 MiB of headroom per
-  extra stream. Check the cgroup's `memory.peak` under real traffic and raise the limit if it
-  comes close.
+  20 default streams about 40 MiB (80 MiB for 40 streams with QUIC off). The cap still
+  allows about 160 Mbit/s per stream at a 100 ms round trip. If you raise the stream budget,
+  add 2 MiB of headroom per extra stream. Check the cgroup's `memory.peak` under real traffic
+  and raise the limit if it comes close.
 - `relayd` sets the Go runtime's soft memory limit to budget + headroom at startup unless
   `GOMEMLIMIT` is set.
 
-The 40-stream default is below the per-home `--stream-cap` of 64, and it is shared by every home
-on the relay. One home with a few players fits. A relay that serves several homes, or one busy
-home, needs a larger budget and a memory limit raised with it (for example 1 GiB of budget and a
-1152 MiB limit for 128 streams), or a smaller stream window on both the relay and the tunnel
-client, which lowers the per-stream cost at the price of throughput per stream.
+In a Linux cgroup v2 measurement (CORE-2278, revision `60152bd`, Linux 6.18.58.1 WSL2,
+Go 1.27.5), `relayd` alone peaked at 328,413,184 bytes (313.2 MiB) under a 512 MiB
+`MemoryMax`. All 40 default slots were occupied by loopback TLS readers that stopped
+reading after the handshake. The home kept writing over a TCP/yamux carrier. The home and
+clients ran outside the cgroup. After the forwarded byte count held steady for three seconds,
+`memory.stat` reported 79,949,824 bytes (76.2 MiB) of socket memory. No memory-limit or
+OOM events occurred. Treat this as one workload sample. Kernel settings, carrier choice and
+traffic patterns affect the peak.
+
+A separate Linux cgroup v2 run on the same platform used a QUIC carrier and 20 stalled
+TLS readers on distinct loopback addresses. With the updated stream reservation,
+`relayd` peaked at 58,368,000 bytes (55.7 MiB) including 42,205,184 bytes of socket
+memory. No memory-limit or OOM events occurred. This sample used ordinary media traffic.
+The single-stream heap figures above measure frame overhead separately.
+
+The 20-stream default is below the per-home `--stream-cap` of 64. For more simultaneous
+viewers, raise the budget and the host memory limit together. A 1 GiB budget allows 64
+streams with the default QUIC and yamux settings. Allow at least 128 MiB of headroom
+plus 2 MiB per stream above the original 20, for a total of 1,240 MiB in this example.
 
 The file-descriptor limit is a starting point derived from the connection caps: each
 public/carrier connection holds one descriptor. If you raise `--max-public-conns`,
@@ -940,8 +965,8 @@ HMAC mode still permits a single trusted operator to run with neither control an
 in that case. For a shared HMAC deployment, configure and verify both controls explicitly.
 
 Neither control stops one home's viewers from taking every stream. All homes share the relay's
-stream memory (40 streams at the defaults), but one home may hold up to `--stream-cap` of them (64
-at the default). Set `--stream-cap` well below the shared total, for example `16`. The limit for one
+stream memory (20 streams at the defaults), but one home may hold up to `--stream-cap` of them (64
+at the default). Set `--stream-cap` below the shared total, for example `16`. The limit for one
 viewer address then falls to a quarter of that, so set `--max-streams-per-ip-per-carrier` as well if
 a household needs more than 4 streams at once. You can raise `--stream-memory-budget-bytes` instead
 if the host has the memory.
@@ -950,9 +975,10 @@ Hosted multi-instance deployments must set `RELAYD_FAIR_USE_STORE=redis` and poi
 at the same Redis deployment. The shared backend uses Redis server time, atomic rolling-window
 increments, and fleet-wide stream reservations. The normal hosted cap remains three streams per
 opaque server across the whole fleet (not three per relay); the fair-use hard cap can only reduce
-that value. A reservation is refreshed every 5 seconds and expires after the lease TTL (default
-90 seconds). If refresh cannot be confirmed, the relay turns readiness red, refuses new
-admissions, and closes the stream one fence margin (default 10 seconds) before its last confirmed
+that value. The relay refreshes all active reservations for a tunnel together every
+5 seconds. Each reservation expires after its lease TTL (default 90 seconds). If refresh
+cannot be confirmed, the relay turns readiness red, refuses new admissions, and closes the
+stream one fence margin (default 10 seconds) before its last confirmed
 reservation expires. Live streams therefore survive a Redis outage shorter than lease TTL − fence
 margin − 10s (70 seconds at the defaults). Recovery stays unready until every surviving stream
 has reconfirmed its reservation under the current fleet cap. The full per-duration outage
@@ -962,9 +988,14 @@ Byte writes are coalesced at 1 MiB or 250 ms, so Redis is not called for each co
 Redis byte commits run on the tunnel's background flush worker and the outbox replayer, never on
 the copy goroutine, so byte copying never waits on a Redis round trip. While Redis is unhealthy,
 partial batches stay in memory and only full 1 MiB batches are written to the outbox.
+Opening a stream does not force a byte flush. Admission accounts for pending memory and
+outbox bytes until Redis confirms them. During a transfer the limit can briefly include the
+same bytes twice. Redis accounting, release and reservation requests can share a round trip.
+
 Before Redis receives a batch, the relay durably appends it to the local outbox with a stable
-batch id and relay-recorded creation hour: one newline-terminated log entry, written and fsynced
-before the append reports success. The outbox file is a base state object followed by those
+batch ID and creation hour. Each update has its own newline-terminated log entry. Concurrent
+updates across tunnels can share one write and fsync. Each caller waits for sync to succeed.
+The outbox file is a base state object followed by those
 entries (outbox format version 3, paired with Redis `:batches:v2` dedup keys), periodically compacted
 back to a single object through a same-directory rename. A clean shutdown compacts it once more:
 when no records remain it writes a single version-1 object with no entries (accepted by earlier

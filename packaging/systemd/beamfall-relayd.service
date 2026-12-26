@@ -22,20 +22,19 @@ RestartSec=5s
 # Bounds this unit's resident memory. Sizing rule: MemoryMax must be at least
 # --stream-memory-budget-bytes plus 128 MiB of headroom. The shipped defaults are 320 MiB + 128 MiB
 # = 448 MiB, inside 512M.
-# - The stream memory budget covers what relayed streams buffer. A public client that stops
-#   reading lets the home fill one carrier stream window (--yamux-stream-window-bytes, 4 MiB by
-#   default) in relayd, held in a buffer that can reach twice that size, or one 8 MiB QUIC stream
-#   window when the QUIC carrier is on. relayd carries at most budget / that per-stream cost
-#   streams at once (40 at the defaults) and refuses the rest, and it closes a stream whose client
-#   accepts no bytes for --client-write-stall-timeout (5m).
+# - Each stream reserves twice the yamux window (8 MiB at the default), or 16 MiB if
+#   larger and QUIC is enabled. The QUIC reservation covers 64 KiB of stream credit
+#   and frame metadata. The budget must fit at least one reservation. It allows
+#   20 streams at the defaults, or 40 with QUIC off. The relay closes a stream whose
+#   client accepts no bytes for --client-write-stall-timeout (5m).
 # - The headroom covers the 32 KiB per-direction splice buffers of the streams relayd carries,
 #   goroutine and TLS state for up to --max-public-conns connections, and the fair-use and
 #   replay-nonce maps.
 # - MemoryMax also charges kernel socket buffers, which the budget does not count: a stalled
 #   client can hold a few more MiB of unsent data per stream in the kernel.
 # relayd sets the Go runtime's soft memory limit to budget + headroom unless GOMEMLIMIT is set.
-# To carry more streams, raise --stream-memory-budget-bytes and MemoryMax together, or lower the
-# stream window on both relay and tunnel client. Raise MemoryMax too if you raise
+# To carry more streams, raise --stream-memory-budget-bytes and MemoryMax together.
+# Raise MemoryMax too if you raise
 # --max-public-conns well above its default, and check `systemctl status beamfall-relayd` (or
 # the cgroup's memory.peak) under your real traffic.
 MemoryMax=512M

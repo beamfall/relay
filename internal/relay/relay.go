@@ -21,6 +21,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/quicvarint"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
@@ -262,7 +263,7 @@ type Config struct {
 	// total. A client that reads slowly or not at all lets the home fill one
 	// carrier stream window in the relay, so the relay carries at most this
 	// budget divided by one stream's worst-case cost (StreamMemoryStreamLimit)
-	// streams at once and refuses the rest. Size the process memory limit to
+	// streams at once. Startup requires room for one stream. Size the process memory limit to
 	// at least this plus StreamMemoryHeadroomBytes. <=0 uses
 	// DefaultStreamMemoryBudgetBytes.
 	StreamMemoryBudgetBytes int64
@@ -422,6 +423,12 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 		cfg.StreamMemoryBudgetBytes = DefaultStreamMemoryBudgetBytes
 	}
 	streamLimit := StreamMemoryStreamLimit(cfg.StreamMemoryBudgetBytes, cfg.YamuxStreamWindowBytes, cfg.QUICAddr != "")
+	if streamLimit < 1 {
+		if err := protocol.ValidateYamuxStreamWindowBytes(int64(cfg.YamuxStreamWindowBytes)); err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("stream memory budget %d bytes cannot fit one stream (minimum %d bytes)", cfg.StreamMemoryBudgetBytes, streamMemoryCostBytes(cfg.YamuxStreamWindowBytes, cfg.QUICAddr != ""))
+	}
 	maxStreamsPerIP := cfg.MaxStreamsPerIP
 	if maxStreamsPerIP <= 0 {
 		maxStreamsPerIP = StreamMemoryPerSourceLimit(streamLimit)
@@ -517,7 +524,7 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 		if len(quicTLSConfig.NextProtos) == 0 {
 			quicTLSConfig.NextProtos = []string{"beamfall-relay-carrier/1"}
 		}
-		s.quicListener, err = listenQUICCarrier(cfg.QUICAddr, quicTLSConfig, s.admitQUICHandshake)
+		s.quicListener, err = listenQUICCarrier(cfg.QUICAddr, quicTLSConfig, quicListenerConfig(cfg, streamLimit), s.admitQUICHandshake)
 		if err != nil {
 			publicListener.Close() //nolint:errcheck // best-effort cleanup after QUIC listen failure.
 			carrierTCP.Close()     //nolint:errcheck // best-effort cleanup after QUIC listen failure.
@@ -1155,12 +1162,38 @@ func (l *quicCarrierListener) Close() error {
 	return err
 }
 
+// quicListenerConfig advertises the relay's receive limits to existing clients.
+// The other direction still uses the client's own transport parameters.
+func quicListenerConfig(cfg Config, streamLimit int) *quic.Config {
+	q := protocol.QUICConfig()
+	q.InitialStreamReceiveWindow = protocol.QUICRelayStreamReceiveWindowBytes
+	q.MaxStreamReceiveWindow = protocol.QUICRelayStreamReceiveWindowBytes
+	if cfg.CacheCarrierEnabled {
+		// Cache peers can open streams independently of public admission.
+		return q
+	}
+
+	// Only Hello/Ack is peer-initiated. All responses arrive on locally
+	// opened streams, each holding a memory slot and an identity slot.
+	q.MaxIncomingStreams = 1
+	// quic-go batches MAX_DATA updates after a quarter window is consumed.
+	// Leave a second window of slack so even a full set of paused responses
+	// cannot consume the active stream's share between updates. Connection
+	// credit doesn't allocate buffers or change per-stream admission.
+	const perSlot = 2 * protocol.QUICRelayStreamReceiveWindowBytes
+	slots := uint64(max(1, min(cfg.StreamCap, streamLimit)))
+	credit := min(slots, quicvarint.Max/perSlot) * perSlot
+	q.InitialConnectionReceiveWindow = credit
+	q.MaxConnectionReceiveWindow = credit
+	return q
+}
+
 // listenQUICCarrier listens for QUIC carriers on addr. Every new connection is
 // sent a Retry first, so the relay does no TLS work for a source address that
 // cannot receive packets: a spoofed flood costs one small stateless reply per
 // packet, as a SYN does on the TLS/TCP carrier. It adds one round trip to
 // carrier setup.
-func listenQUICCarrier(addr string, tlsConfig *tls.Config, admit func(context.Context, *quic.ClientInfo) (context.Context, error)) (quicListener, error) {
+func listenQUICCarrier(addr string, tlsConfig *tls.Config, transportConfig *quic.Config, admit func(context.Context, *quic.ClientInfo) (context.Context, error)) (quicListener, error) {
 	udpAddr, err := net.ResolveUDPAddr("udp", addr)
 	if err != nil {
 		return nil, err
@@ -1174,7 +1207,7 @@ func listenQUICCarrier(addr string, tlsConfig *tls.Config, admit func(context.Co
 		VerifySourceAddress: func(net.Addr) bool { return true },
 		ConnContext:         admit,
 	}
-	listener, err := transport.Listen(tlsConfig, protocol.QUICConfig())
+	listener, err := transport.Listen(tlsConfig, transportConfig)
 	if err != nil {
 		_ = transport.Close()
 		_ = socket.Close()
@@ -1552,6 +1585,16 @@ func (s *Server) serveCarrierSession(ctx context.Context, rw protocol.FrameReadW
 	} else {
 		s.metrics.nonServingCarriersConnected.Add(1)
 	}
+	// PROTOCOL.md: only the relay opens passthrough streams. The QUIC
+	// handshake stream was consumed before registration. Accept returns on
+	// the first unexpected stream or transport shutdown; either ends the
+	// session, including any streams queued behind the first one.
+	acceptDone := make(chan struct{})
+	go func() {
+		defer close(acceptDone)
+		_, _ = session.Accept()
+		_ = session.Close()
+	}()
 	defer func() {
 		s.registry.unregister(carrier)
 		if routeReady {
@@ -1560,6 +1603,7 @@ func (s *Server) serveCarrierSession(ctx context.Context, rw protocol.FrameReadW
 			s.metrics.nonServingCarriersConnected.Add(-1)
 		}
 		_ = session.Close()
+		<-acceptDone
 	}()
 	if s.redactConnLogs {
 		s.logger.Info("carrier connected")
@@ -1976,7 +2020,7 @@ func (s *Server) handlePublicConn(ctx context.Context, conn net.Conn) {
 	s.streamWG.Add(1)
 	s.streamMu.Unlock()
 	defer s.streamWG.Done()
-	carrier, stream, release, err := s.openCarrierStream(result.ServerName, source, carrier)
+	carrier, stream, release, err := s.openCarrierStream(result.ServerName, source, carrier, conn)
 	for capErr, reason := range map[error]string{
 		errSourceCarrierCapReached:  "source_carrier_stream_cap_reached",
 		errIdentityStreamCapReached: "identity_stream_cap_reached",
@@ -2044,7 +2088,7 @@ func (s *Server) handlePublicConn(ctx context.Context, conn net.Conn) {
 // The per-source/per-carrier budget is acquired against the carrier the stream
 // is actually opened on, and the returned release frees both the stream slot
 // and that budget.
-func (s *Server) openCarrierStream(host, source string, selected *carrier) (*carrier, net.Conn, func(), error) {
+func (s *Server) openCarrierStream(host, source string, selected *carrier, client net.Conn) (*carrier, net.Conn, func(), error) {
 	openBudgeted := func(c *carrier) (*carrier, net.Conn, func(), error) {
 		if !s.publicPerCarrier.acquire(source, c.id) {
 			return c, nil, nil, errSourceCarrierCapReached
@@ -2056,7 +2100,7 @@ func (s *Server) openCarrierStream(host, source string, selected *carrier) (*car
 			s.publicPerCarrier.release(source, c.id)
 			return c, nil, nil, errIdentityStreamCapReached
 		}
-		stream, release, err := c.open()
+		stream, release, err := c.open(client)
 		if err != nil {
 			s.identityStreams.release(c.id)
 			s.publicPerCarrier.release(source, c.id)
@@ -2215,8 +2259,7 @@ func (s *Server) writeAckFrame(rw protocol.FrameReadWriter, frame protocol.Frame
 // finishHandshakeStream clears the handshake write deadline on rw after
 // FrameAck is written. On QUIC carriers, rw is the dedicated Hello/Ack stream
 // rather than the multiplexed connection, so it is also closed and read-canceled
-// immediately so a peer cannot pin up to QUICStreamReceiveWindowBytes (8 MiB)
-// of unread data outside streamSlots.
+// immediately so a peer cannot pin unread data outside streamSlots.
 func finishHandshakeStream(rw protocol.FrameReadWriter) {
 	if d, ok := rw.(interface{ SetWriteDeadline(time.Time) error }); ok {
 		_ = d.SetWriteDeadline(time.Time{})
@@ -2353,7 +2396,7 @@ func (c *carrier) release() {
 	c.mu.Unlock()
 }
 
-func (c *carrier) open() (net.Conn, func(), error) {
+func (c *carrier) open(client net.Conn) (net.Conn, func(), error) {
 	if c.usage != nil && c.fairUse.store != nil {
 		reservation, err := c.usage.reserve(c.streamCap)
 		if err != nil {
@@ -2369,7 +2412,14 @@ func (c *carrier) open() (net.Conn, func(), error) {
 			reservation.release()
 			return nil, func() {}, err
 		}
-		reservation.start(func() { protocol.AbortStream(stream) })
+		reservation.start(func() {
+			// A yamux Close only stops local writes and can wait for a
+			// session FIN. Cut off the public socket in both directions
+			// and wake blocked carrier I/O before attempting that FIN.
+			_ = client.Close()
+			_ = stream.SetDeadline(time.Now())
+			protocol.AbortStream(stream)
+		})
 		return stream, func() {
 			reservation.release()
 			c.release()

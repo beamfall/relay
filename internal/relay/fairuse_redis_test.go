@@ -283,8 +283,8 @@ func TestQuietStreamIsFencedBeforeUnconfirmedLeaseExpiry(t *testing.T) {
 	usage := limiter.tunnel("opaque-server")
 	fenced := make(chan struct{}, 1)
 	reservation := &fairUseReservation{
-		usage: usage, id: "quiet", streamCap: 3,
-		confirmed: time.Now().Add(-fairUseLeaseTTL), done: make(chan struct{}),
+		usage: usage, id: "quiet",
+		confirmed: time.Now().Add(-fairUseLeaseTTL),
 	}
 	limiter.reservationsMu.Lock()
 	limiter.reservations[reservation] = true

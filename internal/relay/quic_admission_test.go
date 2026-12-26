@@ -2,6 +2,7 @@ package relay
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"net"
 	"testing"
@@ -58,26 +59,60 @@ func (c channelLength) Load() int64 { return int64(len(c)) }
 // quic-go must actually consult the admission hook, and give the slot back once
 // the relay has accepted the connection.
 func TestQUICListenerAppliesHandshakeAdmission(t *testing.T) {
-	s, _ := startPreAuthTestRelay(t, t.Context(), Config{QUICAddr: "127.0.0.1:0", MaxPendingCarrierConnsPerSource: 1, MaxPendingCarrierConns: 1})
-	blocked, err := s.admitQUICHandshake(t.Context(), quicClient("127.0.0.1", 1))
-	if err != nil {
-		t.Fatal(err)
-	}
-	dial := func() error {
-		ctx, cancel := context.WithTimeout(t.Context(), handshakeTestTimeout)
-		defer cancel()
-		conn, err := quic.DialAddr(ctx, s.QUICAddr(), carrierTestTLSConfig(), nil)
-		if err == nil {
-			_ = conn.CloseWithError(0, "")
+	// A refused dial can leave UDP retransmissions in flight. Exercise
+	// refusal and a successful dial after release on independent listeners.
+	for _, blocked := range []bool{true, false} {
+		name := "after release"
+		if blocked {
+			name = "over cap"
 		}
-		return err
+		t.Run(name, func(t *testing.T) {
+			s, _ := startPreAuthTestRelay(t, t.Context(), Config{
+				QUICAddr: "127.0.0.1:0", MaxPendingCarrierConnsPerSource: 1, MaxPendingCarrierConns: 1,
+			})
+			slot, err := s.admitQUICHandshake(t.Context(), quicClient("127.0.0.1", 1))
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg := carrierTestTLSConfig()
+			if !blocked {
+				slot.Value(quicHandshakeKey{}).(func())()
+				// The server cannot finish the TLS handshake until we return.
+				cfg.VerifyConnection = func(tls.ConnectionState) error {
+					if len(s.quicHandshakes) != 1 {
+						return errors.New("relay did not reserve a QUIC handshake slot")
+					}
+					return nil
+				}
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*handshakeTestTimeout)
+			defer cancel()
+			conn, err := quic.DialAddr(ctx, s.QUICAddr(), cfg, nil)
+			if conn != nil {
+				defer func() { _ = conn.CloseWithError(0, "") }()
+			}
+			if blocked {
+				var refusal *quic.TransportError
+				if !errors.As(err, &refusal) || !refusal.Remote || refusal.ErrorCode != quic.ConnectionRefused ||
+					s.metrics.carrierPendingPerSourceOverCap.Load() == 0 {
+					t.Fatalf("expected relay to refuse the over-cap handshake, got %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("dial after the slot was freed: %v", err)
+			}
+			// Wait for Accept to release the slot while the connection is
+			// still live, so teardown cannot make a leaked slot look free.
+			waitUntil(t, "handshake slots released", func() bool {
+				l := s.quicHandshakesPerIP
+				l.mu.Lock()
+				defer l.mu.Unlock()
+				return len(s.quicHandshakes) == 0 && len(l.counts) == 0
+			})
+			if conn.Context().Err() != nil {
+				t.Fatal("connection closed before handshake release was observed")
+			}
+		})
 	}
-	if err := dial(); err == nil {
-		t.Fatal("a handshake over the source cap completed")
-	}
-	blocked.Value(quicHandshakeKey{}).(func())()
-	if err := dial(); err != nil {
-		t.Fatalf("dial after the slot was freed: %v", err)
-	}
-	waitForAtomicValue(t, channelLength(s.quicHandshakes), 0)
 }

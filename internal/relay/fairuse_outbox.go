@@ -54,6 +54,15 @@ const (
 	// record count drains below limit minus band, so it does not flip with
 	// each record enqueued and replayed while the outbox sits at its limit.
 	fairUseOutboxReadinessBandDivisor = 64
+
+	// fairUseOutboxGroupCommitDelay bounds how long a group-commit
+	// leader waits for concurrent enqueue/remove callers across tunnels to
+	// join before writing and syncing one combined WAL batch.
+	fairUseOutboxGroupCommitDelay = 250 * time.Microsecond
+
+	// fairUseOutboxMaxGroupOps caps how many queued operations accumulate
+	// before waking a waiting group-commit leader early.
+	fairUseOutboxMaxGroupOps = 64
 )
 
 var (
@@ -105,27 +114,44 @@ type fairUseOutboxLogEntry struct {
 	BatchID string               `json:"batch_id,omitempty"`
 }
 
+type fairUseOutboxGroupOp struct {
+	entry fairUseOutboxLogEntry
+	err   error
+}
+
+type fairUseOutboxGroupBatch struct {
+	ops  []*fairUseOutboxGroupOp
+	done chan struct{}
+	full chan struct{}
+	err  error
+}
+
 // fileFairUseOutbox is a single-process write-ahead authority for accepted
 // Redis fair-use batches. The lifetime advisory lock prevents a second relay
 // from replacing state through the same path.
 //
 // On disk, the path holds one base state object (written only at bootstrap
 // and by compaction) followed by zero or more single-line append-only log
-// entries recording each add/remove since. This keeps steady-state writes to
-// one O(1) append instead of rewriting and fsyncing the whole state per
-// event, which is quadratic over a long Redis outage.
+// entries recording each add/remove since. Concurrent enqueue and remove calls
+// across tunnels coalesce through leader/follower group commit into one WAL
+// append and fsync per bounded tick.
 type fileFairUseOutbox struct {
-	mu         sync.Mutex
-	path       string
-	lockPath   string
-	lock       *os.File
-	log        *os.File
-	state      fairUseOutboxState
-	totalBytes int64 // sum of state.Records, protected by mu
-	pendingOps int
-	closed     bool
-	fatalErr   error
-	failpoint  func(fairUseOutboxFailpoint) error
+	// Writers take commitMu before mu. Readers only take mu.
+	commitMu      sync.Mutex
+	pending       *fairUseOutboxGroupBatch
+	mu            sync.Mutex
+	path          string
+	lockPath      string
+	lock          *os.File
+	log           *os.File
+	state         fairUseOutboxState
+	bytesByDigest map[string]int64
+	recordByID    map[string]fairUseOutboxRecord // BatchID -> record, protected by mu
+	totalBytes    int64                          // sum of state.Records, protected by mu
+	pendingOps    int
+	closed        bool
+	fatalErr      error
+	failpoint     func(fairUseOutboxFailpoint) error
 
 	// readinessHeld latches when the outbox reaches capacity and clears only
 	// once the record count drains below the readiness band
@@ -133,8 +159,12 @@ type fileFairUseOutbox struct {
 	readinessHeld bool
 
 	// logWrite, when set, replaces the log file write so tests can stop an
-	// append part-way through an entry, as a full disk does.
+	// append part-way through an entry, as a full disk does, or count writes.
 	logWrite func(file *os.File, payload []byte) (int, error)
+
+	// logSync, when set, replaces the log file sync on commits so tests can
+	// verify one fsync per group-commit batch or inject a sync failure.
+	logSync func(file *os.File) error
 
 	// maxRecords and maxBytes override the package capacity limits when
 	// positive. They exist only so tests can reach capacity in a handful of
@@ -169,8 +199,12 @@ func newFileFairUseOutbox(path string) (*fileFairUseOutbox, error) {
 		return nil, err
 	}
 	outbox.state = state
+	outbox.bytesByDigest = make(map[string]int64)
+	outbox.recordByID = make(map[string]fairUseOutboxRecord, len(state.Records))
 	for _, record := range state.Records {
+		outbox.bytesByDigest[record.TunnelDigest] += record.Bytes
 		outbox.totalBytes += record.Bytes
+		outbox.recordByID[record.BatchID] = record
 	}
 	outbox.updateReadinessHoldLocked()
 	if err := outbox.writeState(state); err != nil {
@@ -502,70 +536,162 @@ func (o *fileFairUseOutbox) enqueue(record fairUseOutboxRecord) error {
 	if err := validateFairUseOutboxRecord(record); err != nil {
 		return err
 	}
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	if err := o.usableLocked(); err != nil {
-		return err
-	}
-	for _, existing := range o.state.Records {
-		if existing.BatchID != record.BatchID {
-			continue
-		}
-		if existing == record {
-			return nil
-		}
-		return o.failLocked(errors.New("fair-use outbox batch id collision"))
-	}
-	if len(o.state.Records) >= o.recordLimit() {
-		// Capacity is a live, self-recovering condition, not a fatal one:
-		// it must not latch fatalErr, or draining records back below the
-		// limit (which uses the same usableLocked gate) would be blocked
-		// forever and readiness could only recover via process restart.
-		return errFairUseOutboxRecordLimit
-	}
-	if o.totalBytes > o.byteLimit()-record.Bytes {
-		return errFairUseOutboxByteLimit
-	}
-	if err := o.appendOp(fairUseOutboxLogEntry{Op: fairUseOutboxOpAdd, Record: &record}); err != nil {
-		return o.failLocked(err)
-	}
-	o.state.Records = append(o.state.Records, record)
-	o.totalBytes += record.Bytes
-	o.pendingOps++
-	o.updateReadinessHoldLocked()
-	if err := o.compactIfDueLocked(); err != nil {
-		return o.failLocked(err)
-	}
-	return nil
+	return o.submit(fairUseOutboxLogEntry{Op: fairUseOutboxOpAdd, Record: &record})
 }
 
 func (o *fileFairUseOutbox) remove(batchID string) error {
+	return o.submit(fairUseOutboxLogEntry{Op: fairUseOutboxOpRemove, BatchID: batchID})
+}
+
+// The first caller owns the timer and commit. Later callers join until
+// the batch fills or the timer expires and the previous write completes.
+// No background writer survives close.
+func (o *fileFairUseOutbox) submit(entry fairUseOutboxLogEntry) error {
+	op := &fairUseOutboxGroupOp{entry: entry}
 	o.mu.Lock()
-	defer o.mu.Unlock()
+	for o.pending != nil && len(o.pending.ops) == fairUseOutboxMaxGroupOps {
+		done := o.pending.done
+		o.mu.Unlock()
+		<-done
+		o.mu.Lock()
+	}
 	if err := o.usableLocked(); err != nil {
+		o.mu.Unlock()
 		return err
 	}
-	index := -1
-	for i := range o.state.Records {
-		if o.state.Records[i].BatchID == batchID {
-			index = i
-			break
+	leader := o.pending == nil
+	if leader {
+		o.pending = &fairUseOutboxGroupBatch{done: make(chan struct{}), full: make(chan struct{})}
+	}
+	batch := o.pending
+	batch.ops = append(batch.ops, op)
+	if len(batch.ops) == fairUseOutboxMaxGroupOps {
+		close(batch.full)
+	}
+	o.mu.Unlock()
+
+	if leader {
+		select {
+		case <-time.After(fairUseOutboxGroupCommitDelay):
+		case <-batch.full:
+		}
+		o.commit(batch)
+		close(batch.done)
+	} else {
+		<-batch.done
+	}
+	if batch.err != nil {
+		return batch.err
+	}
+	return op.err
+}
+
+// commitMu orders the WAL, the private writer index and compaction. Readers
+// only take mu and see the last durable state throughout the write and sync.
+func (o *fileFairUseOutbox) commit(batch *fairUseOutboxGroupBatch) {
+	o.commitMu.Lock()
+	defer o.commitMu.Unlock()
+	o.mu.Lock()
+	o.pending = nil
+	if err := o.usableLocked(); err != nil {
+		batch.err = err
+		o.mu.Unlock()
+		return
+	}
+	entries, err := o.planBatchLocked(batch.ops)
+	o.mu.Unlock()
+
+	if err == nil && len(entries) != 0 {
+		err = o.appendEntriesLocked(entries)
+	}
+	o.mu.Lock()
+	if err != nil {
+		batch.err = o.failLocked(err)
+		o.mu.Unlock()
+		return
+	}
+	o.applyEntriesLocked(entries)
+	compact := o.pendingOps >= len(o.state.Records)+fairUseOutboxCompactionSlack
+	state := o.state
+	o.mu.Unlock()
+	if compact {
+		if err := o.writeState(state); err != nil {
+			o.mu.Lock()
+			batch.err = o.failLocked(err)
+			o.mu.Unlock()
 		}
 	}
-	if index < 0 {
-		return nil
+}
+
+// Evaluate duplicate and capacity checks in arrival order. The private
+// index can advance ahead of the WAL since any failure after planning
+// permanently stops this writer. Restart rebuilds it from durable records.
+func (o *fileFairUseOutbox) planBatchLocked(ops []*fairUseOutboxGroupOp) ([]fairUseOutboxLogEntry, error) {
+	entries := make([]fairUseOutboxLogEntry, 0, len(ops))
+	total := o.totalBytes
+	for _, op := range ops {
+		entry := op.entry
+		if entry.Op == fairUseOutboxOpRemove {
+			old, ok := o.recordByID[entry.BatchID]
+			if !ok {
+				continue
+			}
+			delete(o.recordByID, entry.BatchID)
+			total -= old.Bytes
+		} else {
+			record := *entry.Record
+			if existing, ok := o.recordByID[record.BatchID]; ok {
+				if existing != record {
+					return nil, errors.New("fair-use outbox batch id collision")
+				}
+				continue
+			}
+			if len(o.recordByID) >= o.recordLimit() {
+				op.err = errFairUseOutboxRecordLimit
+				continue
+			}
+			if total > o.byteLimit()-record.Bytes {
+				op.err = errFairUseOutboxByteLimit
+				continue
+			}
+			o.recordByID[record.BatchID] = record
+			total += record.Bytes
+		}
+		entries = append(entries, entry)
 	}
-	if err := o.appendOp(fairUseOutboxLogEntry{Op: fairUseOutboxOpRemove, BatchID: batchID}); err != nil {
-		return o.failLocked(err)
+	return entries, nil
+}
+
+func (o *fileFairUseOutbox) applyEntriesLocked(entries []fairUseOutboxLogEntry) {
+	for _, entry := range entries {
+		switch entry.Op {
+		case fairUseOutboxOpAdd:
+			rec := *entry.Record
+			o.state.Records = append(o.state.Records, rec)
+			o.bytesByDigest[rec.TunnelDigest] += rec.Bytes
+			o.totalBytes += rec.Bytes
+		case fairUseOutboxOpRemove:
+			for i, rec := range o.state.Records {
+				if rec.BatchID == entry.BatchID {
+					o.totalBytes -= rec.Bytes
+					o.bytesByDigest[rec.TunnelDigest] -= rec.Bytes
+					if o.bytesByDigest[rec.TunnelDigest] == 0 {
+						delete(o.bytesByDigest, rec.TunnelDigest)
+					}
+					o.state.Records = slices.Delete(o.state.Records, i, i+1)
+					break
+				}
+			}
+		}
+		o.pendingOps++
+		o.updateReadinessHoldLocked()
 	}
-	o.totalBytes -= o.state.Records[index].Bytes
-	o.state.Records = slices.Delete(o.state.Records, index, index+1)
-	o.pendingOps++
-	o.updateReadinessHoldLocked()
-	if err := o.compactIfDueLocked(); err != nil {
-		return o.failLocked(err)
-	}
-	return nil
+}
+
+func (o *fileFairUseOutbox) tunnelBytes(digest string) int64 {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.bytesByDigest[digest]
 }
 
 func (o *fileFairUseOutbox) records() ([]fairUseOutboxRecord, error) {
@@ -687,11 +813,11 @@ func (o *fileFairUseOutbox) failLocked(err error) error {
 	return o.fatalErr
 }
 
-// appendOp durably writes one log entry to the end of the outbox file: O(1)
-// cost independent of how many records or log entries already exist, unlike
-// writeState's full rewrite. It reuses writeState's before/after-commit
-// failpoint hooks around the write+sync that makes the entry authoritative.
-func (o *fileFairUseOutbox) appendOp(entry fairUseOutboxLogEntry) error {
+// appendEntriesLocked durably writes one or more coalesced log entries to the
+// end of the outbox file in one write and fsync: O(k) cost for k entries,
+// independent of total outbox size. It reuses writeState's before/after-commit
+// failpoint hooks around the write+sync that makes the batch authoritative.
+func (o *fileFairUseOutbox) appendEntriesLocked(entries []fairUseOutboxLogEntry) error {
 	if o.log == nil {
 		log, err := openPrivateFairUseFile(o.path, os.O_WRONLY|os.O_APPEND)
 		if err != nil {
@@ -699,11 +825,15 @@ func (o *fileFairUseOutbox) appendOp(entry fairUseOutboxLogEntry) error {
 		}
 		o.log = log
 	}
-	payload, err := json.Marshal(entry)
-	if err != nil {
-		return fmt.Errorf("encode fair-use outbox log entry: %w", err)
+	payload := make([]byte, 0, len(entries)*256)
+	for _, entry := range entries {
+		encoded, err := json.Marshal(entry)
+		if err != nil {
+			return fmt.Errorf("encode fair-use outbox log entry: %w", err)
+		}
+		payload = append(payload, encoded...)
+		payload = append(payload, '\n')
 	}
-	payload = append(payload, '\n')
 	if o.failpoint != nil {
 		if err := o.failpoint(fairUseOutboxBeforeRename); err != nil {
 			return err
@@ -713,7 +843,7 @@ func (o *fileFairUseOutbox) appendOp(entry fairUseOutboxLogEntry) error {
 	if err != nil {
 		return fmt.Errorf("inspect fair-use outbox log: %w", err)
 	}
-	if err := o.writeLogEntry(payload); err != nil {
+	if err := o.writeLogPayload(payload); err != nil {
 		return o.rollbackAppend(info.Size(), err)
 	}
 	if o.failpoint != nil {
@@ -724,25 +854,34 @@ func (o *fileFairUseOutbox) appendOp(entry fairUseOutboxLogEntry) error {
 	return nil
 }
 
-// writeLogEntry writes and syncs one encoded log entry at the end of the log.
-func (o *fileFairUseOutbox) writeLogEntry(payload []byte) error {
+// writeLogPayload writes and syncs one encoded batch of log entries at the end
+// of the log.
+func (o *fileFairUseOutbox) writeLogPayload(payload []byte) error {
 	write := (*os.File).Write
 	if o.logWrite != nil {
 		write = o.logWrite
 	}
-	if _, err := write(o.log, payload); err != nil {
+	n, err := write(o.log, payload)
+	if err != nil {
 		return fmt.Errorf("write fair-use outbox log entry: %w", err)
 	}
-	if err := o.log.Sync(); err != nil {
+	if n != len(payload) {
+		return fmt.Errorf("write fair-use outbox log entry: %w", io.ErrShortWrite)
+	}
+	syncFile := (*os.File).Sync
+	if o.logSync != nil {
+		syncFile = o.logSync
+	}
+	if err := syncFile(o.log); err != nil {
 		return fmt.Errorf("sync fair-use outbox log entry: %w", err)
 	}
 	return nil
 }
 
 // rollbackAppend cuts the log back to size, its length before a failed
-// append, so a write that stopped part-way through an entry leaves no partial
-// line behind. The append error is returned either way, and the caller latches
-// it as fatal; if the cut itself fails, restart still discards the
+// append, so a write that stopped part-way through a batch leaves no partial
+// lines behind. The append error is returned either way, and the caller latches
+// it as fatal; if the cut itself fails, restart still discards any
 // unterminated final entry (completeFairUseOutboxLog).
 func (o *fileFairUseOutbox) rollbackAppend(size int64, appendErr error) error {
 	cutErr := o.log.Truncate(size)
@@ -753,18 +892,6 @@ func (o *fileFairUseOutbox) rollbackAppend(size int64, appendErr error) error {
 		return errors.Join(appendErr, fmt.Errorf("truncate fair-use outbox log: %w", cutErr))
 	}
 	return appendErr
-}
-
-// compactIfDueLocked rewrites the outbox down to a single base object, via
-// the unchanged writeState, once accumulated log entries exceed the live
-// record count by fairUseOutboxCompactionSlack. Pure appends already cost
-// O(1) regardless of outbox size; this bounds log file size under the
-// add+remove churn of normal healthy operation.
-func (o *fileFairUseOutbox) compactIfDueLocked() error {
-	if o.pendingOps < len(o.state.Records)+fairUseOutboxCompactionSlack {
-		return nil
-	}
-	return o.writeState(o.state)
 }
 
 func (o *fileFairUseOutbox) writeState(state fairUseOutboxState) error {
@@ -827,13 +954,23 @@ func (o *fileFairUseOutbox) close() error {
 	if o == nil {
 		return nil
 	}
+	o.commitMu.Lock()
+	defer o.commitMu.Unlock()
+
 	o.mu.Lock()
-	defer o.mu.Unlock()
 	if o.closed {
+		o.mu.Unlock()
 		return nil
 	}
 	o.closed = true
-	compactErr := o.compactForRollbackLocked()
+	fatal := o.fatalErr
+	state := o.state
+	o.mu.Unlock()
+
+	var compactErr error
+	if fatal == nil {
+		compactErr = o.compactForRollbackLocked(state)
+	}
 	return errors.Join(compactErr, o.closeLock())
 }
 
@@ -846,11 +983,7 @@ func (o *fileFairUseOutbox) close() error {
 // hold an entry that synced after its caller was told the write failed, which
 // the in-memory state never applied, and only replaying the file on the next
 // start reconciles the two.
-func (o *fileFairUseOutbox) compactForRollbackLocked() error {
-	if o.fatalErr != nil {
-		return nil
-	}
-	state := o.state
+func (o *fileFairUseOutbox) compactForRollbackLocked(state fairUseOutboxState) error {
 	if len(state.Records) == 0 {
 		state.Version = fairUseOutboxSingleObjectVersion
 	} else {

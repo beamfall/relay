@@ -228,7 +228,7 @@ func abortStalledStream(t *testing.T, node *relay.Server, home *homeServer) {
 }
 
 // oneStreamBudget is a stream memory budget that admits a single stream.
-const oneStreamBudget = 8 << 20
+const oneStreamBudget = 16 << 20
 
 // CORE-2252: a stalled stream whose client goes away still holds its window
 // in the relay until the home closes the carrier stream. Its memory slot is
@@ -293,7 +293,7 @@ func TestStalledReadersStayInsideStreamMemoryBudget(t *testing.T) {
 		MaxStreamsPerIPPerCarrier: 1024,
 		MaxStreamsPerIP:           1024,
 	})
-	// startRelay turns the QUIC carrier on, so the limit counts its window.
+	// startRelay turns the QUIC carrier on, so the limit counts its frame reservation.
 	limit := relay.StreamMemoryStreamLimit(budget, 0, true)
 	const refused = 4
 
@@ -340,10 +340,53 @@ func TestDefaultStreamMemoryBudgetFitsShippedLimit(t *testing.T) {
 	if got := relay.StreamMemoryStreamLimit(0, 0, false); got != 40 {
 		t.Fatalf("default stream limit = %d, want 40 (320 MiB / twice the 4 MiB window)", got)
 	}
-	if got := relay.StreamMemoryStreamLimit(1, 0, false); got != 1 {
-		t.Fatalf("stream limit for a tiny budget = %d, want 1", got)
+	if got := relay.StreamMemoryStreamLimit(1, 0, false); got != 0 {
+		t.Fatalf("stream limit for a tiny budget = %d, want 0", got)
 	}
-	if got := relay.StreamMemoryStreamLimit(64<<20, 1<<20, true); got != 8 {
-		t.Fatalf("stream limit with QUIC on = %d, want 8 (64 MiB / the 8 MiB QUIC window)", got)
+	if got := relay.StreamMemoryStreamLimit(64<<20, 1<<20, true); got != 4 {
+		t.Fatalf("stream limit with QUIC on = %d, want 4 (64 MiB / the 16 MiB QUIC reservation)", got)
+	}
+}
+
+func TestStreamMemoryBudgetMustFitOneStream(t *testing.T) {
+	cert := mustSelfSignedCert(t, "relay-carrier.local")
+	for _, tc := range []struct {
+		name   string
+		quic   bool
+		window int
+		budget int64
+		fits   bool
+	}{
+		{"QUIC below minimum", true, 0, 8 << 20, false},
+		{"QUIC exact", true, 0, 16 << 20, true},
+		{"TCP below minimum", false, 0, (8 << 20) - 1, false},
+		{"TCP exact", false, 0, 8 << 20, true},
+		{"larger TCP window with QUIC", true, 12 << 20, 16 << 20, false},
+		{"larger TCP window exact", true, 12 << 20, 24 << 20, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := relay.Config{
+				PublicAddr:              "127.0.0.1:0",
+				CarrierAddr:             "127.0.0.1:0",
+				CarrierTLSConfig:        &tls.Config{Certificates: []tls.Certificate{cert.TLSCert}, MinVersion: tls.VersionTLS13},
+				TokenVerifier:           relay.StaticTokenVerifier{Token: []byte("fixture"), CarrierID: "home", Hostnames: []string{testHost}},
+				StreamMemoryBudgetBytes: tc.budget,
+				YamuxStreamWindowBytes:  tc.window,
+			}
+			if tc.quic {
+				cfg.QUICAddr = "127.0.0.1:0"
+			}
+			node, err := relay.Start(t.Context(), cfg)
+			if node != nil {
+				t.Cleanup(node.Close)
+			}
+			if tc.fits {
+				if err != nil || node == nil || relay.StreamMemoryStreamLimit(tc.budget, tc.window, tc.quic) != 1 {
+					t.Fatalf("exact slot budget failed: %v", err)
+				}
+			} else if node != nil || err == nil || !strings.Contains(err.Error(), "stream memory budget") {
+				t.Fatalf("expected startup budget error, got %v", err)
+			}
+		})
 	}
 }

@@ -30,32 +30,37 @@ const (
 // its full stream cap across its live and superseded carriers.
 var errIdentityStreamCapReached = errors.New("identity stream cap reached")
 
-// streamMemoryCostBytes is the most memory one relayed stream can pin in the
+// streamMemoryCostBytes reserves for a stalled stream in the
 // relay when its public client stops reading: the carrier's receive window,
 // which the home can fill before flow control stops it. A yamux stream holds
 // that window in a buffer that grows by doubling, so its capacity can reach
-// twice the bytes it holds. A QUIC stream holds its window once.
+// twice the bytes it holds. quic-go keeps an entry for each frame. On
+// Linux with v0.66.0, one-byte frames retained about 168x their payload,
+// well above the 13.25x for the smallest pooled frames (128 bytes).
+// Reserve 256x to allow for allocator and map growth variation.
 func streamMemoryCostBytes(yamuxStreamWindowBytes int, quicEnabled bool) int64 {
 	window := int64(yamuxStreamWindowBytes)
 	if window <= 0 {
 		window = protocol.DefaultYamuxStreamWindowBytes
 	}
 	cost := 2 * window
-	if quicEnabled && protocol.QUICStreamReceiveWindowBytes > cost {
-		cost = protocol.QUICStreamReceiveWindowBytes
+	if quicEnabled {
+		cost = max(cost, 256*protocol.QUICRelayStreamReceiveWindowBytes)
 	}
 	return cost
 }
 
 // StreamMemoryStreamLimit is how many streams the relay carries at once for a
 // stream memory budget: the budget divided by one stream's worst-case cost,
-// and at least one. budgetBytes <= 0 selects DefaultStreamMemoryBudgetBytes.
+// or zero if one stream cannot fit. A nonpositive budget selects the default.
 func StreamMemoryStreamLimit(budgetBytes int64, yamuxStreamWindowBytes int, quicEnabled bool) int {
 	if budgetBytes <= 0 {
 		budgetBytes = DefaultStreamMemoryBudgetBytes
 	}
-	limit := budgetBytes / streamMemoryCostBytes(yamuxStreamWindowBytes, quicEnabled)
-	return int(max(limit, 1))
+	if protocol.ValidateYamuxStreamWindowBytes(int64(yamuxStreamWindowBytes)) != nil {
+		return 0
+	}
+	return int(budgetBytes / streamMemoryCostBytes(yamuxStreamWindowBytes, quicEnabled))
 }
 
 // StreamMemoryPerSourceLimit is the default number of stream memory slots one

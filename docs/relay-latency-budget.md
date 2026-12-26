@@ -27,6 +27,28 @@ holds the QUIC carrier on every host and the TLS/TCP carrier on Linux (why not m
 [the macOS harness](#the-macos-harness-and-the-tcp-carrier)). It runs in `make gate` and is skipped
 under `-short`. The constants are `loadtest.ControlP99Budget` and `loadtest.ReferenceLink`.
 
+## QUIC readers that pause
+
+The passthrough listener advertises two 64 KiB stream windows of connection
+credit per admitted stream (CORE-5142). The smaller of the identity cap and
+the global memory slot count determines admission for this calculation. With
+20 slots the initial and maximum connection windows are both 2.5 MiB. The extra
+credit allows for batched QUIC updates while paused readers fill their own
+windows. Each response still has a 64 KiB receive limit. The connection
+window allocates no payload buffers on its own.
+
+The mixed cache listener applies the same per-stream limit but retains the
+shared connection defaults because cache peers can initiate their own streams.
+Both listeners negotiate receive limits independently of the tunnel client,
+including older clients. No configuration change is required. The smaller
+receive window can limit a single media transfer on high-bandwidth, long-delay
+links. The reference budget above measures control latency at 20 Mbit/s and
+20 ms round trip.
+
+`TestQUICPausedReaders` exercises two paused readers and a third opening a
+page and reading 4 MiB on a three-slot carrier. The slow lane extends the
+pause past 30 seconds and verifies each response through EOF.
+
 ## Decision: QUIC by default, TLS/TCP as the fallback (CORE-2283)
 
 **The default carrier transport is `auto`: QUIC first, TLS/TCP when UDP does not reach the relay.**
@@ -90,10 +112,30 @@ Limits of what ships:
   home server uses its own tunnel client**, which sends the media. It has the same bound on Linux
   and macOS from CORE-2282 (measured below); a home server older than that is bounded only in the
   relay-to-home direction.
-- **Windows has no bound**, in the relay or in core's tunnel client: Windows has no
-  `TCP_NOTSENT_LOWAT`. A home server on Windows using the TLS/TCP carrier still queues accepted
-  media ahead of control streams. It has not been measured there; the Linux "before" rows are the
-  nearest indication. CORE-2291 tracks it.
+- Windows has no unsent backlog limit on the TCP fallback in either the relay or Core.
+  See the [Windows carrier decision](#windows-homes-core-2291).
+
+## Windows homes (CORE-2291)
+
+**Use QUIC on Windows homes.** Keep Core's default `BEAMFALL_RELAY_TRANSPORT=auto` and allow
+UDP to the relay's carrier port. Set `quic` to require this transport and fail if UDP is blocked.
+With `auto`, TCP remains available for reachability. Media queued on the Windows TCP sender
+can delay control traffic even when the relay runs Linux.
+
+On 2026-12-26, Core's native Windows amd64 client (build 10.0.26200.9168) sent media through
+the production carrier path in `TestCarryForRelayLatencyHarness`. The fixture used Core's
+`internal/remoteaccess` at `82f33b120`, a private NTFS token and Relay `60152bd` built with
+Go 1.27.5. The load generator and relay ran on WSL2 Linux 6.18.58.1 with mirrored loopback.
+Each 20 s run carried one bidirectional media stream and answered all 4,000 control messages.
+
+| Windows carrier | Link | p50 | p99 | p99.9 | Media, both directions |
+| --- | --- | ---: | ---: | ---: | ---: |
+| TCP | Emulated 20 Mbit/s each way, 10 ms one-way delay, 50 ms queue, no loss | 182.8 ms | 202.8 ms | 208.5 ms | 38.4 Mbit/s |
+| Auto selected QUIC | Direct loopback without shaping | 19.7 ms | 27.1 ms | 29.1 ms | 1,014.2 Mbit/s |
+
+TCP met the 250 ms target in this run. That result does not establish a backlog limit.
+The external-client harness emulates the link for TCP only. The separate loopback run
+confirms automatic QUIC selection. Its timings cannot be compared directly with the TCP run.
 
 ## Measurements
 
@@ -294,4 +336,3 @@ it, so the end-to-end figure comes from the loadgen run above, not from these se
 
 - A client on the TLS/TCP fallback is over the budget under real loss. Nothing on the TCP carrier
   fixes that; the remedy is letting UDP through to the relay.
-- Windows has no unsent-backlog bound on the fallback (CORE-2291).

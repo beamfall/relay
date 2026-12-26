@@ -25,11 +25,11 @@ override of `YamuxStreamWindowBytes` above zero SHALL replace the default.
 
 ### Requirement: Relayed streams stay inside a stream memory budget
 
-The relay SHALL carry at most as many streams at once as its stream memory budget divided by one
-stream's worst-case buffer, across all carriers, and SHALL refuse a public connection that would
-exceed that number. The worst-case buffer of a stream SHALL be twice the yamux stream window, or
-the QUIC stream receive window when the QUIC carrier is enabled and that window is larger. The
-default budget plus the relay's documented headroom SHALL fit the shipped memory limit.
+The relay SHALL refuse public connections beyond the stream memory budget divided by
+the larger of twice the yamux window and, when enabled, the QUIC reservation including
+frame metadata. This limit spans all carriers. Initial and maximum QUIC stream credit
+SHALL fit the reservation even for one-byte frames. The default budget plus documented
+headroom SHALL fit the shipped memory limit.
 
 #### Scenario: Stalled readers at the stream limit
 
@@ -50,6 +50,11 @@ default budget plus the relay's documented headroom SHALL fit the shipped memory
 
 - **WHEN** the relay runs with its default stream memory budget
 - **THEN** the budget plus the documented headroom is at most 512 MiB
+
+#### Scenario: Small QUIC frames
+
+- **WHEN** a home fills a stalled relay stream with one-byte or 128-byte QUIC frames
+- **THEN** the retained heap per stream multiplied by the default stream limit stays within the default stream memory budget
 
 ### Requirement: A public client that accepts no bytes is closed
 
@@ -82,3 +87,27 @@ the live carrier of that identity.
 
 - **WHEN** a stream on the superseded carrier closes
 - **THEN** the identity's live carrier can open one more stream
+
+### Requirement: Paused QUIC readers leave credit for sibling streams
+
+The passthrough-only QUIC listener SHALL advertise sufficient initial and
+maximum connection receive credit for every simultaneously admitted stream
+on a carrier, including room for batched credit updates. The relay SHALL
+continue to enforce the per-stream memory reservation and limit concurrent
+peer-initiated bidirectional streams to one for the dedicated handshake.
+
+#### Scenario: Two viewers pause a three-stream carrier
+
+- **WHEN** two readers stop reading until their response windows fill
+- **THEN** a third reader can open a page and transfer 4 MiB without either paused reader resuming
+- **AND** readers resuming before the configured stall timeout receive the rest of their responses
+
+#### Scenario: A carrier has fewer slots than the relay
+
+- **WHEN** the per-identity cap is smaller than the relay-wide memory slot count
+- **THEN** connection credit uses the smaller cap and does not increase admission
+
+#### Scenario: A deployment accepts cache carriers
+
+- **WHEN** a listener also accepts cache carriers with peer-initiated streams
+- **THEN** it retains the shared connection window and stream directions, with the same bounded relay receive window per stream

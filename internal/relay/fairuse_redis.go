@@ -68,7 +68,9 @@ type sharedFairUseStore interface {
 }
 
 type redisFairUseStore struct {
-	client *redis.Client
+	client     *redis.Client
+	pipelineMu sync.Mutex
+	pending    *fairUsePipeline
 	// plaintextRemote is set when the URL is redis:// to a non-loopback host.
 	plaintextRemote bool
 	prefix          string
@@ -172,10 +174,18 @@ var redisRefreshScript = redis.NewScript(`
 local now = redis.call('TIME')
 local now_ms = tonumber(now[1]) * 1000 + math.floor(tonumber(now[2]) / 1000)
 redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now_ms)
-if not redis.call('ZSCORE', KEYS[1], ARGV[1]) then return {0, now_ms} end
-redis.call('ZADD', KEYS[1], now_ms + tonumber(ARGV[2]), ARGV[1])
-redis.call('PEXPIRE', KEYS[1], tonumber(ARGV[2]) * 2)
-return {1, now_ms}
+local result = {now_ms}
+local ttl = tonumber(ARGV[1])
+for i = 2, #ARGV do
+  if redis.call('ZSCORE', KEYS[1], ARGV[i]) then
+    redis.call('ZADD', KEYS[1], now_ms + ttl, ARGV[i])
+    result[i] = 1
+  else
+    result[i] = 0
+  end
+end
+redis.call('PEXPIRE', KEYS[1], ttl * 2)
+return result
 `)
 
 func newRedisFairUseStore(ctx context.Context, rawURL string, windowHours int64) (*redisFairUseStore, error) {
@@ -292,7 +302,7 @@ func (s *redisFairUseStore) Add(ctx context.Context, id, batchID string, n int64
 	digest := fairUseTunnelDigest(id)
 	bytesKey, hoursKey, _, batchesKey := s.keysDigest(digest)
 	legacyKey := s.legacyBatchesKeyDigest(digest)
-	result, err := redisAddScript.Run(ctx, s.client, []string{bytesKey, hoursKey, batchesKey, legacyKey}, batchID, n, s.windowHours, -1).Int64()
+	result, err := s.runScript(ctx, redisAddScript, []string{bytesKey, hoursKey, batchesKey, legacyKey}, batchID, n, s.windowHours, -1).Int64()
 	s.mark(err)
 	return result, err
 }
@@ -304,14 +314,14 @@ func (s *redisFairUseStore) AddDigestAt(ctx context.Context, digest, batchID str
 	bytesKey, hoursKey, _, batchesKey := s.keysDigest(digest)
 	legacyKey := s.legacyBatchesKeyDigest(digest)
 	recordHour := createdAt.UTC().Unix() / int64(time.Hour/time.Second)
-	result, err := redisAddScript.Run(ctx, s.client, []string{bytesKey, hoursKey, batchesKey, legacyKey}, batchID, n, s.windowHours, recordHour).Int64()
+	result, err := s.runScript(ctx, redisAddScript, []string{bytesKey, hoursKey, batchesKey, legacyKey}, batchID, n, s.windowHours, recordHour).Int64()
 	s.mark(err)
 	return result, err
 }
 
 func (s *redisFairUseStore) Reserve(ctx context.Context, id, lease string, streamCap int, hardLimit int64, throttledCap int, ttl time.Duration) (bool, int64, time.Time, error) {
 	bytesKey, hoursKey, leasesKey, _ := s.keys(id)
-	values, err := redisReserveScript.Run(ctx, s.client, []string{bytesKey, hoursKey, leasesKey}, lease, s.windowHours, hardLimit, streamCap, throttledCap, ttl.Milliseconds()).Slice()
+	values, err := s.runScript(ctx, redisReserveScript, []string{bytesKey, hoursKey, leasesKey}, lease, s.windowHours, hardLimit, streamCap, throttledCap, ttl.Milliseconds()).Slice()
 	if err != nil {
 		s.mark(err)
 		return false, 0, time.Time{}, err
@@ -333,27 +343,50 @@ func (s *redisFairUseStore) Reserve(ctx context.Context, id, lease string, strea
 }
 
 func (s *redisFairUseStore) Refresh(ctx context.Context, id, lease string, ttl time.Duration) (time.Time, bool, error) {
+	now, found, err := s.refreshLeases(ctx, id, []string{lease}, ttl)
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	return now, found[0], nil
+}
+
+// refreshLeases atomically refreshes the leases that still exist. A missing
+// member must never be recreated, even when another member is healthy.
+func (s *redisFairUseStore) refreshLeases(ctx context.Context, id string, leases []string, ttl time.Duration) (time.Time, []bool, error) {
 	_, _, leasesKey, _ := s.keys(id)
-	values, err := redisRefreshScript.Run(ctx, s.client, []string{leasesKey}, lease, ttl.Milliseconds()).Slice()
-	if err != nil {
-		s.mark(err)
-		return time.Time{}, false, err
+	args := make([]any, 1, len(leases)+1)
+	args[0] = ttl.Milliseconds()
+	for _, lease := range leases {
+		args = append(args, lease)
 	}
-	s.mark(nil)
-	found, err := redisInt64(values[0])
-	if err != nil {
-		return time.Time{}, false, err
+	values, err := redisRefreshScript.Run(ctx, s.client, []string{leasesKey}, args...).Slice()
+	if err == nil && len(values) != len(args) {
+		err = errors.New("invalid Redis lease refresh response")
 	}
-	nowMS, err := redisInt64(values[1])
+	s.mark(err)
 	if err != nil {
-		return time.Time{}, false, err
+		return time.Time{}, nil, err
 	}
-	return time.UnixMilli(nowMS), found == 1, nil
+	nowMS, err := redisInt64(values[0])
+	if err != nil {
+		return time.Time{}, nil, err
+	}
+	found := make([]bool, len(leases))
+	for i, value := range values[1:] {
+		present, err := redisInt64(value)
+		if err != nil {
+			return time.Time{}, nil, err
+		}
+		found[i] = present == 1
+	}
+	return time.UnixMilli(nowMS), found, nil
 }
 
 func (s *redisFairUseStore) Release(ctx context.Context, id, lease string) error {
 	_, _, leasesKey, _ := s.keys(id)
-	err := s.client.ZRem(ctx, leasesKey, lease).Err()
+	err := s.pipeline(ctx, false, func(pipe redis.Pipeliner) redis.Cmder {
+		return pipe.ZRem(ctx, leasesKey, lease)
+	})
 	s.mark(err)
 	return err
 }
@@ -408,15 +441,12 @@ func addFairUseDigest(ctx context.Context, store sharedFairUseStore, digest, bat
 type fairUseReservation struct {
 	usage      *tunnelUsage
 	id         string
-	streamCap  int
 	confirmed  time.Time // local start of the last confirmed Redis request
-	done       chan struct{}
 	once       sync.Once
 	startOnce  sync.Once
 	closeFence func()
+	fenceDone  chan struct{}
 	released   atomic.Bool
-	workerCtx  context.Context
-	workerStop context.CancelFunc
 	workerDone chan struct{}
 }
 
@@ -434,11 +464,14 @@ func (u *tunnelUsage) reserve(streamCap int) (*fairUseReservation, error) {
 	defer u.parent.reservationOpWG.Done()
 	u.mu.Lock()
 	stopping := u.stopping
+	pending := u.pending + u.retryBytes
 	u.mu.Unlock()
 	if stopping {
 		return nil, errors.New("fair-use tunnel is stopping")
 	}
-	if !u.flush() || !u.pendingWithinBound() {
+	// A reservation never waits for a local write or forces a partial
+	// batch to Redis. Include unsettled usage in the current cap decision.
+	if !u.parent.ready() || pending >= fairUseCrashLossMax-fairUseCopyChunkMax {
 		return nil, errors.New("fair-use shared store unavailable")
 	}
 	leaseID, err := newLeaseID()
@@ -448,17 +481,30 @@ func (u *tunnelUsage) reserve(streamCap int) (*fairUseReservation, error) {
 	ctx, cancel := context.WithTimeout(u.parent.ctx, 2*time.Second)
 	defer cancel()
 	requestStarted := time.Now()
-	allowed, total, _, err := u.parent.store.Reserve(ctx, u.id, leaseID, streamCap, u.parent.hardLimitBytes, u.parent.throttledMaxConns, u.parent.leaseTTL)
+	limit := u.parent.hardLimitBytes
+	if limit > 0 {
+		// Charge durable records until Redis confirms them and removal
+		// commits. A concurrent transfer may briefly count bytes twice,
+		// but never leaves a gap between RAM, the outbox and Redis.
+		if o := u.parent.outbox; o != nil {
+			pending += o.tunnelBytes(fairUseTunnelDigest(u.id))
+		}
+		limit -= pending
+		if limit <= 0 {
+			streamCap = min(streamCap, u.parent.throttledMaxConns)
+		}
+	}
+	allowed, total, _, err := u.parent.store.Reserve(ctx, u.id, leaseID, streamCap, limit, u.parent.throttledMaxConns, u.parent.leaseTTL)
 	if err != nil {
 		return nil, errors.New("fair-use shared store unavailable")
 	}
 	if !allowed {
-		if u.parent.hardLimitBytes > 0 && total >= u.parent.hardLimitBytes {
+		if u.parent.hardLimitBytes > 0 && total >= limit {
 			return nil, errFairUseThrottled(min(streamCap, u.parent.throttledMaxConns))
 		}
 		return nil, errors.New("stream cap reached")
 	}
-	r := &fairUseReservation{usage: u, id: leaseID, streamCap: streamCap, confirmed: requestStarted, done: make(chan struct{})}
+	r := &fairUseReservation{usage: u, id: leaseID, confirmed: requestStarted}
 	u.parent.mu.Lock()
 	if u.parent.closed {
 		u.parent.mu.Unlock()
@@ -472,97 +518,18 @@ func (u *tunnelUsage) reserve(streamCap int) (*fairUseReservation, error) {
 	return r, nil
 }
 
-func (r *fairUseReservation) start(closeFence func()) {
-	r.startOnce.Do(func() {
-		r.closeFence = closeFence
-		parent := r.usage.parent
-		parent.mu.Lock()
-		if parent.closed || r.released.Load() {
-			parent.mu.Unlock()
-			r.release()
-			return
-		}
-		r.workerCtx, r.workerStop = context.WithCancel(parent.ctx)
-		r.workerDone = make(chan struct{})
-		parent.reservationWorkWG.Add(1)
-		parent.mu.Unlock()
-		go func() {
-			defer parent.reservationWorkWG.Done()
-			defer close(r.workerDone)
-			r.heartbeat()
-		}()
-	})
-}
-
-func (r *fairUseReservation) heartbeat() {
-	ticker := time.NewTicker(r.usage.parent.heartbeatInterval)
-	defer ticker.Stop()
-	for {
-		fenceAt := r.confirmed.Add(r.usage.parent.leaseTTL - r.usage.parent.fenceMargin)
-		untilFence := time.Until(fenceAt)
-		if untilFence <= 0 {
-			r.fence()
-			return
-		}
-		timer := time.NewTimer(untilFence)
-		select {
-		case <-r.done:
-			timer.Stop()
-			return
-		case <-r.workerCtx.Done():
-			timer.Stop()
-			return
-		case <-timer.C:
-			r.fence()
-			return
-		case <-ticker.C:
-			timer.Stop()
-			requestStarted := time.Now()
-			requestDeadline := requestStarted.Add(2 * time.Second)
-			if fenceAt.Before(requestDeadline) {
-				requestDeadline = fenceAt
-			}
-			ctx, cancel := context.WithDeadline(r.workerCtx, requestDeadline)
-			_, found, err := r.usage.parent.store.Refresh(ctx, r.usage.id, r.id, r.usage.parent.leaseTTL)
-			cancel()
-			if r.workerCtx.Err() != nil {
-				return
-			}
-			// A late reply cannot restore the confidence we lost at the fence,
-			// and a definitive miss means Redis can already admit a replacement.
-			mustFence := !time.Now().Before(fenceAt) || (err == nil && !found)
-			confirmed := err == nil && found && !mustFence
-			r.usage.parent.reservationsMu.Lock()
-			if !r.released.Load() {
-				r.usage.parent.reservations[r] = confirmed
-			}
-			r.usage.parent.reservationsMu.Unlock()
-			if mustFence {
-				r.fence()
-				return
-			}
-			if confirmed {
-				r.confirmed = requestStarted
-			}
-		}
-	}
-}
-
-func (r *fairUseReservation) fence() {
-	if r.closeFence != nil {
-		r.closeFence()
-	}
-}
-
 func (r *fairUseReservation) release() {
 	r.once.Do(func() {
 		r.released.Store(true)
-		close(r.done)
 		r.usage.parent.mu.Lock()
-		if r.workerStop != nil {
-			r.workerStop()
-		}
+		r.usage.parent.reservationsMu.Lock()
+		r.leaveHeartbeatLocked()
+		fenceDone := r.fenceDone
+		r.usage.parent.reservationsMu.Unlock()
 		r.usage.parent.mu.Unlock()
+		if fenceDone != nil {
+			<-fenceDone
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		_ = r.usage.parent.store.Release(ctx, r.usage.id, r.id)
 		cancel()

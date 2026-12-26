@@ -12,9 +12,7 @@ import (
 	"github.com/beamfall/relay/internal/protocol"
 )
 
-// stubSession is a minimal protocol.Session for exercising awaitCarrierEnd: it
-// only needs Close/IsClosed/CloseChan (the stream methods are never called by
-// the teardown path and panic if hit, so a misuse is loud).
+// stubSession models a quiet peer until the session closes.
 type stubSession struct {
 	closeOnce sync.Once
 	closed    chan struct{}
@@ -38,8 +36,11 @@ func (s *stubSession) IsClosed() bool {
 
 func (s *stubSession) CloseChan() <-chan struct{} { return s.closed }
 
-func (s *stubSession) Open() (net.Conn, error)   { panic("unused") }
-func (s *stubSession) Accept() (net.Conn, error) { panic("unused") }
+func (s *stubSession) Open() (net.Conn, error) { panic("unused") }
+func (s *stubSession) Accept() (net.Conn, error) {
+	<-s.closed
+	return nil, net.ErrClosed
+}
 
 var _ protocol.Session = (*stubSession)(nil)
 

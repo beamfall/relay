@@ -62,10 +62,11 @@ services:
       RELAYD_FAIR_USE_ALLOW_INSECURE_REDIS: "${RELAYD_FAIR_USE_ALLOW_INSECURE_REDIS:-}"
     # Same sizing rule and starting values as MemoryMax/LimitNOFILE in
     # packaging/systemd/beamfall-relayd.service: mem_limit must be at least
-    # RELAYD_STREAM_MEMORY_BUDGET_BYTES (default 320 MiB) plus 128 MiB of headroom. The budget
-    # covers the carrier stream window (4 MiB yamux, 8 MiB QUIC) that each stream can hold for a
-    # client that stops reading; relayd carries at most budget / per-stream cost streams (40 at
-    # the defaults). Raise the budget and mem_limit together to carry more streams, raise
+    # RELAYD_STREAM_MEMORY_BUDGET_BYTES (default 320 MiB) plus 128 MiB of headroom.
+    # Each stream reserves twice the yamux window (8 MiB by default), or 16 MiB if larger
+    # and QUIC is enabled, including frame metadata for 64 KiB of credit. The budget must
+    # fit one reservation. It allows 20 streams at the defaults, or 40 with QUIC off.
+    # Raise the budget and mem_limit together to carry more streams. Increase
     # mem_limit with RELAYD_MAX_PUBLIC_CONNS, and confirm against real traffic.
     mem_limit: 512m
     ulimits:
