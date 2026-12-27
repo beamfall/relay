@@ -440,8 +440,10 @@ func TestSplicePanicInCopyTearsDownTheStream(t *testing.T) {
 func TestSpliceForceCloseAfterCleanEOF(t *testing.T) {
 	s := &Server{}
 	upstream, client := &shutdownHalfConn{newBlockingConn(), make(chan struct{})}, newBlockingConn()
-	defer client.Close()
-	defer upstream.Close()
+	t.Cleanup(func() {
+		_ = client.Close()
+		_ = upstream.Close()
+	})
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	result := make(chan bool, 1)
