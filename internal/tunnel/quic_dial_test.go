@@ -275,3 +275,20 @@ func TestQUICDialFallbackToSubsequentAddress(t *testing.T) {
 		}
 	})
 }
+
+func TestQUICCarrierIdleDetection(t *testing.T) {
+	stop := errors.New("dial observed")
+	carrier := &realQUICCarrier{
+		candidates: []quicCandidate{{network: "udp4", remote: &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 443}}},
+		prebound:   &stubPacketConn{},
+		dialQUIC: func(_ context.Context, _ net.PacketConn, _ net.Addr, _ *tls.Config, cfg *quic.Config) (*quic.Conn, error) {
+			if cfg.MaxIdleTimeout != 8*time.Second || cfg.KeepAlivePeriod != 2*time.Second {
+				t.Errorf("QUIC idle timeout and keepalive = %v, %v, want 8s, 2s", cfg.MaxIdleTimeout, cfg.KeepAlivePeriod)
+			}
+			return nil, stop
+		},
+	}
+	if err := carrier.Handshake(t.Context(), &tls.Config{MinVersion: tls.VersionTLS13}); !errors.Is(err, stop) {
+		t.Fatalf("Handshake = %v, want dial observation", err)
+	}
+}

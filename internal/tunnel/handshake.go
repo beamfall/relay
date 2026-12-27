@@ -680,7 +680,12 @@ func (q *realQUICCarrier) openPacket(ctx context.Context, network string) (net.P
 	return (&net.ListenConfig{}).ListenPacket(ctx, network, ":0")
 }
 
-func (q *realQUICCarrier) dial(ctx context.Context, packet net.PacketConn, remote net.Addr, cfg *tls.Config, quicCfg *quic.Config) (*quic.Conn, error) {
+func (q *realQUICCarrier) dial(ctx context.Context, packet net.PacketConn, remote net.Addr, cfg *tls.Config) (*quic.Conn, error) {
+	// Negotiate faster loss detection on outbound carriers only. A quiet
+	// backend stays connected through transport keepalives.
+	quicCfg := protocol.QUICConfig()
+	quicCfg.MaxIdleTimeout = 8 * time.Second
+	quicCfg.KeepAlivePeriod = 2 * time.Second
 	if q.dialQUIC != nil {
 		return q.dialQUIC(ctx, packet, remote, cfg, quicCfg)
 	}
@@ -762,7 +767,7 @@ func (q *realQUICCarrier) Handshake(ctx context.Context, cfg *tls.Config) error 
 				return err
 			}
 		}
-		conn, err := q.dial(dialCtx, packet, q.candidates[0].remote, cfg, protocol.QUICConfig())
+		conn, err := q.dial(dialCtx, packet, q.candidates[0].remote, cfg)
 		if err != nil {
 			_ = packet.Close()
 			if ctx.Err() != nil {
@@ -808,7 +813,7 @@ func (q *realQUICCarrier) handshakeMulti(ctx, dialCtx context.Context, cancel co
 					return
 				}
 			}
-			conn, err := q.dial(dialCtx, pkt, cand.remote, attemptTLS, protocol.QUICConfig())
+			conn, err := q.dial(dialCtx, pkt, cand.remote, attemptTLS)
 			if err != nil {
 				_ = pkt.Close()
 				results <- quicDialResult{err: err}
