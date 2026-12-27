@@ -1168,13 +1168,10 @@ func quicListenerConfig(cfg Config, streamLimit int) *quic.Config {
 	q := protocol.QUICConfig()
 	q.InitialStreamReceiveWindow = protocol.QUICRelayStreamReceiveWindowBytes
 	q.MaxStreamReceiveWindow = protocol.QUICRelayStreamReceiveWindowBytes
-	if cfg.CacheCarrierEnabled {
-		// Cache peers can open streams independently of public admission.
-		return q
-	}
-
-	// Only Hello/Ack is peer-initiated. All responses arrive on locally
-	// opened streams, each holding a memory slot and an identity slot.
+	// Only Hello/Ack is peer-initiated, including for cache carriers. Cache
+	// requests and public passthrough streams are opened by this relay. Keep
+	// the same bound when cache is enabled because both surfaces share the
+	// listener and a peer can otherwise queue streams that are never accepted.
 	q.MaxIncomingStreams = 1
 	// quic-go batches MAX_DATA updates after a quarter window is consumed.
 	// Leave a second window of slack so even a full set of paused responses
