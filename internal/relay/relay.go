@@ -2213,19 +2213,28 @@ func (s *Server) splice(ctx context.Context, carrier *carrier, upstream net.Conn
 		s.metrics.streamsStalledClosed.Add(1)
 	}}, upstream, directionToClient)
 
-	first := <-done
-	if !first.clean {
-		// One side died abruptly. Bound both blocked operations before aborting
-		// both stream directions so a transport-specific half-close cannot park
-		// the surviving copy indefinitely.
+	// The internal context ends only after graceful drain. At that point
+	// even a silent peer left after a clean half-close must be interrupted.
+	for remaining := 2; remaining > 0; {
+		select {
+		case result := <-done:
+			remaining--
+			if result.clean {
+				continue
+			}
+		case <-ctx.Done():
+		}
 		deadline := time.Now().Add(abruptSpliceDeadline)
 		_ = upstream.SetDeadline(deadline)
 		_ = client.SetDeadline(deadline)
 		protocol.AbortStream(upstream)
 		protocol.AbortStream(client)
+		for range remaining {
+			<-done
+		}
+		return false
 	}
-	second := <-done
-	return first.clean && second.clean
+	return true
 }
 
 type byteSliceReader []byte

@@ -436,3 +436,40 @@ func TestSplicePanicInCopyTearsDownTheStream(t *testing.T) {
 		t.Fatalf("connection panics counted = %d, want 1", got)
 	}
 }
+
+func TestSpliceForceCloseAfterCleanEOF(t *testing.T) {
+	s := &Server{}
+	upstream, client := &shutdownHalfConn{newBlockingConn(), make(chan struct{})}, newBlockingConn()
+	t.Cleanup(func() {
+		_ = client.Close()
+		_ = upstream.Close()
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	result := make(chan bool, 1)
+	go func() { result <- s.splice(ctx, &carrier{}, upstream, client, eofReader{}) }()
+	select {
+	case <-upstream.halfClosed:
+	case <-time.After(time.Second):
+		t.Fatal("EOF did not propagate")
+	}
+	cancel()
+	select {
+	case clean := <-result:
+		if clean {
+			t.Fatal("force close reported as clean EOF")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("force close left the opposite direction blocked")
+	}
+}
+
+type shutdownHalfConn struct {
+	*blockingConn
+	halfClosed chan struct{}
+}
+
+func (c *shutdownHalfConn) CloseWrite() error {
+	close(c.halfClosed)
+	return nil
+}
