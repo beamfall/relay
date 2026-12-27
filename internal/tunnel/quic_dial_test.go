@@ -4,13 +4,16 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"io"
 	"net"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/testutils/simnet"
 
 	"github.com/beamfall/relay/internal/protocol"
 )
@@ -272,6 +275,121 @@ func TestQUICDialFallbackToSubsequentAddress(t *testing.T) {
 			if got := pkt.closeCount.Load(); got != 1 {
 				t.Fatalf("packet %d close count = %d, want 1", i, got)
 			}
+		}
+	})
+}
+
+func TestQUICCarrierIdleDetection(t *testing.T) {
+	stop := errors.New("dial observed")
+	carrier := &realQUICCarrier{
+		candidates: []quicCandidate{{network: "udp4", remote: &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 443}}},
+		prebound:   &stubPacketConn{},
+		dialQUIC: func(_ context.Context, _ net.PacketConn, _ net.Addr, _ *tls.Config, cfg *quic.Config) (*quic.Conn, error) {
+			if cfg.MaxIdleTimeout != 8*time.Second || cfg.KeepAlivePeriod != 2*time.Second {
+				t.Errorf("QUIC idle timeout and keepalive = %v, %v, want 8s, 2s", cfg.MaxIdleTimeout, cfg.KeepAlivePeriod)
+			}
+			return nil, stop
+		},
+	}
+	if err := carrier.Handshake(t.Context(), &tls.Config{MinVersion: tls.VersionTLS13}); !errors.Is(err, stop) {
+		t.Fatalf("Handshake = %v, want dial observation", err)
+	}
+}
+
+// silencingRouter delivers packets until silent is set, then drops them all in
+// both directions, like a relay that vanishes without closing its connections.
+type silencingRouter struct {
+	simnet.PerfectRouter
+	silent atomic.Bool
+}
+
+func (r *silencingRouter) SendPacket(p simnet.Packet) error {
+	if r.silent.Load() {
+		return nil
+	}
+	return r.PerfectRouter.SendPacket(p)
+}
+
+func TestQUICCarrierSurvivesQuietAndDetectsSilentLoss(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		router := &silencingRouter{}
+		network := &simnet.Simnet{Router: router}
+		link := simnet.NodeBiDiLinkSettings{Latency: 20 * time.Millisecond}
+		relayAddr := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 443}
+		relayConn := network.NewEndpoint(relayAddr, link)
+		clientConn := network.NewEndpoint(&net.UDPAddr{IP: net.IPv4(192, 0, 2, 2), Port: 5000}, link)
+		defer network.Close() //nolint:errcheck // test cleanup.
+
+		// Keep the relay's slower idle timeout and switch its keepalive off, so
+		// only the tunnel's settings can hold the carrier or notice the loss.
+		relayCfg := protocol.QUICConfig()
+		relayCfg.KeepAlivePeriod = 0
+		transport := &quic.Transport{Conn: relayConn}
+		defer transport.Close() //nolint:errcheck // test cleanup.
+		ln, err := transport.Listen(&tls.Config{
+			Certificates: []tls.Certificate{selfSignedCert(t)},
+			MinVersion:   tls.VersionTLS13,
+			NextProtos:   []string{"beamfall-relay-carrier/1"},
+		}, relayCfg)
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		go func() {
+			conn, err := ln.Accept(t.Context())
+			if err != nil {
+				return
+			}
+			for {
+				stream, err := conn.AcceptStream(t.Context())
+				if err != nil {
+					return
+				}
+				_, _ = io.Copy(stream, stream)
+				_ = stream.Close()
+			}
+		}()
+
+		carrier := &realQUICCarrier{
+			candidates: []quicCandidate{{network: "udp4", remote: relayAddr}},
+			prebound:   clientConn,
+		}
+		defer carrier.Close() //nolint:errcheck // test cleanup.
+		if err := carrier.Handshake(t.Context(), &tls.Config{
+			InsecureSkipVerify: true, //nolint:gosec // self-signed test cert.
+			MinVersion:         tls.VersionTLS13,
+			NextProtos:         []string{"beamfall-relay-carrier/1"},
+			ServerName:         "localhost",
+		}); err != nil {
+			t.Fatalf("Handshake: %v", err)
+		}
+
+		// Several idle timeouts pass without application data.
+		time.Sleep(time.Minute)
+		if err := carrier.conn.Context().Err(); err != nil {
+			t.Fatalf("quiet carrier closed: %v", context.Cause(carrier.conn.Context()))
+		}
+		stream, err := carrier.conn.OpenStreamSync(t.Context())
+		if err != nil {
+			t.Fatalf("open stream after quiet period: %v", err)
+		}
+		if _, err := stream.Write([]byte("ping")); err != nil {
+			t.Fatalf("write after quiet period: %v", err)
+		}
+		_ = stream.Close()
+		if got, err := io.ReadAll(stream); err != nil || string(got) != "ping" {
+			t.Fatalf("echo after quiet period = %q, %v", got, err)
+		}
+
+		router.silent.Store(true)
+		lost := time.Now()
+		<-carrier.conn.Context().Done()
+		// The idle timer can restart once, at the first unanswered keepalive.
+		if took := time.Since(lost); took > 11*time.Second {
+			t.Errorf("silent loss detected after %v, want at most 11s", took)
+		}
+		var idle *quic.IdleTimeoutError
+		if cause := context.Cause(carrier.conn.Context()); !errors.As(cause, &idle) {
+			t.Errorf("carrier closed with %v, want an idle timeout", cause)
 		}
 	})
 }
